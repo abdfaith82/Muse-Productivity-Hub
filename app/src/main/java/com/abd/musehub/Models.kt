@@ -201,7 +201,11 @@ internal data class BotDef(
     val totalTokens: Long = 0L,
     val totalLatencyMs: Long = 0L,
     val errorCount: Int = 0,
-    val lastError: String = ""
+    val lastError: String = "",
+    // خيارات BotFather عبد للبوتات المحلية (v3.4)
+    val shortDescription: String = "",
+    val privacyMode: Boolean = true,
+    val allowJoinGroups: Boolean = true
 )
 
 internal data class ChatRoomDef(
@@ -503,6 +507,8 @@ internal object Store {
                     put("createdAt", b.createdAt); put("msgCount", b.msgCount)
                     put("totalTokens", b.totalTokens); put("totalLatencyMs", b.totalLatencyMs)
                     put("errorCount", b.errorCount); put("lastError", b.lastError)
+                    put("shortDescription", b.shortDescription)
+                    put("privacyMode", b.privacyMode); put("allowJoinGroups", b.allowJoinGroups)
                 })
             }
         })
@@ -728,7 +734,10 @@ internal object Store {
                 canTrigger = b.optString("canTrigger"), updateOffset = b.optLong("updateOffset", 0L),
                 createdAt = b.optLong("createdAt", 0L), msgCount = b.optInt("msgCount", 0),
                 totalTokens = b.optLong("totalTokens", 0L), totalLatencyMs = b.optLong("totalLatencyMs", 0L),
-                errorCount = b.optInt("errorCount", 0), lastError = b.optString("lastError")
+                errorCount = b.optInt("errorCount", 0), lastError = b.optString("lastError"),
+                shortDescription = b.optString("shortDescription"),
+                privacyMode = b.optBoolean("privacyMode", true),
+                allowJoinGroups = b.optBoolean("allowJoinGroups", true)
             )
         }
         val chatRooms = mutableListOf<ChatRoomDef>()

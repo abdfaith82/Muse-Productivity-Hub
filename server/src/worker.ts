@@ -18,7 +18,7 @@ export interface Env {
   ADMIN_TOKEN?: string;
 }
 
-const VERSION = "3.3";
+const VERSION = "3.4";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -1920,7 +1920,7 @@ const CONNECT_PAGE = `<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ربط بوت — محرك بوتات عبد</title>
+<title>BotFather عبد 👑 — ربط بوت بمحرك عبد</title>
 <style>
   body{font-family:system-ui,sans-serif;margin:0;background:#0f172a;color:#e2e8f0}
   main{max-width:760px;margin:0 auto;padding:16px}
@@ -1941,7 +1941,7 @@ const CONNECT_PAGE = `<!DOCTYPE html>
 </head>
 <body>
 <main>
-  <h1>ربط بوت بمحرك بوتات عبد</h1>
+  <h1>BotFather عبد 👑 — ربط بوت بمحرك عبد المستقل</h1>
   <p class="note">الصق توكن البوت فقط (لا توكن الإدارة أبدًا). التوكن يبقى في ذاكرة
   هذه الصفحة ويزول بتحديثها أو بزر «مسح التوكن»، ولا يُحفظ في المتصفح.
   من يملك التوكن ينتحل البوت في غرفه فقط، فعامله ككلمة مرور.</p>
@@ -2415,7 +2415,7 @@ export default {
       if (path === "/health") {
         return json({
           ok: true, service: "abd-bot-engine", version: VERSION,
-          admin_configured: Boolean(env.ADMIN_TOKEN), connect: "/connect",
+          admin_configured: Boolean(env.ADMIN_TOKEN), connect: "/connect", botfather: "abd-independent",
           telegram_bridge: "/telegram/webhook/:botRef",
         });
       }

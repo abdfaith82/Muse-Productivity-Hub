@@ -76,7 +76,7 @@ import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 
-internal enum class Screen { DASHBOARD, BOT, ACCOUNTS, TASKS, ROOMS, MORE, RELAY, TELEGRAM, TEMPLATES, RESULTS, MEDIA, SETTINGS, BROWSER, CHATROOMS, BOTS, ENGINE, HOSTED, TGBRIDGE }
+internal enum class Screen { DASHBOARD, BOT, ACCOUNTS, TASKS, ROOMS, MORE, RELAY, TELEGRAM, TEMPLATES, RESULTS, MEDIA, SETTINGS, BROWSER, CHATROOMS, BOTS, ENGINE, HOSTED, TGBRIDGE, BOTFATHER }
 
 internal fun multiProfileSupported(): Boolean = try {
     WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
@@ -158,7 +158,8 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
         Screen.BROWSER -> Screen.ACCOUNTS
         Screen.ENGINE, Screen.HOSTED, Screen.TGBRIDGE, Screen.BOT, Screen.ROOMS, Screen.RELAY,
         Screen.TELEGRAM, Screen.TASKS, Screen.TEMPLATES, Screen.RESULTS,
-        Screen.MEDIA, Screen.SETTINGS -> Screen.MORE
+        Screen.MEDIA, Screen.SETTINGS, Screen.BOTS -> Screen.BOTFATHER
+        Screen.BOTFATHER -> Screen.DASHBOARD
         else -> Screen.DASHBOARD
     }
 
@@ -272,14 +273,14 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                 val items = listOf(
                                     Screen.DASHBOARD to "اللوحة",
                                     Screen.CHATROOMS to "الغرف",
-                                    Screen.BOTS to "البوتات",
+                                    Screen.BOTFATHER to "BotFather 👑",
                                     Screen.ACCOUNTS to "الحسابات",
                                     Screen.MORE to "المزيد"
                                 )
                                 items.forEach { (s, label) ->
                                     NavigationBarItem(
                                         selected = screen == s ||
-                                            (s == Screen.MORE && screen in listOf(Screen.BOT, Screen.ROOMS, Screen.TASKS, Screen.RELAY, Screen.TELEGRAM, Screen.TEMPLATES, Screen.RESULTS, Screen.MEDIA, Screen.SETTINGS, Screen.ENGINE, Screen.HOSTED, Screen.TGBRIDGE)),
+                                            (s == Screen.MORE && screen in listOf(Screen.BOT, Screen.ROOMS, Screen.TASKS, Screen.RELAY, Screen.TELEGRAM, Screen.TEMPLATES, Screen.RESULTS, Screen.MEDIA, Screen.SETTINGS, Screen.ENGINE, Screen.HOSTED, Screen.TGBRIDGE, Screen.BOTS)),
                                         onClick = { navigate(s) },
                                         icon = { Text(label.take(1), fontWeight = FontWeight.Bold) },
                                         label = { Text(label, fontSize = 12.sp) }
@@ -302,6 +303,15 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                     openAccount = { openAccount(it) },
                                     showNotice = { notice = it },
                                     goHosted = { navigate(Screen.HOSTED) }
+                                )
+                                Screen.BOTFATHER -> AbdBotFatherScreen(
+                                    data = data,
+                                    update = { update(it) },
+                                    showNotice = { notice = it },
+                                    goBots = { navigate(Screen.BOTS) },
+                                    goRooms = { navigate(Screen.CHATROOMS) },
+                                    goHosted = { navigate(Screen.HOSTED) },
+                                    goBridge = { navigate(Screen.TGBRIDGE) }
                                 )
                                 Screen.BOTS -> BotsScreen(
                                     data = data,
@@ -423,6 +433,8 @@ private fun MoreScreen(go: (Screen) -> Unit) {
     LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         item { SectionTitle("المزيد") }
         val entries = listOf(
+            Screen.BOTFATHER to ("BotFather عبد 👑" to "نظامك المستقل: أنشئ بوتاتك وأصدر توكناتها وأدرها بأوامر /newbot و/mybots دون أي حساب خارجي"),
+            Screen.BOTS to ("بوتات النماذج" to "ضبط مزودي النماذج ومفاتيح API وWebhook لكل بوت"),
             Screen.ENGINE to ("لوحة محرك البوتات" to "حماية حلقات، Bot API محلي، سجل المحرك وإيقاف الكل"),
             Screen.HOSTED to ("المحرك المستضاف" to "نفس المحرك على Cloudflare: غرف لا تنام وBot API عبر الإنترنت"),
             Screen.TGBRIDGE to ("جسر تيليجرام ↔ الغرف" to "مجموعة تيليجرام باب لغرفة المحرك: ترحيل باتجاهين وبوتات النماذج ترد من تيليجرام"),
@@ -464,7 +476,7 @@ private fun DashboardScreen(data: AppData, update: (AppData) -> Unit, go: (Scree
     LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         item {
             Text("منظومة الإنتاجية", fontSize = 26.sp, fontWeight = FontWeight.Bold)
-            Text("Muse Productivity Hub v3.2 — محرك بوتات وغرف شات خاصة بنا، والإرسال داخل حسابات Muse بيدك دائمًا", fontSize = 14.sp)
+            Text("Muse Productivity Hub v3.4 — BotFather عبد 👑 نظام بوتات مستقل ملكك، والإرسال داخل حسابات Muse بيدك دائمًا", fontSize = 14.sp)
             Gap(12)
             Row(modifier = Modifier.fillMaxWidth()) {
                 StatCard("حسابات", data.accounts.size.toString(), Modifier.weight(1f))
@@ -502,6 +514,10 @@ private fun DashboardScreen(data: AppData, update: (AppData) -> Unit, go: (Scree
                     )
                 }
             }
+            Button(
+                onClick = { go(Screen.BOTFATHER) },
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+            ) { Text("👑 BotFather عبد — أنشئ بوتاتك وتوكناتك بنظامك المستقل") }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = { go(Screen.BOT) }, modifier = Modifier.weight(1f)) { Text("🤖 البوت المنسق") }
                 OutlinedButton(onClick = { go(Screen.RELAY) }, modifier = Modifier.weight(1f)) { Text("🔗 التراسل") }
