@@ -3,6 +3,7 @@ package com.abd.musehub
 import android.app.Activity
 import android.app.DownloadManager
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
@@ -74,7 +75,7 @@ import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 
-internal enum class Screen { DASHBOARD, ACCOUNTS, TASKS, ROOMS, MORE, TEMPLATES, RESULTS, MEDIA, SETTINGS, BROWSER }
+internal enum class Screen { DASHBOARD, BOT, ACCOUNTS, TASKS, ROOMS, MORE, RELAY, TELEGRAM, TEMPLATES, RESULTS, MEDIA, SETTINGS, BROWSER }
 
 internal fun multiProfileSupported(): Boolean = try {
     WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
@@ -83,16 +84,60 @@ internal fun multiProfileSupported(): Boolean = try {
 }
 
 class MainActivity : ComponentActivity() {
+    private var pendingShare by mutableStateOf("")
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { HubApp() }
+        pendingShare = extractShare(intent)
+        setContent { HubApp(pendingShare) { pendingShare = "" } }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val shared = extractShare(intent)
+        if (shared.isNotBlank()) pendingShare = shared
+    }
+
+    private fun extractShare(intent: Intent?): String {
+        if (intent?.action != Intent.ACTION_SEND) return ""
+        val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+        val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim().orEmpty()
+        @Suppress("DEPRECATION")
+        val stream = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+        if (stream != null) {
+            // ملف مشارك: إن كان نصيًا نقرأه، وإلا ننسخه لتنزيلات التطبيق ونذكر اسمه
+            return try {
+                val type = contentResolver.getType(stream) ?: ""
+                val name = stream.lastPathSegment?.substringAfterLast('/') ?: "ملف مشارك"
+                if (type.startsWith("text/") || type == "application/json") {
+                    val body = contentResolver.openInputStream(stream)
+                        ?.bufferedReader(Charsets.UTF_8)?.readText()?.take(200000).orEmpty()
+                    listOf(subject, body).filter { it.isNotBlank() }.joinToString("\n\n")
+                } else {
+                    val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                    if (dir != null) {
+                        val safe = name.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "shared-file" }
+                        val dest = java.io.File(dir, safe)
+                        contentResolver.openInputStream(stream)?.use { input ->
+                            dest.outputStream().use { input.copyTo(it) }
+                        }
+                    }
+                    listOf(subject, text, "ملف مشارك حُفظ في وسائط المنظومة: $name")
+                        .filter { it.isNotBlank() }.joinToString("\n\n")
+                }
+            } catch (e: Exception) {
+                listOf(subject, text).filter { it.isNotBlank() }.joinToString("\n\n")
+            }
+        }
+        return listOf(subject, text).filter { it.isNotBlank() }.joinToString("\n\n")
     }
 }
 
 @Composable
-private fun HubApp() {
+private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
     val ctx = LocalContext.current
-    var data by remember { mutableStateOf(Store.load(ctx)) }
+    var data by remember { mutableStateOf(Store.load(ctx).syncQueueToMessages()) }
     var screen by remember { mutableStateOf(Screen.DASHBOARD) }
     var browserAccountId by remember { mutableStateOf<String?>(null) }
     var activeSessions by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -102,6 +147,34 @@ private fun HubApp() {
     fun update(newData: AppData) {
         data = newData
         Store.save(ctx, newData)
+    }
+
+    var lastFileStamp by remember { mutableStateOf(Store.lastModified(ctx)) }
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        // مزامنة مع خدمة تيليجرام الخلفية إن كتبت بيانات جديدة
+        while (true) {
+            kotlinx.coroutines.delay(3000)
+            val stamp = Store.lastModified(ctx)
+            if (stamp > lastFileStamp) {
+                lastFileStamp = stamp
+                data = Store.load(ctx).syncQueueToMessages()
+            }
+        }
+    }
+    androidx.compose.runtime.LaunchedEffect(pendingShare) {
+        if (pendingShare.isNotBlank()) screen = Screen.RELAY
+    }
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        if (data.settings.localAlerts) {
+            val stuck = data.stuckMessages()
+            val overdue = data.tasks.filter { it.due.isNotEmpty() && it.due < todayStr() && it.status != "منجزة" }
+            if (stuck.isNotEmpty() || overdue.isNotEmpty()) {
+                notifyLocal(
+                    ctx, 1003, "منظومة الإنتاجية تحتاج انتباهك",
+                    "رسائل متعثرة: ${stuck.size} • مهام متأخرة: ${overdue.size}. افتح شاشة التراسل للخطوة التالية."
+                )
+            }
+        }
     }
 
     val dark = data.settings.darkMode ?: isSystemInDarkTheme()
@@ -158,15 +231,15 @@ private fun HubApp() {
                             NavigationBar {
                                 val items = listOf(
                                     Screen.DASHBOARD to "اللوحة",
+                                    Screen.BOT to "البوت",
                                     Screen.ACCOUNTS to "الحسابات",
-                                    Screen.TASKS to "المهام",
                                     Screen.ROOMS to "الغرف",
                                     Screen.MORE to "المزيد"
                                 )
                                 items.forEach { (s, label) ->
                                     NavigationBarItem(
                                         selected = screen == s ||
-                                            (s == Screen.MORE && screen in listOf(Screen.TEMPLATES, Screen.RESULTS, Screen.MEDIA, Screen.SETTINGS)),
+                                            (s == Screen.MORE && screen in listOf(Screen.TASKS, Screen.RELAY, Screen.TELEGRAM, Screen.TEMPLATES, Screen.RESULTS, Screen.MEDIA, Screen.SETTINGS)),
                                         onClick = { screen = s },
                                         icon = { Text(label.take(1), fontWeight = FontWeight.Bold) },
                                         label = { Text(label, fontSize = 12.sp) }
@@ -179,8 +252,28 @@ private fun HubApp() {
                             when (screen) {
                                 Screen.DASHBOARD -> DashboardScreen(
                                     data = data,
+                                    update = { update(it) },
                                     go = { screen = it },
                                     openAccount = { openAccount(it) }
+                                )
+                                Screen.BOT -> BotScreen(
+                                    data = data,
+                                    update = { update(it) },
+                                    openAccount = { openAccount(it) },
+                                    goRelay = { screen = Screen.RELAY }
+                                )
+                                Screen.RELAY -> RelayScreen(
+                                    data = data,
+                                    update = { update(it) },
+                                    openAccount = { openAccount(it) },
+                                    showNotice = { notice = it },
+                                    pendingShare = pendingShare,
+                                    consumeShare = consumeShare
+                                )
+                                Screen.TELEGRAM -> TelegramScreen(
+                                    data = data,
+                                    update = { update(it) },
+                                    showNotice = { notice = it }
                                 )
                                 Screen.ACCOUNTS -> AccountsScreen(
                                     data = data,
@@ -262,6 +355,9 @@ private fun MoreScreen(go: (Screen) -> Unit) {
     LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         item { SectionTitle("المزيد") }
         val entries = listOf(
+            Screen.RELAY to ("التراسل والتفاعل" to "ناقل رسائل بين الحسابات وحزم سياق وخط زمني للفريق"),
+            Screen.TELEGRAM to ("جسر تيليجرام" to "بوتك الرسمي غرفة تحكم: أوامر وتنبيهات وأزرار"),
+            Screen.TASKS to ("المهام والمهمات" to "أولويات ومواعيد وقوائم تحقق واعتماديات"),
             Screen.TEMPLATES to ("مكتبة قوالب الأوامر" to "قوالب عربية جاهزة وقابلة للتعديل مع متغيرات"),
             Screen.RESULTS to ("صندوق النتائج" to "لصق النتائج وتقييمها ومقارنتها وتصديرها"),
             Screen.MEDIA to ("الوسائط والتنزيلات" to "ملفات نُزّلت من داخل حساباتك"),
@@ -283,7 +379,7 @@ private fun MoreScreen(go: (Screen) -> Unit) {
 // ---------- لوحة القيادة ----------
 
 @Composable
-private fun DashboardScreen(data: AppData, go: (Screen) -> Unit, openAccount: (Account) -> Unit) {
+private fun DashboardScreen(data: AppData, update: (AppData) -> Unit, go: (Screen) -> Unit, openAccount: (Account) -> Unit) {
     var query by remember { mutableStateOf("") }
     val today = todayStr()
     val todayTasks = data.tasks.filter { it.due == today && it.status != "منجزة" }
@@ -295,7 +391,7 @@ private fun DashboardScreen(data: AppData, go: (Screen) -> Unit, openAccount: (A
     LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         item {
             Text("منظومة الإنتاجية", fontSize = 26.sp, fontWeight = FontWeight.Bold)
-            Text("Muse Productivity Hub — حساباتك كفريق إنتاج، والإرسال بيدك دائمًا", fontSize = 14.sp)
+            Text("Muse Productivity Hub v2.0 — محرك تراسل يربط حساباتك، والإرسال بيدك دائمًا", fontSize = 14.sp)
             Gap(12)
             Row(modifier = Modifier.fillMaxWidth()) {
                 StatCard("حسابات", data.accounts.size.toString(), Modifier.weight(1f))
@@ -309,6 +405,35 @@ private fun DashboardScreen(data: AppData, go: (Screen) -> Unit, openAccount: (A
                     modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
                 )
             }
+            val waitingCount = data.messages.count { it.status == "waiting" }
+            val queuedCount = data.messages.count { it.status in listOf("queued", "copied", "opened") }
+            val stuckCount = data.stuckMessages().size
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp).clickable { go(Screen.RELAY) },
+                colors = CardDefaults.cardColors(
+                    containerColor = if (stuckCount > 0) MaterialTheme.colorScheme.errorContainer
+                    else MaterialTheme.colorScheme.primaryContainer
+                )
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Text("🔗 تفاعل الحسابات — محرك التراسل", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Text(
+                        "بانتظار اعتمادك: $queuedCount • بانتظار نتيجة: $waitingCount • متعثرة: $stuckCount",
+                        fontSize = 14.sp
+                    )
+                    val nextMsg = data.nextRelayMessage()
+                    Text(
+                        if (nextMsg == null) "لا خطوة معلقة — ابدأ من البوت المنسق."
+                        else "التالي: ${nextMsg.kind} ← ${data.accountName(nextMsg.toAccountId)} (${nextMsg.toRole}) — ${relayStatusAr(nextMsg.status)}",
+                        fontSize = 14.sp
+                    )
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { go(Screen.BOT) }, modifier = Modifier.weight(1f)) { Text("🤖 البوت المنسق") }
+                OutlinedButton(onClick = { go(Screen.RELAY) }, modifier = Modifier.weight(1f)) { Text("🔗 التراسل") }
+            }
+            Gap(8)
             Field("بحث شامل: حساب، مهمة، قالب، نتيجة", query, { query = it })
         }
 

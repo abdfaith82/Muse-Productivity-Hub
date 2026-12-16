@@ -51,8 +51,55 @@ internal data class QueueItem(
     val role: String,
     val prompt: String,
     val status: String = "بانتظار الإرسال",
+    val createdAt: Long = System.currentTimeMillis(),
+    val messageId: String = ""
+)
+
+// ---------- محرك التراسل Relay Engine ----------
+internal data class RelayMessage(
+    val id: String,
+    val taskId: String = "",
+    val roomId: String = "",
+    val fromAccountId: String = "",
+    val fromRole: String = "المنسق",
+    val toAccountId: String = "",
+    val toRole: String = "",
+    val kind: String = "أمر", // أمر/حزمة سياق/نتيجة/مراجعة/سؤال/قرار/تنبيه
+    val text: String,
+    val status: String = "queued", // queued/copied/opened/sent/waiting/result_received/acked/done/skipped/failed
+    val parentId: String = "",
+    val resultId: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+    val copiedAt: Long = 0L,
+    val openedAt: Long = 0L,
+    val sentAt: Long = 0L,
+    val waitingSince: Long = 0L,
+    val ackedAt: Long = 0L,
+    val doneAt: Long = 0L
+)
+
+internal data class BotEntry(
+    val id: String,
+    val fromBot: Boolean,
+    val text: String,
     val createdAt: Long = System.currentTimeMillis()
 )
+
+internal val RELAY_KINDS = listOf("أمر", "حزمة سياق", "نتيجة", "مراجعة", "سؤال", "قرار", "تنبيه")
+internal fun relayStatusAr(status: String): String = when (status) {
+    "queued" -> "في الانتظار"
+    "copied" -> "نُسخت"
+    "opened" -> "فُتح الحساب"
+    "sent" -> "أُرسلت بيدك"
+    "waiting" -> "بانتظار نتيجة"
+    "result_received" -> "وصلت النتيجة"
+    "acked" -> "اعتُمدت"
+    "done" -> "منجزة"
+    "skipped" -> "تم تخطيها"
+    "failed" -> "تعثرت"
+    else -> status
+}
 
 internal data class PromptTemplate(
     val id: String,
@@ -70,14 +117,18 @@ internal data class ResultItem(
     val accountId: String = "",
     val rating: Int = 0,
     val tags: String = "",
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val messageId: String = ""
 )
 
 internal data class Settings(
     val darkMode: Boolean? = null,
     val maxActiveSessions: Int = 3,
     val secureScreen: Boolean = false,
-    val pinHash: String = ""
+    val pinHash: String = "",
+    val stuckHours: Int = 24,
+    val autoHandoff: Boolean = true,
+    val localAlerts: Boolean = true
 )
 
 internal data class AppData(
@@ -88,7 +139,9 @@ internal data class AppData(
     val templates: List<PromptTemplate> = emptyList(),
     val results: List<ResultItem> = emptyList(),
     val mergeNote: String = "",
-    val settings: Settings = Settings()
+    val settings: Settings = Settings(),
+    val messages: List<RelayMessage> = emptyList(),
+    val botLog: List<BotEntry> = emptyList()
 )
 
 internal val ROLES = listOf("مخطط", "باحث", "منفذ", "مراجع", "وسائط", "مخصص")
@@ -186,6 +239,8 @@ internal object Store {
         }
     }
 
+    fun lastModified(ctx: Context): Long = file(ctx).lastModified()
+
     fun save(ctx: Context, data: AppData) {
         try {
             file(ctx).writeText(toJson(data).toString(), Charsets.UTF_8)
@@ -204,7 +259,7 @@ internal object Store {
 
     private fun toJson(d: AppData, includePin: Boolean = true): JSONObject {
         val o = JSONObject()
-        o.put("version", 1)
+        o.put("version", 2)
         o.put("note", "بيانات وصفية فقط — لا كوكيز ولا جلسات ولا كلمات مرور")
         o.put("accounts", JSONArray().apply {
             d.accounts.forEach { a ->
@@ -244,7 +299,7 @@ internal object Store {
                 put(JSONObject().apply {
                     put("id", q.id); put("roomId", q.roomId); put("accountId", q.accountId)
                     put("role", q.role); put("prompt", q.prompt); put("status", q.status)
-                    put("createdAt", q.createdAt)
+                    put("createdAt", q.createdAt); put("messageId", q.messageId)
                 })
             }
         })
@@ -261,7 +316,30 @@ internal object Store {
                 put(JSONObject().apply {
                     put("id", r.id); put("title", r.title); put("body", r.body)
                     put("taskId", r.taskId); put("accountId", r.accountId)
-                    put("rating", r.rating); put("tags", r.tags); put("createdAt", r.createdAt)
+                    put("rating", r.rating); put("tags", r.tags); put("createdAt", r.createdAt); put("messageId", r.messageId)
+                })
+            }
+        })
+        o.put("messages", JSONArray().apply {
+            d.messages.forEach { m ->
+                put(JSONObject().apply {
+                    put("id", m.id); put("taskId", m.taskId); put("roomId", m.roomId)
+                    put("fromAccountId", m.fromAccountId); put("fromRole", m.fromRole)
+                    put("toAccountId", m.toAccountId); put("toRole", m.toRole)
+                    put("kind", m.kind); put("text", m.text); put("status", m.status)
+                    put("parentId", m.parentId); put("resultId", m.resultId)
+                    put("createdAt", m.createdAt); put("updatedAt", m.updatedAt)
+                    put("copiedAt", m.copiedAt); put("openedAt", m.openedAt)
+                    put("sentAt", m.sentAt); put("waitingSince", m.waitingSince)
+                    put("ackedAt", m.ackedAt); put("doneAt", m.doneAt)
+                })
+            }
+        })
+        o.put("botLog", JSONArray().apply {
+            d.botLog.takeLast(200).forEach { b ->
+                put(JSONObject().apply {
+                    put("id", b.id); put("fromBot", b.fromBot); put("text", b.text)
+                    put("createdAt", b.createdAt)
                 })
             }
         })
@@ -270,6 +348,9 @@ internal object Store {
             put("darkMode", d.settings.darkMode?.toString() ?: "system")
             put("maxActiveSessions", d.settings.maxActiveSessions)
             put("secureScreen", d.settings.secureScreen)
+            put("stuckHours", d.settings.stuckHours)
+            put("autoHandoff", d.settings.autoHandoff)
+            put("localAlerts", d.settings.localAlerts)
             if (includePin) put("pinHash", d.settings.pinHash)
         })
         return o
@@ -327,7 +408,7 @@ internal object Store {
                 id = q.optString("id", newId()), roomId = q.optString("roomId"),
                 accountId = q.optString("accountId"), role = q.optString("role", "منفذ"),
                 prompt = q.optString("prompt"), status = q.optString("status", "بانتظار الإرسال"),
-                createdAt = q.optLong("createdAt", 0L)
+                createdAt = q.optLong("createdAt", 0L), messageId = q.optString("messageId")
             )
         }
         val templates = mutableListOf<PromptTemplate>()
@@ -348,7 +429,33 @@ internal object Store {
                 id = r.optString("id", newId()), title = r.optString("title"),
                 body = r.optString("body"), taskId = r.optString("taskId"),
                 accountId = r.optString("accountId"), rating = r.optInt("rating", 0),
-                tags = r.optString("tags"), createdAt = r.optLong("createdAt", 0L)
+                tags = r.optString("tags"), createdAt = r.optLong("createdAt", 0L), messageId = r.optString("messageId")
+            )
+        }
+        val messages = mutableListOf<RelayMessage>()
+        val ma2 = arr("messages")
+        for (i in 0 until ma2.length()) {
+            val m = ma2.getJSONObject(i)
+            messages += RelayMessage(
+                id = m.optString("id", newId()), taskId = m.optString("taskId"),
+                roomId = m.optString("roomId"), fromAccountId = m.optString("fromAccountId"),
+                fromRole = m.optString("fromRole", "المنسق"), toAccountId = m.optString("toAccountId"),
+                toRole = m.optString("toRole"), kind = m.optString("kind", "أمر"),
+                text = m.optString("text"), status = m.optString("status", "queued"),
+                parentId = m.optString("parentId"), resultId = m.optString("resultId"),
+                createdAt = m.optLong("createdAt", 0L), updatedAt = m.optLong("updatedAt", 0L),
+                copiedAt = m.optLong("copiedAt", 0L), openedAt = m.optLong("openedAt", 0L),
+                sentAt = m.optLong("sentAt", 0L), waitingSince = m.optLong("waitingSince", 0L),
+                ackedAt = m.optLong("ackedAt", 0L), doneAt = m.optLong("doneAt", 0L)
+            )
+        }
+        val botLog = mutableListOf<BotEntry>()
+        val ba = arr("botLog")
+        for (i in 0 until ba.length()) {
+            val b = ba.getJSONObject(i)
+            botLog += BotEntry(
+                id = b.optString("id", newId()), fromBot = b.optBoolean("fromBot", true),
+                text = b.optString("text"), createdAt = b.optLong("createdAt", 0L)
             )
         }
         val so = o.optJSONObject("settings") ?: JSONObject()
@@ -357,12 +464,16 @@ internal object Store {
             darkMode = when (darkRaw) { "true" -> true; "false" -> false; else -> null },
             maxActiveSessions = so.optInt("maxActiveSessions", 3).coerceIn(1, 10),
             secureScreen = so.optBoolean("secureScreen", false),
-            pinHash = so.optString("pinHash", "")
+            pinHash = so.optString("pinHash", ""),
+            stuckHours = so.optInt("stuckHours", 24).coerceIn(1, 720),
+            autoHandoff = so.optBoolean("autoHandoff", true),
+            localAlerts = so.optBoolean("localAlerts", true)
         )
         return AppData(
             accounts = accounts, tasks = tasks, rooms = rooms, queue = queue,
             templates = if (templates.isEmpty()) builtinTemplates() else templates,
-            results = results, mergeNote = o.optString("mergeNote"), settings = settings
+            results = results, mergeNote = o.optString("mergeNote"), settings = settings,
+            messages = messages, botLog = botLog
         )
     }
 }

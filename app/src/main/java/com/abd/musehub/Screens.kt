@@ -51,6 +51,7 @@ import java.io.File
 
 @Composable
 internal fun TasksScreen(data: AppData, update: (AppData) -> Unit) {
+    val ctxTasks = androidx.compose.ui.platform.LocalContext.current
     var filter by remember { mutableStateOf("الكل") }
     var editing by remember { mutableStateOf<TaskItem?>(null) }
     var showForm by remember { mutableStateOf(false) }
@@ -125,9 +126,17 @@ internal fun TasksScreen(data: AppData, update: (AppData) -> Unit) {
                     if (t.notes.isNotBlank()) Text(t.notes, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp))
                     Gap(8)
                     ChipRow(TASK_STATUSES, t.status) { newStatus ->
-                        update(data.copy(tasks = data.tasks.map {
-                            if (it.id == t.id) it.copy(status = newStatus) else it
-                        }))
+                        if (newStatus == "منجزة" && t.status != "منجزة") {
+                            val (cascaded, note) = data.completeTaskCascade(t.id)
+                            update(cascaded)
+                            if (note.isNotBlank()) {
+                                Toast.makeText(ctxTasks, note, Toast.LENGTH_LONG).show()
+                            }
+                        } else {
+                            update(data.copy(tasks = data.tasks.map {
+                                if (it.id == t.id) it.copy(status = newStatus) else it
+                            }))
+                        }
                     }
                     SmallButtons(
                         "تعديل" to { editing = t; showForm = true },
@@ -309,14 +318,25 @@ internal fun RoomsScreen(data: AppData, update: (AppData) -> Unit, openAccount: 
                             expandedRoomId = if (expanded) null else room.id
                         },
                         "توليد قائمة جديدة" to {
-                            val fresh = room.members.mapNotNull { m ->
+                            val freshPairs = room.members.mapNotNull { m ->
                                 val acc = data.accounts.firstOrNull { it.id == m.accountId }
-                                if (acc == null) null else QueueItem(
-                                    id = newId(), roomId = room.id, accountId = acc.id,
-                                    role = m.role, prompt = rolePrompt(m.role, room.name, room.goal)
-                                )
+                                if (acc == null) null else {
+                                    val prompt = rolePrompt(m.role, room.name, room.goal)
+                                    val msg = RelayMessage(
+                                        id = newId(), roomId = room.id, toAccountId = acc.id,
+                                        toRole = m.role, kind = "أمر", text = prompt, status = "queued"
+                                    )
+                                    QueueItem(
+                                        id = newId(), roomId = room.id, accountId = acc.id,
+                                        role = m.role, prompt = prompt, messageId = msg.id
+                                    ) to msg
+                                }
                             }
-                            update(data.copy(queue = data.queue.filter { it.roomId != room.id } + fresh))
+                            val fresh = freshPairs.map { it.first }
+                            update(data.copy(
+                                queue = data.queue.filter { it.roomId != room.id } + fresh,
+                                messages = data.messages + freshPairs.map { it.second }
+                            ))
                             expandedRoomId = room.id
                             Toast.makeText(ctx, "وُلّدت ${fresh.size} أوامر مخصصة بالأدوار", Toast.LENGTH_SHORT).show()
                         },
@@ -352,24 +372,36 @@ internal fun RoomsScreen(data: AppData, update: (AppData) -> Unit, openAccount: 
                                         "نسخ الأمر" to { copyText(ctx, "أمر ${q.role}", q.prompt) },
                                         "فتح الحساب" to { if (acc != null) openAccount(acc) },
                                         "علّم مُرسل" to {
-                                            update(data.copy(queue = data.queue.map {
-                                                if (it.id == q.id) it.copy(status = "أُرسل") else it
-                                            }))
+                                            update(
+                                                if (q.messageId.isNotBlank()) data.setMessageStatus(q.messageId, "waiting")
+                                                else data.copy(queue = data.queue.map {
+                                                    if (it.id == q.id) it.copy(status = "أُرسل") else it
+                                                })
+                                            )
                                         },
                                         "تم" to {
-                                            update(data.copy(queue = data.queue.map {
-                                                if (it.id == q.id) it.copy(status = "تم") else it
-                                            }))
+                                            update(
+                                                if (q.messageId.isNotBlank()) data.setMessageStatus(q.messageId, "done")
+                                                else data.copy(queue = data.queue.map {
+                                                    if (it.id == q.id) it.copy(status = "تم") else it
+                                                })
+                                            )
                                         },
                                         "تخطي" to {
-                                            update(data.copy(queue = data.queue.map {
-                                                if (it.id == q.id) it.copy(status = "تخطي") else it
-                                            }))
+                                            update(
+                                                if (q.messageId.isNotBlank()) data.setMessageStatus(q.messageId, "skipped")
+                                                else data.copy(queue = data.queue.map {
+                                                    if (it.id == q.id) it.copy(status = "تخطي") else it
+                                                })
+                                            )
                                         },
                                         "إعادة" to {
-                                            update(data.copy(queue = data.queue.map {
-                                                if (it.id == q.id) it.copy(status = "بانتظار الإرسال") else it
-                                            }))
+                                            update(
+                                                if (q.messageId.isNotBlank()) data.setMessageStatus(q.messageId, "queued")
+                                                else data.copy(queue = data.queue.map {
+                                                    if (it.id == q.id) it.copy(status = "بانتظار الإرسال") else it
+                                                })
+                                            )
                                         }
                                     )
                                 }
@@ -387,14 +419,25 @@ internal fun RoomsScreen(data: AppData, update: (AppData) -> Unit, openAccount: 
             data = data,
             onDismiss = { showForm = false },
             onSave = { room ->
-                val fresh = room.members.mapNotNull { m ->
+                val freshPairs = room.members.mapNotNull { m ->
                     val acc = data.accounts.firstOrNull { it.id == m.accountId }
-                    if (acc == null) null else QueueItem(
-                        id = newId(), roomId = room.id, accountId = acc.id,
-                        role = m.role, prompt = rolePrompt(m.role, room.name, room.goal)
-                    )
+                    if (acc == null) null else {
+                        val prompt = rolePrompt(m.role, room.name, room.goal)
+                        val msg = RelayMessage(
+                            id = newId(), roomId = room.id, toAccountId = acc.id,
+                            toRole = m.role, kind = "أمر", text = prompt, status = "queued"
+                        )
+                        QueueItem(
+                            id = newId(), roomId = room.id, accountId = acc.id,
+                            role = m.role, prompt = prompt, messageId = msg.id
+                        ) to msg
+                    }
                 }
-                update(data.copy(rooms = data.rooms + room, queue = data.queue + fresh))
+                update(data.copy(
+                    rooms = data.rooms + room,
+                    queue = data.queue + freshPairs.map { it.first },
+                    messages = data.messages + freshPairs.map { it.second }
+                ))
                 expandedRoomId = room.id
                 showForm = false
             }
@@ -773,8 +816,10 @@ internal fun ResultsScreen(data: AppData, update: (AppData) -> Unit) {
             data = data,
             onDismiss = { showForm = false },
             onSave = { saved ->
-                update(data.copy(results = data.results + saved))
+                val (newData, note) = data.captureResult(saved)
+                update(newData)
                 showForm = false
+                Toast.makeText(ctx, note, Toast.LENGTH_LONG).show()
             }
         )
     }
@@ -1049,7 +1094,7 @@ internal fun SettingsScreen(data: AppData, update: (AppData) -> Unit, replaceAll
             Gap(14)
             Text("النسخ الاحتياطي", fontWeight = FontWeight.Bold, fontSize = 16.sp)
             Text(
-                "تصدير/استيراد JSON للبيانات الوصفية فقط: حسابات كتسميات، مهام، غرف، قوالب، نتائج. لا كوكيز ولا جلسات ولا كلمات مرور ولا PIN.",
+                "تصدير/استيراد JSON للبيانات الوصفية فقط: حسابات كتسميات، مهام، غرف، رسائل تراسل، قوالب، نتائج. لا كوكيز ولا جلسات ولا كلمات مرور ولا PIN ولا توكن تيليجرام.",
                 fontSize = 13.sp
             )
             Row(
@@ -1082,6 +1127,8 @@ internal fun SettingsScreen(data: AppData, update: (AppData) -> Unit, replaceAll
                             "جهازك لا يدعم MULTI_PROFILE حاليًا، فالحسابات تتشارك جلسة WebView واحدة — حدّث Android System WebView.") + "\n" +
                             "• لا حقن JavaScript داخل muse.ai، لا إرسال تلقائي، لا Auto-OTP، لا جمع كلمات مرور أو أكواد.\n" +
                             "• الإرسال يدوي دائمًا: نسخ الأمر وفتح الحساب والإرسال بيدك، احترامًا لحدود الخدمة وحماية لحساباتك.\n" +
+                            "• محرك التراسل والبوت المنسق ينقلان وينسقان ويولّدان حزم سياق؛ الحسابات لا تتكلم وحدها وأنت تعتمد كل إرسال.\n" +
+                            "• جسر تيليجرام اختياري لبوتك الرسمي؛ توكنه مشفر على جهازك ولا يدخل النسخ الاحتياطية.\n" +
                             "• بياناتك محلية على هاتفك فقط؛ النسخة الاحتياطية لا تحتوي جلسات دخول.\n" +
                             "• إن نسيت PIN فلا استرجاع له من داخل التطبيق؛ احفظه في مكان آمن.",
                         fontSize = 14.sp
