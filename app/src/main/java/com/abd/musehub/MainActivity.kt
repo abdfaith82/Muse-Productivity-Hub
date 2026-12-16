@@ -1,0 +1,778 @@
+package com.abd.musehub
+
+import android.app.Activity
+import android.app.DownloadManager
+import android.content.Context
+import android.net.Uri
+import android.os.Bundle
+import android.os.Environment
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.webkit.CookieManager
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.material3.OutlinedTextField
+import androidx.webkit.ProfileStore
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+
+internal enum class Screen { DASHBOARD, ACCOUNTS, TASKS, ROOMS, MORE, TEMPLATES, RESULTS, MEDIA, SETTINGS, BROWSER }
+
+internal fun multiProfileSupported(): Boolean = try {
+    WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+} catch (e: Exception) {
+    false
+}
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent { HubApp() }
+    }
+}
+
+@Composable
+private fun HubApp() {
+    val ctx = LocalContext.current
+    var data by remember { mutableStateOf(Store.load(ctx)) }
+    var screen by remember { mutableStateOf(Screen.DASHBOARD) }
+    var browserAccountId by remember { mutableStateOf<String?>(null) }
+    var activeSessions by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var unlocked by remember { mutableStateOf(data.settings.pinHash.isEmpty()) }
+    var notice by remember { mutableStateOf<String?>(null) }
+
+    fun update(newData: AppData) {
+        data = newData
+        Store.save(ctx, newData)
+    }
+
+    val dark = data.settings.darkMode ?: isSystemInDarkTheme()
+    val activity = ctx as? Activity
+    SideEffect {
+        val window = activity?.window
+        if (window != null) {
+            if (data.settings.secureScreen) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        }
+    }
+
+    fun openAccount(account: Account) {
+        if (account.id !in activeSessions && activeSessions.size >= data.settings.maxActiveSessions) {
+            notice = "وصلت إلى حد الجلسات النشطة (${data.settings.maxActiveSessions}). أوقف حسابًا نشطًا من شاشة الحسابات أو ارفع الحد من الإعدادات."
+            return
+        }
+        activeSessions = activeSessions + account.id
+        update(data.copy(accounts = data.accounts.map {
+            if (it.id == account.id) it.copy(lastOpened = System.currentTimeMillis()) else it
+        }))
+        browserAccountId = account.id
+        screen = Screen.BROWSER
+    }
+
+    MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+            Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                if (!unlocked) {
+                    LockScreen(
+                        pinHash = data.settings.pinHash,
+                        onUnlock = { unlocked = true }
+                    )
+                } else if (screen == Screen.BROWSER) {
+                    val account = data.accounts.firstOrNull { it.id == browserAccountId }
+                    if (account == null) {
+                        screen = Screen.ACCOUNTS
+                    } else {
+                        BrowserScreen(
+                            account = account,
+                            onBack = { screen = Screen.ACCOUNTS },
+                            onStopSession = {
+                                activeSessions = activeSessions - account.id
+                                screen = Screen.ACCOUNTS
+                            }
+                        )
+                    }
+                } else {
+                    Scaffold(
+                        bottomBar = {
+                            NavigationBar {
+                                val items = listOf(
+                                    Screen.DASHBOARD to "اللوحة",
+                                    Screen.ACCOUNTS to "الحسابات",
+                                    Screen.TASKS to "المهام",
+                                    Screen.ROOMS to "الغرف",
+                                    Screen.MORE to "المزيد"
+                                )
+                                items.forEach { (s, label) ->
+                                    NavigationBarItem(
+                                        selected = screen == s ||
+                                            (s == Screen.MORE && screen in listOf(Screen.TEMPLATES, Screen.RESULTS, Screen.MEDIA, Screen.SETTINGS)),
+                                        onClick = { screen = s },
+                                        icon = { Text(label.take(1), fontWeight = FontWeight.Bold) },
+                                        label = { Text(label, fontSize = 12.sp) }
+                                    )
+                                }
+                            }
+                        }
+                    ) { padding ->
+                        Box(modifier = Modifier.padding(padding).fillMaxSize()) {
+                            when (screen) {
+                                Screen.DASHBOARD -> DashboardScreen(
+                                    data = data,
+                                    go = { screen = it },
+                                    openAccount = { openAccount(it) }
+                                )
+                                Screen.ACCOUNTS -> AccountsScreen(
+                                    data = data,
+                                    update = { update(it) },
+                                    activeSessions = activeSessions,
+                                    onStopSession = { activeSessions = activeSessions - it },
+                                    openAccount = { openAccount(it) },
+                                    showNotice = { notice = it }
+                                )
+                                Screen.TASKS -> TasksScreen(data = data, update = { update(it) })
+                                Screen.ROOMS -> RoomsScreen(
+                                    data = data,
+                                    update = { update(it) },
+                                    openAccount = { openAccount(it) }
+                                )
+                                Screen.MORE -> MoreScreen(go = { screen = it })
+                                Screen.TEMPLATES -> TemplatesScreen(data = data, update = { update(it) })
+                                Screen.RESULTS -> ResultsScreen(data = data, update = { update(it) })
+                                Screen.MEDIA -> MediaScreen()
+                                Screen.SETTINGS -> SettingsScreen(
+                                    data = data,
+                                    update = { update(it) },
+                                    replaceAll = { update(it) }
+                                )
+                                Screen.BROWSER -> {}
+                            }
+                        }
+                    }
+                }
+                if (notice != null) {
+                    AlertDialog(
+                        onDismissRequest = { notice = null },
+                        title = { Text("تنبيه") },
+                        text = { Text(notice ?: "") },
+                        confirmButton = { Button(onClick = { notice = null }) { Text("حسنًا") } }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LockScreen(pinHash: String, onUnlock: () -> Unit) {
+    var pin by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf("") }
+    Column(
+        modifier = Modifier.fillMaxSize().padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text("منظومة الإنتاجية", fontSize = 26.sp, fontWeight = FontWeight.Bold)
+        Gap(8)
+        Text("أدخل رمز PIN لفتح التطبيق")
+        Gap(16)
+        OutlinedTextField(
+            value = pin,
+            onValueChange = { pin = it.filter { c -> c.isDigit() }.take(8) },
+            label = { Text("PIN") },
+            visualTransformation = PasswordVisualTransformation(),
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        if (error.isNotEmpty()) {
+            Text(error, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 8.dp))
+        }
+        Gap(16)
+        Button(
+            onClick = {
+                if (sha256(pin) == pinHash) onUnlock() else error = "رمز غير صحيح"
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("فتح") }
+    }
+}
+
+@Composable
+private fun MoreScreen(go: (Screen) -> Unit) {
+    LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+        item { SectionTitle("المزيد") }
+        val entries = listOf(
+            Screen.TEMPLATES to ("مكتبة قوالب الأوامر" to "قوالب عربية جاهزة وقابلة للتعديل مع متغيرات"),
+            Screen.RESULTS to ("صندوق النتائج" to "لصق النتائج وتقييمها ومقارنتها وتصديرها"),
+            Screen.MEDIA to ("الوسائط والتنزيلات" to "ملفات نُزّلت من داخل حساباتك"),
+            Screen.SETTINGS to ("الإعدادات والأمان" to "المظهر، القفل، النسخ الاحتياطي، والحدود الصادقة")
+        )
+        items(entries) { (screen, pair) ->
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp).clickable { go(screen) }
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(pair.first, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Text(pair.second, fontSize = 14.sp)
+                }
+            }
+        }
+    }
+}
+
+// ---------- لوحة القيادة ----------
+
+@Composable
+private fun DashboardScreen(data: AppData, go: (Screen) -> Unit, openAccount: (Account) -> Unit) {
+    var query by remember { mutableStateOf("") }
+    val today = todayStr()
+    val todayTasks = data.tasks.filter { it.due == today && it.status != "منجزة" }
+    val overdue = data.tasks.filter { it.due.isNotEmpty() && it.due < today && it.status != "منجزة" }
+    val doneCount = data.tasks.count { it.status == "منجزة" }
+    val completion = if (data.tasks.isEmpty()) 0 else doneCount * 100 / data.tasks.size
+    val nextQueue = data.queue.filter { it.status == "بانتظار الإرسال" }
+
+    LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+        item {
+            Text("منظومة الإنتاجية", fontSize = 26.sp, fontWeight = FontWeight.Bold)
+            Text("Muse Productivity Hub — حساباتك كفريق إنتاج، والإرسال بيدك دائمًا", fontSize = 14.sp)
+            Gap(12)
+            Row(modifier = Modifier.fillMaxWidth()) {
+                StatCard("حسابات", data.accounts.size.toString(), Modifier.weight(1f))
+                StatCard("مهام اليوم", todayTasks.size.toString(), Modifier.weight(1f))
+                StatCard("متأخرة", overdue.size.toString(), Modifier.weight(1f))
+                StatCard("إنجاز", "$completion%", Modifier.weight(1f))
+            }
+            if (data.tasks.isNotEmpty()) {
+                LinearProgressIndicator(
+                    progress = completion / 100f,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
+                )
+            }
+            Field("بحث شامل: حساب، مهمة، قالب، نتيجة", query, { query = it })
+        }
+
+        if (query.isNotBlank()) {
+            val q = query.trim()
+            val foundAccounts = data.accounts.filter { it.name.contains(q, true) || it.emailLabel.contains(q, true) || it.group.contains(q, true) }
+            val foundTasks = data.tasks.filter { it.title.contains(q, true) || it.goal.contains(q, true) }
+            val foundTemplates = data.templates.filter { it.title.contains(q, true) || it.body.contains(q, true) }
+            val foundResults = data.results.filter { it.title.contains(q, true) || it.body.contains(q, true) || it.tags.contains(q, true) }
+            item { SectionTitle("نتائج البحث") }
+            if (foundAccounts.isEmpty() && foundTasks.isEmpty() && foundTemplates.isEmpty() && foundResults.isEmpty()) {
+                item { EmptyHint("لا نتائج مطابقة لـ «$q»") }
+            }
+            items(foundAccounts) { a ->
+                Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).clickable { openAccount(a) }) {
+                    Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        ColorDot(a.colorHex); HGap()
+                        Column {
+                            Text("حساب: ${a.name}", fontWeight = FontWeight.Bold)
+                            Text("${a.role} • ${a.group} • اضغط للفتح", fontSize = 13.sp)
+                        }
+                    }
+                }
+            }
+            items(foundTasks) { t ->
+                Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).clickable { go(Screen.TASKS) }) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text("مهمة: ${t.title}", fontWeight = FontWeight.Bold)
+                        Text("${t.status} • أولوية ${t.priority}", fontSize = 13.sp)
+                    }
+                }
+            }
+            items(foundTemplates) { t ->
+                Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).clickable { go(Screen.TEMPLATES) }) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text("قالب: ${t.title}", fontWeight = FontWeight.Bold)
+                        Text(t.category, fontSize = 13.sp)
+                    }
+                }
+            }
+            items(foundResults) { r ->
+                Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).clickable { go(Screen.RESULTS) }) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text("نتيجة: ${r.title}", fontWeight = FontWeight.Bold)
+                        Text(r.tags, fontSize = 13.sp)
+                    }
+                }
+            }
+        }
+
+        item { SectionTitle("قائمة الإرسال التالية") }
+        if (nextQueue.isEmpty()) {
+            item { EmptyHint("لا أوامر بانتظار الإرسال. أنشئ غرفة عمل وولّد قائمة إرسال من تبويب «الغرف».") }
+        } else {
+            items(nextQueue.take(5)) { q ->
+                val account = data.accounts.firstOrNull { it.id == q.accountId }
+                val room = data.rooms.firstOrNull { it.id == q.roomId }
+                Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).clickable { go(Screen.ROOMS) }) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text("${account?.name ?: "حساب محذوف"} — ${q.role}", fontWeight = FontWeight.Bold)
+                        Text("غرفة: ${room?.name ?: "—"} • اضغط لمتابعة الإرسال اليدوي", fontSize = 13.sp)
+                    }
+                }
+            }
+        }
+
+        item { SectionTitle("عبء كل حساب") }
+        if (data.accounts.isEmpty()) {
+            item {
+                EmptyHint("لا حسابات بعد. أضف أول حساب من تبويب «الحسابات»: الاسم والدور فقط، وسجّل الدخول بنفسك داخل جلسته المعزولة. التطبيق لا يطلب كلمة مرور أبدًا.")
+                Button(onClick = { go(Screen.ACCOUNTS) }, modifier = Modifier.fillMaxWidth()) { Text("إضافة حساب") }
+            }
+        } else {
+            items(data.accounts) { a ->
+                val open = data.tasks.count { it.accountId == a.id && it.status != "منجزة" }
+                val waiting = data.queue.count { it.accountId == a.id && it.status == "بانتظار الإرسال" }
+                Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ColorDot(a.colorHex); HGap()
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(a.name, fontWeight = FontWeight.Bold)
+                            Text("${a.role} • مهام مفتوحة: $open • أوامر بانتظار الإرسال: $waiting", fontSize = 13.sp)
+                        }
+                        OutlinedButton(onClick = { openAccount(a) }) { Text("فتح") }
+                    }
+                }
+            }
+        }
+
+        if (overdue.isNotEmpty()) {
+            item { SectionTitle("مهام متأخرة") }
+            items(overdue) { t ->
+                Card(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).clickable { go(Screen.TASKS) },
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(t.title, fontWeight = FontWeight.Bold)
+                        Text("الموعد: ${t.due} • ${t.status}", fontSize = 13.sp)
+                    }
+                }
+            }
+        }
+        item { Gap(24) }
+    }
+}
+
+// ---------- الحسابات ----------
+
+@Composable
+private fun AccountsScreen(
+    data: AppData,
+    update: (AppData) -> Unit,
+    activeSessions: Set<String>,
+    onStopSession: (String) -> Unit,
+    openAccount: (Account) -> Unit,
+    showNotice: (String) -> Unit
+) {
+    val ctx = LocalContext.current
+    var editing by remember { mutableStateOf<Account?>(null) }
+    var showForm by remember { mutableStateOf(false) }
+    var deleting by remember { mutableStateOf<Account?>(null) }
+    val supported = remember { multiProfileSupported() }
+
+    LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+        item {
+            SectionTitle("الحسابات المعزولة")
+            if (supported) {
+                Text(
+                    "جهازك يدعم جلسات WebView معزولة (MULTI_PROFILE): لكل حساب كوكيز وتخزين مستقلان.",
+                    fontSize = 14.sp,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            } else {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)
+                ) {
+                    Text(
+                        "تنبيه صادق: WebView في جهازك لا يدعم عزل البروفايلات (MULTI_PROFILE)، لذا ستتشارك الحسابات جلسة واحدة وقد يطرد تسجيل دخول حسابٍ حسابًا آخر. حدّث Android System WebView ثم أعد المحاولة.",
+                        modifier = Modifier.padding(12.dp),
+                        fontSize = 14.sp
+                    )
+                }
+            }
+            Text(
+                "الجلسات النشطة الآن: ${activeSessions.size} من ${data.settings.maxActiveSessions} — WebView واحد حي في كل مرة لتوفير الذاكرة.",
+                fontSize = 14.sp
+            )
+            Gap(8)
+            Button(
+                onClick = { editing = null; showForm = true },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("＋ إضافة حساب") }
+            Gap(8)
+        }
+        if (data.accounts.isEmpty()) {
+            item {
+                EmptyHint("لا حسابات بعد. أضف حسابًا بالاسم والدور والمجموعة، ثم افتحه وسجّل الدخول بنفسك داخل muse.ai. لن يطلب التطبيق كلمة مرورك أو أي كود.")
+            }
+        }
+        items(data.accounts) { a ->
+            Card(modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        ColorDot(a.colorHex, 22); HGap()
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(a.name, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                                listOf(a.emailLabel, a.role, a.group, a.status).filter { it.isNotBlank() }.joinToString(" • "),
+                                fontSize = 13.sp
+                            )
+                            Text("آخر فتح: ${fmtDate(a.lastOpened)}" + if (a.id in activeSessions) " • جلسة نشطة" else "", fontSize = 13.sp)
+                        }
+                    }
+                    if (a.notes.isNotBlank()) Text(a.notes, fontSize = 14.sp, modifier = Modifier.padding(top = 6.dp))
+                    Gap(8)
+                    SmallButtons(
+                        "فتح الحساب" to { openAccount(a) },
+                        "تعديل" to { editing = a; showForm = true },
+                        "إيقاف الجلسة" to { onStopSession(a.id); Toast.makeText(ctx, "أُوقفت جلسة ${a.name} في هذه الجلسة", Toast.LENGTH_SHORT).show() },
+                        "حذف" to { deleting = a }
+                    )
+                }
+            }
+        }
+        item { Gap(24) }
+    }
+
+    if (showForm) {
+        AccountFormDialog(
+            initial = editing,
+            onDismiss = { showForm = false },
+            onSave = { saved ->
+                val list = if (editing == null) data.accounts + saved
+                else data.accounts.map { if (it.id == saved.id) saved else it }
+                update(data.copy(accounts = list))
+                showForm = false
+            }
+        )
+    }
+
+    if (deleting != null) {
+        val target = deleting!!
+        ConfirmDialog(
+            title = "حذف حساب ${target.name}؟",
+            text = "سيُحذف من قائمتك. إن دعم الجهاز عزل البروفايلات سنحاول حذف بيانات جلسته أيضًا؛ قد يتطلب ذلك إعادة تشغيل التطبيق أولًا إن كانت الجلسة محمّلة في الذاكرة.",
+            confirmLabel = "حذف",
+            onDismiss = { deleting = null },
+            onConfirm = {
+                var msg = "حُذف الحساب من القائمة."
+                if (supported && target.id !in activeSessions) {
+                    msg = try {
+                        val deleted = ProfileStore.getInstance().deleteProfile("acct-" + target.id)
+                        if (deleted) "حُذف الحساب وبيانات جلسته المعزولة."
+                        else "حُذف الحساب من القائمة؛ لم توجد بيانات جلسة لحذفها."
+                    } catch (e: Exception) {
+                        "حُذف الحساب من القائمة، لكن تعذر حذف بيانات الجلسة الآن (${e.message}). أعد تشغيل التطبيق ثم احذف حسابًا بنفس الاسم إن أردت مسحها."
+                    }
+                } else if (target.id in activeSessions) {
+                    msg = "حُذف الحساب من القائمة. جلسته كانت نشطة، فلم تُمسح بياناتها؛ أعد تشغيل التطبيق لمسحها لاحقًا إن لزم."
+                }
+                onStopSession(target.id)
+                update(data.copy(
+                    accounts = data.accounts.filter { it.id != target.id },
+                    queue = data.queue.filter { it.accountId != target.id }
+                ))
+                deleting = null
+                showNotice(msg)
+            }
+        )
+    }
+}
+
+@Composable
+private fun AccountFormDialog(
+    initial: Account?,
+    onDismiss: () -> Unit,
+    onSave: (Account) -> Unit
+) {
+    var name by remember { mutableStateOf(initial?.name ?: "") }
+    var email by remember { mutableStateOf(initial?.emailLabel ?: "") }
+    var role by remember { mutableStateOf(initial?.role ?: "منفذ") }
+    var group by remember { mutableStateOf(initial?.group ?: "عام") }
+    var color by remember { mutableStateOf(initial?.colorHex ?: ACCOUNT_COLORS[0]) }
+    var notes by remember { mutableStateOf(initial?.notes ?: "") }
+    var status by remember { mutableStateOf(initial?.status ?: "جاهز") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (initial == null) "حساب جديد" else "تعديل حساب") },
+        text = {
+            LazyColumn {
+                item {
+                    Field("اسم الحساب *", name, { name = it })
+                    Field("البريد (تسمية فقط، اختياري)", email, { email = it })
+                    Text("الدور", fontWeight = FontWeight.Bold)
+                    ChipRow(ROLES, role) { role = it }
+                    Field("المجموعة", group, { group = it })
+                    Text("اللون", fontWeight = FontWeight.Bold)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        ACCOUNT_COLORS.forEach { hex ->
+                            Box(
+                                modifier = Modifier
+                                    .background(parseColor(hex), shape = androidx.compose.foundation.shape.CircleShape)
+                                    .clickable { color = hex }
+                                    .padding(if (hex == color) 4.dp else 0.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .background(parseColor(hex), shape = androidx.compose.foundation.shape.CircleShape)
+                                        .padding(11.dp)
+                                )
+                            }
+                        }
+                    }
+                    Text("الحالة", fontWeight = FontWeight.Bold)
+                    ChipRow(ACCOUNT_STATUSES, status) { status = it }
+                    Field("ملاحظات", notes, { notes = it }, singleLine = false, minLines = 2)
+                    Text("لا تُدخل كلمة مرور هنا أبدًا — تسجيل الدخول يتم داخل muse.ai فقط.", fontSize = 13.sp)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = name.isNotBlank(),
+                onClick = {
+                    onSave(
+                        (initial ?: Account(id = newId(), name = name.trim())).copy(
+                            name = name.trim(), emailLabel = email.trim(), role = role,
+                            group = group.trim().ifBlank { "عام" }, colorHex = color,
+                            notes = notes.trim(), status = status
+                        )
+                    )
+                }
+            ) { Text("حفظ") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
+    )
+}
+
+// ---------- المتصفح المعزول ----------
+
+@Composable
+private fun BrowserScreen(account: Account, onBack: () -> Unit, onStopSession: () -> Unit) {
+    val ctx = LocalContext.current
+    val supported = remember { multiProfileSupported() }
+    var pageTitle by remember { mutableStateOf("muse.ai") }
+    var loadError by remember { mutableStateOf<String?>(null) }
+    var loading by remember { mutableStateOf(true) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var fileCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+
+    val fileLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        val cb = fileCallback
+        fileCallback = null
+        if (cb != null) {
+            cb.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant).padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ColorDot(account.colorHex, 20); HGap()
+            Column(modifier = Modifier.weight(1f)) {
+                Text(account.name, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Text(
+                    if (supported) "جلسة معزولة • $pageTitle" else "بلا عزل بروفايل على هذا الجهاز • $pageTitle",
+                    fontSize = 12.sp
+                )
+            }
+            OutlinedButton(onClick = { webViewRef?.reload() }) { Text("تحديث", fontSize = 13.sp) }
+            HGap(6)
+            OutlinedButton(onClick = onStopSession) { Text("إيقاف", fontSize = 13.sp) }
+            HGap(6)
+            Button(onClick = onBack) { Text("رجوع", fontSize = 13.sp) }
+        }
+        if (loading) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        if (loadError != null) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                modifier = Modifier.fillMaxWidth().padding(10.dp)
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Text("تعذر تحميل الصفحة: $loadError", fontSize = 14.sp)
+                    Text("تحقق من اتصالك ثم اضغط تحديث. إن ظهرت صفحة انتظار أو تحقق، أكملها بنفسك داخل الموقع.", fontSize = 13.sp)
+                }
+            }
+        }
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { context ->
+                val webView = WebView(context)
+                webView.layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+                if (supported) {
+                    try {
+                        val profile = ProfileStore.getInstance().getOrCreateProfile("acct-" + account.id)
+                        WebViewCompat.setProfile(webView, profile)
+                    } catch (e: Exception) {
+                        Toast.makeText(context, "تعذر إنشاء بروفايل معزول: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+                webView.settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    cacheMode = WebSettings.LOAD_DEFAULT
+                    mediaPlaybackRequiresUserGesture = false
+                    setSupportMultipleWindows(false)
+                    javaScriptCanOpenWindowsAutomatically = false
+                    builtInZoomControls = true
+                    displayZoomControls = false
+                    loadWithOverviewMode = true
+                    useWideViewPort = true
+                }
+                CookieManager.getInstance().setAcceptCookie(true)
+                CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+                webView.webViewClient = object : WebViewClient() {
+                    override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                        loading = true
+                        loadError = null
+                    }
+
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        loading = false
+                        pageTitle = view?.title?.takeIf { it.isNotBlank() } ?: (url ?: "muse.ai")
+                        CookieManager.getInstance().flush()
+                    }
+
+                    override fun onReceivedError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        error: WebResourceError?
+                    ) {
+                        if (request?.isForMainFrame == true) {
+                            loading = false
+                            loadError = error?.description?.toString() ?: "خطأ شبكة"
+                        }
+                    }
+                }
+                webView.webChromeClient = object : WebChromeClient() {
+                    override fun onShowFileChooser(
+                        webView: WebView?,
+                        filePathCallback: ValueCallback<Array<Uri>>?,
+                        fileChooserParams: FileChooserParams?
+                    ): Boolean {
+                        fileCallback?.onReceiveValue(null)
+                        fileCallback = filePathCallback
+                        return try {
+                            fileLauncher.launch(arrayOf("*/*"))
+                            true
+                        } catch (e: Exception) {
+                            fileCallback = null
+                            false
+                        }
+                    }
+                }
+                webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+                    try {
+                        val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                        val request = DownloadManager.Request(Uri.parse(url)).apply {
+                            setMimeType(mimeType)
+                            addRequestHeader("User-Agent", userAgent)
+                            setTitle(fileName)
+                            setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                            setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, fileName)
+                        }
+                        val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                        dm.enqueue(request)
+                        Toast.makeText(context, "بدأ تنزيل $fileName — تجده في «الوسائط والتنزيلات»", Toast.LENGTH_LONG).show()
+                    } catch (e: Exception) {
+                        Toast.makeText(context, "تعذر بدء التنزيل: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+                webViewRef = webView
+                webView.loadUrl("https://muse.ai")
+                webView
+            }
+        )
+    }
+
+    DisposableEffect(account.id) {
+        onDispose {
+            fileCallback?.onReceiveValue(null)
+            fileCallback = null
+            webViewRef?.apply {
+                stopLoading()
+                loadUrl("about:blank")
+                destroy()
+            }
+            webViewRef = null
+        }
+    }
+}
