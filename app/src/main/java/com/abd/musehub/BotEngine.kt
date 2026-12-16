@@ -509,6 +509,9 @@ internal object EngineRunner {
 
 // ---------- عميل المحرك المستضاف (Cloudflare) ----------
 
+internal data class HostedRoom(val id: String, val name: String, val memberBotIds: List<String> = emptyList())
+internal data class HostedUpdate(val updateId: Long, val roomId: String, val fromName: String, val text: String)
+
 internal object HostedClient {
     private fun request(base: String, path: String, adminToken: String, body: JSONObject? = null): JSONObject {
         val url = base.trim().trimEnd('/') + path
@@ -548,20 +551,60 @@ internal object HostedClient {
         return "يعمل ✅ ${j.optString("service", "abd-bot-engine")} — إصدار ${j.optString("version", "?")}"
     }
 
-    fun listRooms(base: String, adminToken: String): List<Pair<String, String>> {
+    fun listRooms(base: String, adminToken: String): List<HostedRoom> {
         val arr = request(base, "/api/rooms", adminToken).optJSONArray("rooms") ?: JSONArray()
         return (0 until arr.length()).map {
             val r = arr.getJSONObject(it)
-            r.optString("id") to r.optString("name")
+            val members = r.optJSONArray("member_bot_ids") ?: JSONArray()
+            HostedRoom(
+                r.optString("id"), r.optString("name"),
+                (0 until members.length()).map { i -> members.optString(i) }
+            )
         }
     }
 
-    fun createRoom(base: String, adminToken: String, name: String, topic: String): Pair<String, String> {
+    fun createRoom(base: String, adminToken: String, name: String, topic: String): HostedRoom {
         val j = request(base, "/api/rooms", adminToken, JSONObject().apply {
             put("name", name); put("topic", topic)
         })
         val room = j.optJSONObject("room") ?: j
-        return room.optString("id") to room.optString("name", name)
+        return HostedRoom(room.optString("id"), room.optString("name", name), emptyList())
+    }
+
+    /** ينشئ بوتًا مستضافًا ويعيد (id, username, token) — التوكن يظهر مرة واحدة ويُحفظ مشفرًا في الهاتف. */
+    fun createBot(base: String, adminToken: String, name: String, username: String, role: String): Triple<String, String, String> {
+        val j = request(base, "/api/bots", adminToken, JSONObject().apply {
+            put("name", name); put("username", username); put("role", role); put("kind", "api")
+        })
+        val bot = j.optJSONObject("bot") ?: throw IllegalStateException("رد إنشاء البوت غير مفهوم")
+        return Triple(bot.optString("id"), bot.optString("username", username), j.optString("token"))
+    }
+
+    fun setMembers(base: String, adminToken: String, roomId: String, memberBotIds: List<String>) {
+        request(base, "/api/rooms/$roomId/members", adminToken, JSONObject().apply {
+            put("memberBotIds", JSONArray(memberBotIds))
+        })
+    }
+
+    fun botUpdates(base: String, botToken: String, offset: Long): List<HostedUpdate> {
+        val arr = request(base, "/bot$botToken/getUpdates?offset=$offset", "")
+            .optJSONArray("result") ?: JSONArray()
+        return (0 until arr.length()).mapNotNull {
+            val u = arr.getJSONObject(it)
+            val m = u.optJSONObject("message") ?: return@mapNotNull null
+            HostedUpdate(
+                updateId = u.optLong("update_id"),
+                roomId = m.optJSONObject("chat")?.optString("id") ?: "",
+                fromName = m.optJSONObject("from")?.optString("username") ?: "?",
+                text = m.optString("text")
+            )
+        }
+    }
+
+    fun botSend(base: String, botToken: String, roomId: String, text: String) {
+        request(base, "/bot$botToken/sendMessage", "", JSONObject().apply {
+            put("room_id", roomId); put("text", text)
+        })
     }
 
     fun messages(base: String, adminToken: String, roomId: String): List<String> {

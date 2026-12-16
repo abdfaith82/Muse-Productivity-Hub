@@ -39,6 +39,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -509,6 +510,7 @@ internal fun ChatRoomsScreen(
             }
         } else {
             HostedRoomsPanel(
+                data = data, update = update,
                 url = data.settings.hostedUrl,
                 token = { SecureStore.secret(ctx2, "hosted-admin") },
                 showNotice = showNotice,
@@ -1134,14 +1136,20 @@ curl -X POST http://127.0.0.1:${data.settings.localApiPort}/botTOKEN/sendMessage
 
 @Composable
 internal fun HostedRoomsPanel(
+    data: AppData,
+    update: (AppData) -> Unit,
     url: String,
     token: () -> String,
     showNotice: (String) -> Unit,
     autoLoad: Boolean = true
 ) {
+    val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    var rooms by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
-    var selectedRoom by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var rooms by remember { mutableStateOf<List<HostedRoom>>(emptyList()) }
+    var selectedRoom by remember { mutableStateOf<HostedRoom?>(null) }
+    var bridgeOn by remember { mutableStateOf(true) }
+    var bridgeBusy by remember { mutableStateOf<String?>(null) }
+    val dataState = androidx.compose.runtime.rememberUpdatedState(data)
     var roomName by remember { mutableStateOf("") }
     var messages by remember { mutableStateOf<List<String>>(emptyList()) }
     var input by remember { mutableStateOf("") }
@@ -1176,7 +1184,7 @@ internal fun HostedRoomsPanel(
         val room = selectedRoom ?: return
         scope.launch(Dispatchers.IO) {
             try {
-                val list = HostedClient.messages(url, token(), room.first)
+                val list = HostedClient.messages(url, token(), room.id)
                 withContext(Dispatchers.Main) { messages = list }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) { showNotice("تعذر جلب الرسائل: ${e.message}") }
@@ -1196,6 +1204,88 @@ internal fun HostedRoomsPanel(
         }
     }
 
+
+    // جسر النماذج: أثناء فتح التطبيق، منشن بوت مرتبط في غرفة مستضافة يشغّل نموذجه
+    // المحلي (المفتاح في الهاتف فقط) وينشر رده باسم البوت المستضاف.
+    LaunchedEffect(bridgeOn, url, data.hostedLinks.size) {
+        if (!bridgeOn || url.isBlank()) return@LaunchedEffect
+        val generation = EngineControl.generation
+        while (bridgeOn && EngineControl.generation == generation) {
+            val cur = dataState.value
+            for (link in cur.hostedLinks) {
+                if (!bridgeOn || EngineControl.generation != generation) break
+                val localBot = cur.botById(link.localBotId) ?: continue
+                if (!localBot.enabled || !localBot.autoReply) continue
+                val botToken = SecureStore.secret(ctx, "hostedbot:${link.localBotId}")
+                if (botToken.isBlank()) continue
+                try {
+                    val updates = withContext(Dispatchers.IO) {
+                        HostedClient.botUpdates(url, botToken, link.offset)
+                    }
+                    for (u in updates) {
+                        val mentioned = u.text.lowercase().contains("@" + link.username.lowercase()) ||
+                            u.text.trim().startsWith("/all")
+                        val nextOffset = u.updateId + 1
+                        withContext(Dispatchers.Main) {
+                            val d = dataState.value
+                            update(d.copy(hostedLinks = d.hostedLinks.map {
+                                if (it.localBotId == link.localBotId) it.copy(offset = nextOffset) else it
+                            }))
+                        }
+                        if (!mentioned || u.fromName == localBot.name) continue
+                        // حماية حلقات: رسائل بوتات متتالية منذ آخر رسالة من عبد
+                        val roomMsgs = withContext(Dispatchers.IO) {
+                            HostedClient.messages(url, token(), u.roomId)
+                        }
+                        val trailingBots = roomMsgs.asReversed()
+                            .takeWhile { !it.startsWith("عبد:") }.size
+                        if (trailingBots >= cur.settings.engineMaxTurns) {
+                            withContext(Dispatchers.Main) {
+                                showNotice("توقف جسر «${localBot.name}» عند حد الأدوار (${cur.settings.engineMaxTurns}). اذكر بوتًا من جديد لبدء سلسلة جديدة.")
+                            }
+                            continue
+                        }
+                        withContext(Dispatchers.Main) { bridgeBusy = localBot.name }
+                        val transcript = roomMsgs.takeLast(20).joinToString("\n\n")
+                        val system = (localBot.systemPrompt.ifBlank {
+                            "أنت ${localBot.name} ودورك ${localBot.role} في فريق عمل. التزم بدورك، وكن عمليًا ومختصرًا."
+                        }) + "\nأنت بوت @${link.username} في غرفة مستضافة. رد باسمك على آخر رسالة، وإذا احتجت عضوًا آخر فاذكره بمنشن @username ليتابع. رد بالعربية ما لم يُطلب غير ذلك."
+                        val reply = withContext(Dispatchers.IO) {
+                            when (localBot.kind) {
+                                "webhook" -> WebhookClient.call(
+                                    ctx, localBot,
+                                    ChatRoomDef(id = u.roomId, chatId = 0, name = "غرفة مستضافة"),
+                                    ChatMsg(id = u.updateId.toString(), roomId = u.roomId, fromName = u.fromName, text = u.text),
+                                    transcript
+                                ).text
+                                "local" -> localBotReply(
+                                    localBot,
+                                    ChatMsg(id = u.updateId.toString(), roomId = u.roomId, fromName = u.fromName, text = u.text),
+                                    cur, ChatRoomDef(id = u.roomId, chatId = 0, name = "غرفة مستضافة")
+                                )
+                                else -> ProviderClient.call(ctx, localBot, system, transcript).text
+                            }
+                        }
+                        if (EngineControl.generation == generation && bridgeOn) {
+                            withContext(Dispatchers.IO) { HostedClient.botSend(url, botToken, u.roomId, reply) }
+                            withContext(Dispatchers.Main) {
+                                if (selectedRoom?.id == u.roomId) refreshMessages()
+                            }
+                        }
+                        withContext(Dispatchers.Main) { bridgeBusy = null }
+                        delay(cur.settings.engineCooldownSec * 1000L)
+                    }
+                } catch (e: Exception) {
+                    withContext(Dispatchers.Main) {
+                        bridgeBusy = null
+                        showNotice("جسر «${localBot.name}»: ${e.message}")
+                    }
+                }
+            }
+            delay(4000)
+        }
+    }
+
     LaunchedEffect(url) { if (autoLoad) refreshRooms() }
 
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -1210,7 +1300,7 @@ internal fun HostedRoomsPanel(
                     runAsync({
                         val created = HostedClient.createRoom(url, token(), roomName.trim(), "")
                         selectedRoom = created
-                        "أُنشئت غرفة «${created.second}» على المستضاف ✅"
+                        "أُنشئت غرفة «${created.name}» على المستضاف ✅"
                     }, after = { roomName = ""; refreshRooms(); refreshMessages() })
                 }
             ) { Text("إنشاء") }
@@ -1240,20 +1330,20 @@ internal fun HostedRoomsPanel(
                         refreshMessages()
                     },
                 colors = CardDefaults.cardColors(
-                    containerColor = if (selectedRoom?.first == room.first)
+                    containerColor = if (selectedRoom?.id == room.id)
                         MaterialTheme.colorScheme.primaryContainer
                     else MaterialTheme.colorScheme.surfaceVariant
                 )
             ) {
                 Column(modifier = Modifier.padding(12.dp)) {
-                    Text("☁️ ${room.second}", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Text("☁️ ${room.name}", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                     Text("مستضافة على Cloudflare • اضغط لفتح المحادثة", fontSize = 13.sp)
                 }
             }
         }
         selectedRoom?.let { room ->
             Gap(8)
-            SectionTitle("رسائل «${room.second}» ☁️")
+            SectionTitle("رسائل «${room.name}» ☁️")
             SmallButtons("🔄 تحديث الرسائل" to { refreshMessages() })
             if (messages.isEmpty()) EmptyHint("لا رسائل بعد في هذه الغرفة المستضافة.")
             messages.forEach { line ->
@@ -1273,12 +1363,91 @@ internal fun HostedRoomsPanel(
                         val text = input
                         input = ""
                         runAsync(
-                            { HostedClient.send(url, token(), room.first, text) },
+                            { HostedClient.send(url, token(), room.id, text) },
                             after = { refreshMessages() }
                         )
                     }
                 ) { Text("إرسال") }
             }
+        }
+
+        Gap(14)
+        SectionTitle("جسر النماذج 🤖☁️")
+        Text(
+            "اربط بوت API محليًا ببوت مستضاف: عند منشنه في غرفة مستضافة أثناء فتح التطبيق يرد نموذجك تلقائيًا باسم البوت. مفتاح النموذج يبقى في هاتفك فقط ولا يُرسل للخادم أبدًا، وحماية الحلقات بحد الأدوار من إعدادات المحرك.",
+            fontSize = 13.sp
+        )
+        val autoBots = data.bots.filter { it.enabled && it.kind in listOf("api", "webhook", "local") }
+        if (autoBots.isEmpty()) {
+            EmptyHint("لا بوتات API محلية بعد. أنشئ بوتًا من تبويب «البوتات» بمفتاح نموذجك، ثم اربطه هنا.")
+        }
+        autoBots.forEach { bot ->
+            val link = data.hostedLinks.firstOrNull { it.localBotId == bot.id }
+            Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Text("${bot.icon} ${bot.name}  @${bot.username}", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text(
+                        if (link != null) "مرتبط ببوت مستضاف @${link.username} ✅" else "غير مرتبط بعد",
+                        fontSize = 13.sp
+                    )
+                    if (link == null) {
+                        OutlinedButton(
+                            enabled = !loading,
+                            onClick = {
+                                loading = true
+                                scope.launch(Dispatchers.IO) {
+                                    try {
+                                        val (hid, huname, htoken) = HostedClient.createBot(
+                                            url, token(), bot.name, bot.username, bot.role
+                                        )
+                                        if (htoken.isBlank()) throw IllegalStateException("الخادم لم يعد توكن البوت")
+                                        SecureStore.saveSecret(ctx, "hostedbot:${bot.id}", htoken)
+                                        withContext(Dispatchers.Main) {
+                                            loading = false
+                                            val d = dataState.value
+                                            update(d.copy(hostedLinks = d.hostedLinks +
+                                                HostedBotLink(bot.id, hid, huname)))
+                                            showNotice("رُبط «${bot.name}» ببوت مستضاف @${huname} ✅ أضفه عضوًا في الغرفة أدناه.")
+                                        }
+                                    } catch (e: Exception) {
+                                        withContext(Dispatchers.Main) {
+                                            loading = false
+                                            showNotice("تعذر ربط البوت: ${e.message}")
+                                        }
+                                    }
+                                }
+                            }
+                        ) { Text("إنشاء وربط بوت مستضاف") }
+                    }
+                }
+            }
+        }
+        if (data.hostedLinks.isNotEmpty()) {
+            val room = selectedRoom
+            if (room != null) {
+                Button(
+                    enabled = !loading,
+                    onClick = {
+                        runAsync({
+                            val members = (room.memberBotIds + data.hostedLinks.map { it.hostedBotId }).distinct()
+                            HostedClient.setMembers(url, token(), room.id, members)
+                            "أُضيفت البوتات المرتبطة أعضاء في «${room.name}» ✅ اذكر بوتًا بمنشن @username ليرد، وردّه بمنشن غيره يشغّل التالي."
+                        }, after = { refreshRooms() })
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("إضافة البوتات المرتبطة أعضاء في «${room.name}»") }
+            } else {
+                Text("افتح غرفة مستضافة أعلاه لإضافة البوتات المرتبطة أعضاء فيها.", fontSize = 13.sp)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("الجسر يعمل أثناء فتح التطبيق", modifier = Modifier.weight(1f), fontSize = 14.sp)
+                Switch(checked = bridgeOn, onCheckedChange = { bridgeOn = it })
+            }
+            if (bridgeBusy != null) Text("🤖 ${bridgeBusy} يفكر الآن…", fontSize = 13.sp)
+            OutlinedButton(
+                onClick = { EngineControl.stopAll(); bridgeOn = false; bridgeBusy = null },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("⛔ إيقاف فوري للجسر والمحرك") }
         }
     }
 }
@@ -1354,7 +1523,7 @@ internal fun HostedScreen(
             if (url.isBlank()) {
                 EmptyHint("احفظ رابط المحرك والتوكن أعلاه أولًا، ثم ستُجلب الغرف هنا وفي تبويب الغرف.")
             } else {
-                HostedRoomsPanel(url = url, token = { token() }, showNotice = showNotice, autoLoad = true)
+                HostedRoomsPanel(data = data, update = update, url = url, token = { token() }, showNotice = showNotice, autoLoad = true)
             }
             Gap(24)
         }

@@ -158,7 +158,16 @@ internal data class AppData(
     val engineLogs: List<EngineLog> = emptyList(),
     val typingBots: List<String> = emptyList(),
     val nextUpdateId: Long = 1L,
-    val nextChatId: Long = 1001L
+    val nextChatId: Long = 1001L,
+    val hostedLinks: List<HostedBotLink> = emptyList()
+)
+
+/** ربط بوت محلي ببوت مستضاف على Cloudflare. توكن البوت المستضاف في SecureStore فقط، لا هنا. */
+internal data class HostedBotLink(
+    val localBotId: String,
+    val hostedBotId: String,
+    val username: String,
+    val offset: Long = 0L
 )
 
 
@@ -547,6 +556,14 @@ internal object Store {
                 })
             }
         })
+        o.put("hostedLinks", JSONArray().apply {
+            d.hostedLinks.forEach { l ->
+                put(JSONObject().apply {
+                    put("localBotId", l.localBotId); put("hostedBotId", l.hostedBotId)
+                    put("username", l.username); put("offset", l.offset)
+                })
+            }
+        })
         o.put("nextUpdateId", d.nextUpdateId)
         o.put("nextChatId", d.nextChatId)
         o.put("mergeNote", d.mergeNote)
@@ -780,7 +797,17 @@ internal object Store {
                 isError = l.optBoolean("isError", false), createdAt = l.optLong("createdAt", 0L)
             )
         }
+        val hostedLinks = mutableListOf<HostedBotLink>()
+        val hla = arr("hostedLinks")
+        for (i in 0 until hla.length()) {
+            val l = hla.getJSONObject(i)
+            hostedLinks += HostedBotLink(
+                localBotId = l.optString("localBotId"), hostedBotId = l.optString("hostedBotId"),
+                username = l.optString("username"), offset = l.optLong("offset", 0L)
+            )
+        }
         return AppData(
+            hostedLinks = hostedLinks,
             accounts = accounts, tasks = tasks, rooms = rooms, queue = queue,
             templates = if (templates.isEmpty()) builtinTemplates() else templates,
             results = results, mergeNote = o.optString("mergeNote"), settings = settings,

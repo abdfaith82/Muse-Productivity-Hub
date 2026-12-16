@@ -141,6 +141,16 @@ export class Registry {
           .map((r) => ({ ...r, member_bot_ids: JSON.parse(r.member_bot_ids || "[]") }));
         return json({ ok: true, rooms });
       }
+      if (path === "/internal/room-members" && req.method === "POST") {
+        const b = await readBody(req);
+        const rows = this.sql.exec("SELECT * FROM rooms WHERE id=?", String(b.id || "")).toArray() as any[];
+        if (!rows.length) return err("الغرفة غير موجودة", 404);
+        const members: string[] = Array.isArray(b.memberBotIds)
+          ? [...new Set<string>(b.memberBotIds.map((x: any) => String(x)))] : [];
+        this.sql.exec("UPDATE rooms SET member_bot_ids=? WHERE id=?", JSON.stringify(members), String(b.id));
+        const r = rows[0];
+        return json({ ok: true, room: { ...r, member_bot_ids: members } });
+      }
       if (path === "/internal/room") {
         const id = url.searchParams.get("id") || "";
         const chatId = Number(url.searchParams.get("chat_id") || 0);
@@ -388,6 +398,15 @@ export default {
         }
         if (path === "/api/rooms" && req.method === "GET") {
           return json(await registryJson(env, "/internal/rooms"));
+        }
+        const membersMatch = path.match(/^\/api\/rooms\/([^/]+)\/members$/);
+        if (membersMatch && req.method === "POST") {
+          const body = await readBody(req);
+          const data = await registryJson(env, "/internal/room-members", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: decodeURIComponent(membersMatch[1]), memberBotIds: body.memberBotIds || [] }),
+          });
+          return json(data, data.ok ? 200 : 400);
         }
         const roomMatch = path.match(/^\/api\/rooms\/([^/]+)\/(messages|ws)$/);
         if (roomMatch) {
