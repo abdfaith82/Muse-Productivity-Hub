@@ -300,7 +300,8 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                     data = data,
                                     update = { update(it) },
                                     openAccount = { openAccount(it) },
-                                    showNotice = { notice = it }
+                                    showNotice = { notice = it },
+                                    goHosted = { navigate(Screen.HOSTED) }
                                 )
                                 Screen.BOTS -> BotsScreen(
                                     data = data,

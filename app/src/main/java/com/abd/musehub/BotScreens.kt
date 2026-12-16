@@ -422,7 +422,8 @@ internal fun ChatRoomsScreen(
     data: AppData,
     update: (AppData) -> Unit,
     openAccount: (Account) -> Unit,
-    showNotice: (String) -> Unit
+    showNotice: (String) -> Unit,
+    goHosted: () -> Unit = {}
 ) {
     var selectedRoomId by remember { mutableStateOf<String?>(null) }
     var creating by remember { mutableStateOf(false) }
@@ -458,8 +459,10 @@ internal fun ChatRoomsScreen(
             )
             Gap(8)
             if (data.chatRooms.isEmpty()) {
-                EmptyHint("لا غرف بعد. أنشئ بوتين على الأقل من تبويب البوتات، ثم اصنع أول غرفة واذكر بوتًا بمنشن @username.")
+                EmptyHint("لا غرف محلية بعد. أنشئ بوتين على الأقل من تبويب البوتات، ثم اصنع أول غرفة واذكر بوتًا بمنشن @username.")
             }
+            Gap(6)
+            SectionTitle("الغرف المحلية 📱")
         }
         items(data.chatRooms) { r ->
             val last = data.chatMsgs.lastOrNull { it.roomId == r.id }
@@ -472,7 +475,7 @@ internal fun ChatRoomsScreen(
                     .clickable { selectedRoomId = r.id }
             ) {
                 Column(modifier = Modifier.padding(14.dp)) {
-                    Text("💬 ${r.name}", fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                    Text("💬 ${r.name}  •  محلية", fontWeight = FontWeight.Bold, fontSize = 17.sp)
                     Text(
                         "${r.mode} • ${r.memberBotIds.size} بوت • chat_id=${r.chatId}" +
                             if (typing) " • يكتب الآن…" else "",
@@ -493,6 +496,26 @@ internal fun ChatRoomsScreen(
                 }
             }
         }
+    }
+    // الغرف المستضافة مدمجة في نفس التبويب
+    item {
+        val ctx2 = LocalContext.current
+        Gap(14)
+        SectionTitle("الغرف المستضافة ☁️")
+        if (data.settings.hostedUrl.isBlank() || !SecureStore.hasSecret(ctx2, "hosted-admin")) {
+            EmptyHint("المحرك المستضاف غير مضبوط بعد. اضبط رابطه وتوكنه مرة واحدة، وستظهر غرفه هنا تلقائيًا بجانب المحلية.")
+            Button(onClick = goHosted, modifier = Modifier.fillMaxWidth()) {
+                Text("ضبط المحرك المستضاف")
+            }
+        } else {
+            HostedRoomsPanel(
+                url = data.settings.hostedUrl,
+                token = { SecureStore.secret(ctx2, "hosted-admin") },
+                showNotice = showNotice,
+                autoLoad = true
+            )
+        }
+        Gap(24)
     }
     if (creating) {
         ChatRoomFormDialog(
@@ -1107,6 +1130,159 @@ curl -X POST http://127.0.0.1:${data.settings.localApiPort}/botTOKEN/sendMessage
 
 // ---------- المحرك المستضاف Cloudflare ----------
 
+// ---------- لوحة الغرف المستضافة (تُستخدم في تبويب الغرف وشاشة المحرك المستضاف) ----------
+
+@Composable
+internal fun HostedRoomsPanel(
+    url: String,
+    token: () -> String,
+    showNotice: (String) -> Unit,
+    autoLoad: Boolean = true
+) {
+    val scope = rememberCoroutineScope()
+    var rooms by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var selectedRoom by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var roomName by remember { mutableStateOf("") }
+    var messages by remember { mutableStateOf<List<String>>(emptyList()) }
+    var input by remember { mutableStateOf("") }
+    var loading by remember { mutableStateOf(false) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+    var loadedOnce by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = selectedRoom != null) {
+        selectedRoom = null
+        messages = emptyList()
+    }
+
+    fun refreshRooms() {
+        if (url.isBlank()) return
+        loading = true
+        scope.launch(Dispatchers.IO) {
+            try {
+                val list = HostedClient.listRooms(url, token())
+                withContext(Dispatchers.Main) {
+                    rooms = list; loading = false; loadError = null; loadedOnce = true
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    loading = false; loadedOnce = true
+                    loadError = "تعذر جلب الغرف المستضافة: ${e.message}"
+                }
+            }
+        }
+    }
+
+    fun refreshMessages() {
+        val room = selectedRoom ?: return
+        scope.launch(Dispatchers.IO) {
+            try {
+                val list = HostedClient.messages(url, token(), room.first)
+                withContext(Dispatchers.Main) { messages = list }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) { showNotice("تعذر جلب الرسائل: ${e.message}") }
+            }
+        }
+    }
+
+    fun runAsync(block: () -> String, after: () -> Unit = {}) {
+        loading = true
+        scope.launch(Dispatchers.IO) {
+            val result = try { block() } catch (e: Exception) { "خطأ: ${e.message}" }
+            withContext(Dispatchers.Main) {
+                loading = false
+                showNotice(result)
+                after()
+            }
+        }
+    }
+
+    LaunchedEffect(url) { if (autoLoad) refreshRooms() }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(modifier = Modifier.weight(1f)) {
+                Field("اسم غرفة مستضافة جديدة", roomName, { roomName = it })
+            }
+            HGap(8)
+            Button(
+                enabled = roomName.isNotBlank() && !loading,
+                onClick = {
+                    runAsync({
+                        val created = HostedClient.createRoom(url, token(), roomName.trim(), "")
+                        selectedRoom = created
+                        "أُنشئت غرفة «${created.second}» على المستضاف ✅"
+                    }, after = { roomName = ""; refreshRooms(); refreshMessages() })
+                }
+            ) { Text("إنشاء") }
+        }
+        SmallButtons("🔄 تحديث الغرف المستضافة" to { refreshRooms() })
+        if (loading) Text("جارٍ جلب الغرف المستضافة…", fontSize = 13.sp)
+        if (loadError != null) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Text(loadError ?: "", fontSize = 14.sp)
+                    Text("غرفك المحلية تعمل كالمعتاد؛ تحقق من الرابط والتوكن في «المزيد ← المحرك المستضاف» ثم أعد المحاولة.", fontSize = 13.sp)
+                    Gap(6)
+                    OutlinedButton(onClick = { refreshRooms() }) { Text("إعادة المحاولة") }
+                }
+            }
+        } else if (loadedOnce && rooms.isEmpty() && !loading) {
+            EmptyHint("لا غرف مستضافة بعد. أنشئ أول غرفة من الحقل أعلاه.")
+        }
+        rooms.forEach { room ->
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                    .clickable {
+                        selectedRoom = room
+                        refreshMessages()
+                    },
+                colors = CardDefaults.cardColors(
+                    containerColor = if (selectedRoom?.first == room.first)
+                        MaterialTheme.colorScheme.primaryContainer
+                    else MaterialTheme.colorScheme.surfaceVariant
+                )
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Text("☁️ ${room.second}", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Text("مستضافة على Cloudflare • اضغط لفتح المحادثة", fontSize = 13.sp)
+                }
+            }
+        }
+        selectedRoom?.let { room ->
+            Gap(8)
+            SectionTitle("رسائل «${room.second}» ☁️")
+            SmallButtons("🔄 تحديث الرسائل" to { refreshMessages() })
+            if (messages.isEmpty()) EmptyHint("لا رسائل بعد في هذه الغرفة المستضافة.")
+            messages.forEach { line ->
+                Card(modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+                    Text(line, fontSize = 14.sp, modifier = Modifier.padding(12.dp))
+                }
+            }
+            Gap(6)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(modifier = Modifier.weight(1f)) {
+                    Field("رسالة إلى الغرفة المستضافة…", input, { input = it }, singleLine = false)
+                }
+                HGap(8)
+                Button(
+                    enabled = input.isNotBlank() && !loading,
+                    onClick = {
+                        val text = input
+                        input = ""
+                        runAsync(
+                            { HostedClient.send(url, token(), room.first, text) },
+                            after = { refreshMessages() }
+                        )
+                    }
+                ) { Text("إرسال") }
+            }
+        }
+    }
+}
+
 @Composable
 internal fun HostedScreen(
     data: AppData,
@@ -1118,16 +1294,6 @@ internal fun HostedScreen(
     var url by remember { mutableStateOf(data.settings.hostedUrl) }
     var adminToken by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
-    var rooms by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
-    var selectedRoom by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var roomName by remember { mutableStateOf("") }
-    var messages by remember { mutableStateOf<List<String>>(emptyList()) }
-    var input by remember { mutableStateOf("") }
-
-    BackHandler(enabled = selectedRoom != null) {
-        selectedRoom = null
-        messages = emptyList()
-    }
 
     fun token(): String = adminToken.ifBlank { SecureStore.secret(ctx, "hosted-admin") }
     fun runAsync(block: () -> String, after: () -> Unit = {}) {
@@ -1149,28 +1315,6 @@ internal fun HostedScreen(
             }
         }
     }
-    fun refreshRooms() {
-        scope.launch(Dispatchers.IO) {
-            try {
-                val list = HostedClient.listRooms(url, token())
-                withContext(Dispatchers.Main) { rooms = list }
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) { showNotice("تعذر جلب الغرف: ${e.message}") }
-            }
-        }
-    }
-    fun refreshMessages() {
-        val room = selectedRoom ?: return
-        scope.launch(Dispatchers.IO) {
-            try {
-                val list = HostedClient.messages(url, token(), room.first)
-                withContext(Dispatchers.Main) { messages = list }
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) { showNotice("تعذر جلب الرسائل: ${e.message}") }
-            }
-        }
-    }
-
     LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         item {
             SectionTitle("المحرك المستضاف ☁️")
@@ -1201,78 +1345,19 @@ internal fun HostedScreen(
                     update(data.copy(settings = data.settings.copy(hostedUrl = url.trim())))
                     showNotice("حُفظ الرابط، والتوكن مشفرًا داخل الهاتف فقط.")
                 },
-                "🩺 اختبار /health" to { runAsync({ HostedClient.health(url) }) },
-                "🔄 جلب الغرف" to { refreshRooms() }
+                "🩺 اختبار /health" to { runAsync({ HostedClient.health(url) }) }
             )
             if (busy) Text("جارٍ الاتصال…", fontSize = 13.sp)
             Gap(10)
-            SectionTitle("غرف المستضاف")
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(modifier = Modifier.weight(1f)) {
-                    Field("اسم غرفة مستضافة جديدة", roomName, { roomName = it })
-                }
-                HGap(8)
-                Button(
-                    enabled = roomName.isNotBlank() && !busy,
-                    onClick = {
-                        runAsync({
-                            val created = HostedClient.createRoom(url, token(), roomName.trim(), "")
-                            selectedRoom = created
-                            "أُنشئت غرفة «${created.second}» على المستضاف ✅"
-                        }, after = { refreshRooms(); refreshMessages() })
-                    }
-                ) { Text("إنشاء") }
+            SectionTitle("غرف المستضاف ☁️")
+            Text("تظهر هذه الغرف نفسها مدمجة في تبويب «الغرف» بجانب المحلية.", fontSize = 13.sp)
+            if (url.isBlank()) {
+                EmptyHint("احفظ رابط المحرك والتوكن أعلاه أولًا، ثم ستُجلب الغرف هنا وفي تبويب الغرف.")
+            } else {
+                HostedRoomsPanel(url = url, token = { token() }, showNotice = showNotice, autoLoad = true)
             }
-            if (rooms.isEmpty()) {
-                EmptyHint("لا غرف معروضة بعد. احفظ الرابط والتوكن ثم اضغط «جلب الغرف»، أو أنشئ غرفة جديدة.")
-            }
-        }
-        items(rooms) { room ->
-            Card(
-                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
-                    .clickable {
-                        selectedRoom = room
-                        refreshMessages()
-                    },
-                colors = CardDefaults.cardColors(
-                    containerColor = if (selectedRoom?.first == room.first)
-                        MaterialTheme.colorScheme.primaryContainer
-                    else MaterialTheme.colorScheme.surfaceVariant
-                )
-            ) {
-                Text("☁️ ${room.second}  (${room.first})", modifier = Modifier.padding(12.dp), fontSize = 14.sp)
-            }
-        }
-        item {
-            selectedRoom?.let { room ->
-                Gap(8)
-                SectionTitle("رسائل «${room.second}»")
-                SmallButtons("🔄 تحديث الرسائل" to { refreshMessages() })
-                if (messages.isEmpty()) EmptyHint("لا رسائل بعد في هذه الغرفة المستضافة.")
-                messages.forEach { line ->
-                    Card(modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
-                        Text(line, fontSize = 14.sp, modifier = Modifier.padding(12.dp))
-                    }
-                }
-                Gap(6)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(modifier = Modifier.weight(1f)) {
-                        Field("رسالة إلى الغرفة المستضافة…", input, { input = it }, singleLine = false)
-                    }
-                    HGap(8)
-                    Button(
-                        enabled = input.isNotBlank() && !busy,
-                        onClick = {
-                            val text = input
-                            input = ""
-                            runAsync(
-                                { HostedClient.send(url, token(), room.first, text) },
-                                after = { refreshMessages() }
-                            )
-                        }
-                    ) { Text("إرسال") }
-                }
-            }
+            Gap(24)
         }
     }
+
 }
