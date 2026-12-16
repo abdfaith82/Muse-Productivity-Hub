@@ -497,7 +497,6 @@ internal fun ChatRoomsScreen(
                 }
             }
         }
-    }
     // الغرف المستضافة مدمجة في نفس التبويب
     item {
         val ctx2 = LocalContext.current
@@ -518,6 +517,7 @@ internal fun ChatRoomsScreen(
             )
         }
         Gap(24)
+    }
     }
     if (creating) {
         ChatRoomFormDialog(
