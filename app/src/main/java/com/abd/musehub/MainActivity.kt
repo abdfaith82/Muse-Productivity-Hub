@@ -679,8 +679,8 @@ private fun BrowserScreen(account: Account, onBack: () -> Unit, onStopSession: (
                 )
                 if (supported) {
                     try {
-                        val profile = ProfileStore.getInstance().getOrCreateProfile("acct-" + account.id)
-                        WebViewCompat.setProfile(webView, profile)
+                        ProfileStore.getInstance().getOrCreateProfile("acct-" + account.id)
+                        WebViewCompat.setProfile(webView, "acct-" + account.id)
                     } catch (e: Exception) {
                         Toast.makeText(context, "تعذر إنشاء بروفايل معزول: ${e.message}", Toast.LENGTH_LONG).show()
                     }
