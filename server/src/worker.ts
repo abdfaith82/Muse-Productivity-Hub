@@ -7,6 +7,10 @@
 // التوكن الجديد: <botId>:abd_<سر عشوائي 32 بايت hex> يظهر مرة واحدة عند الإنشاء/التدوير،
 // ويُحفظ مجزأ SHA-256 فقط. التوكنات القديمة abd_<hex> تبقى صالحة (بحث بالتجزئة).
 // الأسرار: ADMIN_TOKEN يُضبط كسر في Cloudflare، ولا يوجد أي سر في هذا الملف أو في السجلات.
+// جسر تيليجرام (v3.3): /telegram/webhook/<botRef> يستقبل تحديثات بوت عبد الرسمي
+// بسر Webhook، ويرحّل بين مجموعة تيليجرام وغرفة مستضافة باتجاهين. توكن بوت
+// تيليجرام يُدخل من التطبيق عبر Admin API ويُحفظ مشفرًا AES-GCM بمفتاح مشتق
+// من ADMIN_TOKEN (سر Cloudflare)؛ تغيير ADMIN_TOKEN يعني إعادة إدخال التوكن.
 
 export interface Env {
   CHAT_ROOM: DurableObjectNamespace;
@@ -14,7 +18,7 @@ export interface Env {
   ADMIN_TOKEN?: string;
 }
 
-const VERSION = "3.2";
+const VERSION = "3.3";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -96,6 +100,82 @@ async function hmacSha256Hex(keyText: string, message: string): Promise<string> 
   const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message));
   return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
+
+// ---------- جسر تيليجرام: تشفير التوكن واستدعاء Bot API الرسمي ----------
+function b64encode(bytes: Uint8Array): string {
+  let bin = "";
+  bytes.forEach((b) => { bin += String.fromCharCode(b); });
+  return btoa(bin);
+}
+function b64decode(text: string): Uint8Array {
+  const bin = atob(text);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+async function tgCryptoKey(env: Env): Promise<CryptoKey> {
+  if (!env.ADMIN_TOKEN) {
+    throw new HttpError(503, "ADMIN_TOKEN غير مضبوط؛ لا يمكن تشفير توكن تيليجرام بدونه");
+  }
+  const material = await crypto.subtle.digest(
+    "SHA-256", new TextEncoder().encode(`abd-telegram-bridge-v1:${env.ADMIN_TOKEN}`)
+  );
+  return crypto.subtle.importKey("raw", material, { name: "AES-GCM" }, false, [
+    "encrypt", "decrypt",
+  ]);
+}
+async function encryptSecret(env: Env, plain: string): Promise<string> {
+  const key = await tgCryptoKey(env);
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const cipher = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv }, key, new TextEncoder().encode(plain)
+  );
+  return `${b64encode(iv)}.${b64encode(new Uint8Array(cipher))}`;
+}
+async function decryptSecret(env: Env, stored: string): Promise<string> {
+  const key = await tgCryptoKey(env);
+  const [ivPart, cipherPart] = String(stored || "").split(".");
+  if (!ivPart || !cipherPart) throw new HttpError(500, "توكن تيليجرام المحفوظ تالف؛ أعد الربط");
+  try {
+    const plain = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: b64decode(ivPart) }, key, b64decode(cipherPart)
+    );
+    return new TextDecoder().decode(plain);
+  } catch {
+    throw new HttpError(
+      500, "تعذر فك تشفير توكن تيليجرام (هل تغيّر ADMIN_TOKEN؟)؛ أعد إدخال التوكن من التطبيق"
+    );
+  }
+}
+async function telegramApi(token: string, method: string, payload: any = {}): Promise<any> {
+  // التوكن يذهب إلى api.telegram.org فقط كما يفرض Bot API، ولا يُسجل أبدًا.
+  let res: Response;
+  try {
+    res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: (AbortSignal as any).timeout?.(10000),
+    });
+  } catch {
+    throw new HttpError(502, `تعذر الوصول إلى تيليجرام (${method})؛ تحقق من الشبكة وأعد المحاولة`);
+  }
+  const data: any = await res.json().catch(() => null);
+  if (!data || !data.ok) {
+    const desc = String(data?.description || `HTTP ${res.status}`).slice(0, 200);
+    throw new HttpError(502, `تيليجرام رفض ${method}: ${desc}`);
+  }
+  return data.result;
+}
+function validateTelegramToken(raw: unknown): string {
+  const token = typeof raw === "string" ? raw.trim() : "";
+  if (!/^\d{5,}:[A-Za-z0-9_-]{30,}$/.test(token)) {
+    throw new HttpError(400, "توكن بوت تيليجرام غير صالح الشكل؛ انسخه كما أعطاك إياه BotFather");
+  }
+  return token;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -506,6 +586,23 @@ export class Registry {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS rate(
       bot_id TEXT, window_start INTEGER, count INTEGER,
       PRIMARY KEY(bot_id, window_start))`);
+    // جسر تيليجرام: بوت رسمي واحد قد يربط عدة مجموعات بغرف مختلفة.
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS tg_bots(
+      id TEXT PRIMARY KEY, token_enc TEXT, token_hash TEXT UNIQUE,
+      tg_bot_id TEXT, username TEXT, name TEXT, webhook_secret_hash TEXT,
+      created INTEGER)`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS tg_links(
+      id TEXT PRIMARY KEY, tg_bot_ref TEXT, telegram_chat_id TEXT,
+      telegram_title TEXT, room_id TEXT, enabled INTEGER DEFAULT 1,
+      last_relay_at INTEGER, last_error TEXT DEFAULT '', relay_count INTEGER DEFAULT 0,
+      created INTEGER, UNIQUE(tg_bot_ref, telegram_chat_id))`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS tg_seen(
+      tg_bot_ref TEXT, telegram_chat_id TEXT, telegram_title TEXT,
+      chat_type TEXT, last_seen INTEGER,
+      PRIMARY KEY(tg_bot_ref, telegram_chat_id))`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS tg_callbacks(
+      id TEXT PRIMARY KEY, room_id TEXT, target_bot_id TEXT, data TEXT,
+      message_id TEXT, created INTEGER)`);
     this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_updates_bot ON updates(bot_id, id)`);
     this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_bots_token_hash ON bots(token_hash)`);
   }
@@ -936,6 +1033,463 @@ export class Registry {
     return json({ ok: true, updates: visible });
   }
 
+
+  // ---------- جسر تيليجرام ↔ الغرف المستضافة ----------
+  private tgRateOk(key: string, limit = 30): boolean {
+    const now = Date.now();
+    const windowStart = Math.floor(now / 60000) * 60000;
+    this.sql.exec(
+      `INSERT INTO rate(bot_id,window_start,count) VALUES(?,?,1)
+       ON CONFLICT(bot_id,window_start) DO UPDATE SET count=count+1`,
+      key, windowStart
+    );
+    const rows = this.sql.exec(
+      "SELECT count FROM rate WHERE bot_id=? AND window_start=?", key, windowStart
+    ).toArray() as any[];
+    return (rows.length ? Number(rows[0].count) : 1) <= limit;
+  }
+  private tgBotRow(id: string): any | null {
+    const rows = this.sql.exec("SELECT * FROM tg_bots WHERE id=?", id).toArray() as any[];
+    return rows.length ? rows[0] : null;
+  }
+  private tgLinkRow(id: string): any | null {
+    const rows = this.sql.exec("SELECT * FROM tg_links WHERE id=?", id).toArray() as any[];
+    return rows.length ? rows[0] : null;
+  }
+  private telegramPublic(): any {
+    const rooms = new Map(this.roomRows().map((r) => [r.id, r.name]));
+    const bots = (this.sql.exec("SELECT * FROM tg_bots ORDER BY created").toArray() as any[])
+      .map((b) => ({
+        id: b.id, tg_bot_id: b.tg_bot_id, username: b.username, name: b.name,
+        created: b.created,
+      }));
+    const botNames = new Map(bots.map((b) => [b.id, b.username]));
+    const links = (this.sql.exec("SELECT * FROM tg_links ORDER BY created").toArray() as any[])
+      .map((l) => ({
+        id: l.id, tg_bot_ref: l.tg_bot_ref,
+        bot_username: botNames.get(l.tg_bot_ref) || "",
+        telegram_chat_id: l.telegram_chat_id, telegram_title: l.telegram_title || "",
+        room_id: l.room_id, room_name: rooms.get(l.room_id) || "",
+        enabled: Boolean(l.enabled), last_relay_at: l.last_relay_at ?? null,
+        last_error: l.last_error || "", relay_count: Number(l.relay_count) || 0,
+        created: l.created,
+      }));
+    const seen = (this.sql.exec(
+      "SELECT * FROM tg_seen ORDER BY last_seen DESC LIMIT 50"
+    ).toArray() as any[]).map((c) => ({
+      tg_bot_ref: c.tg_bot_ref, bot_username: botNames.get(c.tg_bot_ref) || "",
+      telegram_chat_id: c.telegram_chat_id, telegram_title: c.telegram_title || "",
+      chat_type: c.chat_type || "", last_seen: c.last_seen,
+      linked: links.some(
+        (l) => l.tg_bot_ref === c.tg_bot_ref &&
+          String(l.telegram_chat_id) === String(c.telegram_chat_id)
+      ),
+    }));
+    return { ok: true, bots, links, seen_chats: seen };
+  }
+  private tgRecordSeen(botRef: string, chat: any) {
+    if (!chat || chat.id === undefined) return;
+    this.sql.exec(
+      `INSERT INTO tg_seen(tg_bot_ref,telegram_chat_id,telegram_title,chat_type,last_seen)
+       VALUES(?,?,?,?,?)
+       ON CONFLICT(tg_bot_ref,telegram_chat_id) DO UPDATE SET
+         telegram_title=excluded.telegram_title, chat_type=excluded.chat_type,
+         last_seen=excluded.last_seen`,
+      botRef, String(chat.id),
+      String(chat.title || chat.first_name || chat.username || "").slice(0, 120),
+      String(chat.type || ""), Date.now()
+    );
+  }
+  private async discoverTelegram(body: any): Promise<Response> {
+    const token = validateTelegramToken(body.tg_token);
+    const me = await telegramApi(token, "getMe");
+    const chats = new Map<string, any>();
+    let note = "";
+    try {
+      const updates = await telegramApi(token, "getUpdates", {
+        timeout: 0, limit: 100, allowed_updates: ["message"],
+      });
+      for (const u of Array.isArray(updates) ? updates : []) {
+        const chat = u?.message?.chat;
+        if (chat && chat.id !== undefined) {
+          chats.set(String(chat.id), {
+            telegram_chat_id: String(chat.id),
+            telegram_title: String(chat.title || chat.first_name || "").slice(0, 120),
+            chat_type: String(chat.type || ""),
+          });
+        }
+      }
+    } catch (e: any) {
+      note = "تعذر جلب التحديثات (ربما Webhook مضبوط أصلًا لهذا البوت). " +
+        "أرسل رسالة في المجموعة ثم حدّث القائمة، أو أدخل رقم المجموعة يدويًا.";
+    }
+    if (!chats.size && !note) {
+      note = "لم تظهر مجموعات بعد: أضف البوت إلى مجموعتك، أطفئ Privacy Mode من BotFather، " +
+        "ثم اكتب رسالة في المجموعة وأعد الاكتشاف.";
+    }
+    return json({
+      ok: true,
+      bot: { tg_bot_id: String(me.id), username: me.username || "", name: me.first_name || "" },
+      chats: [...chats.values()], note,
+    });
+  }
+  private async linkTelegram(body: any): Promise<Response> {
+    const token = validateTelegramToken(body.tg_token);
+    const chatId = String(body.telegram_chat_id || "").trim();
+    const roomId = String(body.room_id || "");
+    const origin = String(body.origin || "").replace(/\/$/, "");
+    if (!/^-?\d+$/.test(chatId)) {
+      return err("telegram_chat_id مطلوب (رقم المجموعة، غالبًا يبدأ بـ -100)");
+    }
+    if (!/^https:\/\//.test(origin)) return err("رابط المحرك https مطلوب لضبط Webhook");
+    const roomRows = this.sql.exec("SELECT * FROM rooms WHERE id=?", roomId).toArray() as any[];
+    if (!roomRows.length) return err("الغرفة المستضافة غير موجودة", 404);
+    const me = await telegramApi(token, "getMe");
+    const tokenHash = await sha256Hex(token);
+    const existing = this.sql.exec(
+      "SELECT * FROM tg_bots WHERE token_hash=?", tokenHash
+    ).toArray() as any[];
+    const botRef = existing.length ? String(existing[0].id) : crypto.randomUUID();
+    const secret = randomHex(24);
+    if (existing.length) {
+      this.sql.exec(
+        `UPDATE tg_bots SET token_enc=?, tg_bot_id=?, username=?, name=?,
+           webhook_secret_hash=? WHERE id=?`,
+        await encryptSecret(this.env, token), String(me.id),
+        String(me.username || ""), String(me.first_name || ""),
+        await sha256Hex(secret), botRef
+      );
+    } else {
+      this.sql.exec(
+        `INSERT INTO tg_bots(id,token_enc,token_hash,tg_bot_id,username,name,
+           webhook_secret_hash,created) VALUES(?,?,?,?,?,?,?,?)`,
+        botRef, await encryptSecret(this.env, token), tokenHash, String(me.id),
+        String(me.username || ""), String(me.first_name || ""),
+        await sha256Hex(secret), Date.now()
+      );
+    }
+    // ضبط Webhook رسميًا بسر تحقق: تيليجرام يرسله في ترويسة كل تحديث.
+    await telegramApi(token, "setWebhook", {
+      url: `${origin}/telegram/webhook/${botRef}`,
+      secret_token: secret,
+      allowed_updates: ["message", "callback_query"],
+      drop_pending_updates: false,
+    });
+    const title = String(body.telegram_title || "").slice(0, 120);
+    const linkRows = this.sql.exec(
+      "SELECT * FROM tg_links WHERE tg_bot_ref=? AND telegram_chat_id=?", botRef, chatId
+    ).toArray() as any[];
+    let linkId: string;
+    if (linkRows.length) {
+      linkId = String(linkRows[0].id);
+      this.sql.exec(
+        `UPDATE tg_links SET room_id=?, telegram_title=?, enabled=1, last_error=''
+         WHERE id=?`,
+        roomId, title || linkRows[0].telegram_title || "", linkId
+      );
+    } else {
+      linkId = crypto.randomUUID();
+      this.sql.exec(
+        `INSERT INTO tg_links(id,tg_bot_ref,telegram_chat_id,telegram_title,room_id,
+           enabled,last_relay_at,last_error,relay_count,created)
+         VALUES(?,?,?,?,?,1,NULL,'',0,?)`,
+        linkId, botRef, chatId, title, roomId, Date.now()
+      );
+    }
+    this.tgRecordSeen(botRef, { id: chatId, title, type: "group" });
+    this.audit("telegram_linked", botRef, `@${me.username || ""} -> ${roomRows[0].name}`);
+    return json({ ...this.telegramPublic(), linked_id: linkId });
+  }
+
+  private async linkExistingTelegram(body: any): Promise<Response> {
+    // ربط مجموعة إضافية ببوت مربوط أصلًا دون إعادة إدخال توكنه:
+    // التوكن المشفر محفوظ خادميًا وWebhook مضبوط من الربط الأول.
+    const botRef = String(body.tg_bot_ref || "");
+    const bot = this.tgBotRow(botRef);
+    if (!bot) return err("بوت تيليجرام غير موجود؛ اربط أول مجموعة بالتوكن", 404);
+    const chatId = String(body.telegram_chat_id || "").trim();
+    if (!/^-?\d+$/.test(chatId)) return err("telegram_chat_id مطلوب");
+    const roomRows = this.sql.exec(
+      "SELECT * FROM rooms WHERE id=?", String(body.room_id || "")
+    ).toArray() as any[];
+    if (!roomRows.length) return err("الغرفة المستضافة غير موجودة", 404);
+    const title = String(body.telegram_title || "").slice(0, 120);
+    const linkRows = this.sql.exec(
+      "SELECT * FROM tg_links WHERE tg_bot_ref=? AND telegram_chat_id=?", botRef, chatId
+    ).toArray() as any[];
+    let linkId: string;
+    if (linkRows.length) {
+      linkId = String(linkRows[0].id);
+      this.sql.exec(
+        `UPDATE tg_links SET room_id=?, telegram_title=?, enabled=1, last_error=''
+         WHERE id=?`,
+        String(body.room_id), title || linkRows[0].telegram_title || "", linkId
+      );
+    } else {
+      linkId = crypto.randomUUID();
+      this.sql.exec(
+        `INSERT INTO tg_links(id,tg_bot_ref,telegram_chat_id,telegram_title,room_id,
+           enabled,last_relay_at,last_error,relay_count,created)
+         VALUES(?,?,?,?,?,1,NULL,'',0,?)`,
+        linkId, botRef, chatId, title, String(body.room_id), Date.now()
+      );
+    }
+    this.tgRecordSeen(botRef, { id: chatId, title, type: "group" });
+    this.audit("telegram_linked", botRef, `@${bot.username || ""} -> ${roomRows[0].name}`);
+    return json({ ...this.telegramPublic(), linked_id: linkId });
+  }
+  private async deleteTelegramLink(id: string): Promise<Response> {
+    const link = this.tgLinkRow(id);
+    if (!link) return err("رابط الجسر غير موجود", 404);
+    this.sql.exec("DELETE FROM tg_links WHERE id=?", id);
+    const remaining = this.sql.exec(
+      "SELECT id FROM tg_links WHERE tg_bot_ref=?", link.tg_bot_ref
+    ).toArray();
+    if (!remaining.length) {
+      const bot = this.tgBotRow(link.tg_bot_ref);
+      if (bot) {
+        try {
+          const token = await decryptSecret(this.env, bot.token_enc);
+          await telegramApi(token, "deleteWebhook", { drop_pending_updates: false });
+        } catch { /* فك الربط المحلي يتم حتى لو تعذر إخبار تيليجرام */ }
+      }
+      this.sql.exec("DELETE FROM tg_bots WHERE id=?", link.tg_bot_ref);
+      this.sql.exec("DELETE FROM tg_seen WHERE tg_bot_ref=?", link.tg_bot_ref);
+    }
+    this.audit("telegram_unlinked", link.tg_bot_ref, String(link.telegram_chat_id));
+    return json(this.telegramPublic());
+  }
+  private async postRoomFromTelegram(
+    room: any, fromName: string, fromUsername: string, text: string, buttons: any[]
+  ): Promise<any> {
+    const res = await roomStub(this.env, room.id).fetch("https://room/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        from_bot_id: "", from_name: fromName, from_username: fromUsername,
+        text, buttons, reply_to: "", source: "telegram",
+      }),
+    });
+    const data: any = await res.json();
+    if (!data.ok) throw new HttpError(res.status || 400, data.description || "تعذر النشر في الغرفة");
+    const msg = data.message;
+    // from_bot_id فارغ: بوتات النماذج تراها رسالة إنسان فترد بحسب استماعها،
+    // والمنشن فيها يخاطب البوت بالاسم. منع الحلقة بعلامة source=telegram.
+    this.createUpdates({
+      room_id: room.id, message_id: msg.id, from_bot_id: "",
+      from_name: fromName, from_username: fromUsername,
+      text, kind: "message", reply_to_message_id: "", reply_to_bot_id: "",
+    });
+    return msg;
+  }
+  private tgTouchLink(linkId: string, errorText = "") {
+    if (errorText) {
+      this.sql.exec(
+        "UPDATE tg_links SET last_error=? WHERE id=?", errorText.slice(0, 300), linkId
+      );
+    } else {
+      this.sql.exec(
+        `UPDATE tg_links SET last_relay_at=?, last_error='', relay_count=relay_count+1
+         WHERE id=?`,
+        Date.now(), linkId
+      );
+    }
+  }
+  private async telegramWebhook(botRef: string, body: any): Promise<Response> {
+    const bot = this.tgBotRow(botRef);
+    const secret = String(body.secret || "");
+    if (!bot || !secret ||
+      !timingSafeEqual(String(bot.webhook_secret_hash || ""), await sha256Hex(secret))) {
+      return err("سر Webhook تيليجرام غير صحيح", 401);
+    }
+    const update = body.update || {};
+    try {
+      const cq = update.callback_query;
+      if (cq) {
+        const chat = cq.message?.chat;
+        if (chat) this.tgRecordSeen(botRef, chat);
+        const linkRows = chat ? this.sql.exec(
+          `SELECT * FROM tg_links WHERE tg_bot_ref=? AND telegram_chat_id=? AND enabled=1`,
+          botRef, String(chat.id)
+        ).toArray() as any[] : [];
+        // إجابة الضغطة حتى لا يبقى مؤشر الانتظار عند الضاغط.
+        try {
+          const token = await decryptSecret(this.env, bot.token_enc);
+          await telegramApi(token, "answerCallbackQuery", { callback_query_id: cq.id });
+        } catch { /* الإجابة تجميلية */ }
+        if (!linkRows.length) return json({ ok: true, ignored: "unlinked" });
+        const link = linkRows[0];
+        if (!this.tgRateOk(`tg-in:${link.id}`)) return json({ ok: true, ignored: "rate" });
+        const roomRows = this.sql.exec(
+          "SELECT * FROM rooms WHERE id=?", link.room_id
+        ).toArray() as any[];
+        if (!roomRows.length) return json({ ok: true, ignored: "no-room" });
+        const room = { ...roomRows[0], member_bot_ids: JSON.parse(roomRows[0].member_bot_ids || "[]") };
+        const fromName = [cq.from?.first_name, cq.from?.last_name].filter(Boolean).join(" ") ||
+          cq.from?.username || "تيليجرام";
+        const data = String(cq.data || "");
+        if (data.startsWith("abd_cb:")) {
+          const mapRows = this.sql.exec(
+            "SELECT * FROM tg_callbacks WHERE id=?", data.slice(7)
+          ).toArray() as any[];
+          if (mapRows.length && room.member_bot_ids.includes(mapRows[0].target_bot_id)) {
+            this.createUpdates({
+              room_id: room.id, message_id: String(mapRows[0].message_id || ""),
+              kind: "callback_query", target_bot_id: mapRows[0].target_bot_id,
+              text: "", callback_data: String(mapRows[0].data || ""),
+              from_bot_id: "", from_name: fromName, from_username: cq.from?.username || "",
+            });
+          }
+        }
+        await this.postRoomFromTelegram(
+          room, fromName, String(cq.from?.username || ""),
+          `🔘 ضغط زرًا في تيليجرام (callback: ${data.slice(0, 100)})`, []
+        );
+        this.tgTouchLink(link.id);
+        return json({ ok: true, relayed: "callback" });
+      }
+      const msg = update.message;
+      if (!msg || !msg.chat) return json({ ok: true, ignored: "no-message" });
+      this.tgRecordSeen(botRef, msg.chat);
+      // منع الحلقة: رسائل بوت الجسر نفسه لا تعود للغرفة أبدًا.
+      if (msg.from?.is_bot && String(msg.from.id) === String(bot.tg_bot_id)) {
+        return json({ ok: true, ignored: "own-bot" });
+      }
+      const linkRows = this.sql.exec(
+        `SELECT * FROM tg_links WHERE tg_bot_ref=? AND telegram_chat_id=? AND enabled=1`,
+        botRef, String(msg.chat.id)
+      ).toArray() as any[];
+      if (!linkRows.length) return json({ ok: true, ignored: "unlinked" });
+      const link = linkRows[0];
+      if (!this.tgRateOk(`tg-in:${link.id}`)) {
+        this.tgTouchLink(link.id, "تجاوز حد الترحيل (30 رسالة/دقيقة)");
+        return json({ ok: true, ignored: "rate" });
+      }
+      const roomRows = this.sql.exec(
+        "SELECT * FROM rooms WHERE id=?", link.room_id
+      ).toArray() as any[];
+      if (!roomRows.length) {
+        this.tgTouchLink(link.id, "الغرفة المستضافة لم تعد موجودة");
+        return json({ ok: true, ignored: "no-room" });
+      }
+      const room = roomRows[0];
+      const fromName = [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(" ") ||
+        msg.from?.username || msg.sender_chat?.title || "تيليجرام";
+      let text = String(msg.text || msg.caption || "");
+      if (!text) {
+        const kind = msg.photo ? "صورة" : msg.video ? "فيديو" : msg.voice ? "رسالة صوتية"
+          : msg.document ? "ملف" : msg.sticker ? "ملصق" : msg.location ? "موقع"
+          : msg.new_chat_members ? "انضم عضو جديد" : "رسالة";
+        text = `[${kind} من تيليجرام — افتح تيليجرام لعرضها]`;
+      }
+      if (msg.reply_to_message) {
+        const quoted = String(
+          msg.reply_to_message.text || msg.reply_to_message.caption || ""
+        ).slice(0, 200);
+        if (quoted) text = `↩️ رد على: «${quoted}»\n${text}`;
+      }
+      const buttons = sanitizeButtons({ reply_markup: msg.reply_markup }).map((b) => ({
+        label: b.label, row: b.row,
+        data: `tgbtn:${link.id}:${b.data}`.slice(0, 256),
+      }));
+      if (buttons.length) {
+        text += `\n🔘 أزرار من تيليجرام: ${buttons.map((b) => b.label).join(" | ")}`;
+      }
+      await this.postRoomFromTelegram(
+        room, fromName, String(msg.from?.username || ""),
+        text.slice(0, MAX_TEXT_CHARS), buttons
+      );
+      this.tgTouchLink(link.id);
+      return json({ ok: true, relayed: "message" });
+    } catch (e: any) {
+      // نرد 200 حتى لا يعيد تيليجرام المحاولة بلا نهاية، والخطأ يظهر في التطبيق.
+      this.audit("telegram_webhook_error", botRef, String(e.message || "").slice(0, 200));
+      return json({ ok: true, error: String(e.message || "خطأ ترحيل").slice(0, 200) });
+    }
+  }
+  private async relayOutTelegram(body: any): Promise<Response> {
+    const roomId = String(body.room_id || "");
+    const links = this.sql.exec(
+      "SELECT * FROM tg_links WHERE room_id=? AND enabled=1", roomId
+    ).toArray() as any[];
+    if (!links.length) return json({ ok: true, relayed: 0 });
+    const fromName = String(body.from_name || "عبد").slice(0, 80);
+    const fromUsername = String(body.from_username || "").slice(0, 64);
+    const fromBotId = String(body.from_bot_id || "");
+    const text = String(body.text || "").slice(0, MAX_TEXT_CHARS);
+    if (!text.trim()) return json({ ok: true, relayed: 0 });
+    const buttons = sanitizeButtons({ buttons: body.buttons });
+    let relayed = 0;
+    for (const link of links) {
+      try {
+        if (!this.tgRateOk(`tg-out:${link.id}`)) {
+          this.tgTouchLink(link.id, "تجاوز حد الترحيل الصادر (30 رسالة/دقيقة)");
+          continue;
+        }
+        const bot = this.tgBotRow(link.tg_bot_ref);
+        if (!bot) continue;
+        const token = await decryptSecret(this.env, bot.token_enc);
+        const payload: any = {
+          chat_id: link.telegram_chat_id,
+          text: `💬 ${fromName}${fromUsername ? ` (@${fromUsername})` : ""}:\n${text}`
+            .slice(0, 4096),
+        };
+        if (buttons.length) {
+          const rows = new Map<number, any[]>();
+          for (const btn of buttons.slice(0, 30)) {
+            let callbackData: string;
+            if (fromBotId) {
+              const cbId = randomHex(8);
+              this.sql.exec(
+                `INSERT INTO tg_callbacks(id,room_id,target_bot_id,data,message_id,created)
+                 VALUES(?,?,?,?,?,?)`,
+                cbId, roomId, fromBotId, btn.data.slice(0, 256),
+                String(body.message_id || ""), Date.now()
+              );
+              callbackData = `abd_cb:${cbId}`;
+            } else {
+              callbackData = `room:${btn.data}`.slice(0, 64);
+            }
+            if (!rows.has(btn.row)) rows.set(btn.row, []);
+            rows.get(btn.row)!.push({ text: btn.label.slice(0, 64), callback_data: callbackData });
+          }
+          payload.reply_markup = { inline_keyboard: [...rows.values()] };
+        }
+        await telegramApi(token, "sendMessage", payload);
+        this.sql.exec("DELETE FROM tg_callbacks WHERE created<?", Date.now() - 7 * 86400000);
+        this.tgTouchLink(link.id);
+        relayed++;
+      } catch (e: any) {
+        this.tgTouchLink(link.id, String(e.message || "فشل الترحيل إلى تيليجرام"));
+      }
+    }
+    return json({ ok: true, relayed });
+  }
+  private async testTelegramLink(id: string): Promise<Response> {
+    const link = this.tgLinkRow(id);
+    if (!link) return err("رابط الجسر غير موجود", 404);
+    const bot = this.tgBotRow(link.tg_bot_ref);
+    if (!bot) return err("بوت تيليجرام غير موجود", 404);
+    const roomRows = this.sql.exec(
+      "SELECT * FROM rooms WHERE id=?", link.room_id
+    ).toArray() as any[];
+    if (!roomRows.length) return err("الغرفة المستضافة غير موجودة", 404);
+    const token = await decryptSecret(this.env, bot.token_enc);
+    await telegramApi(token, "sendMessage", {
+      chat_id: link.telegram_chat_id,
+      text: `✅ اختبار جسر عبد: هذه المجموعة مربوطة بغرفة «${roomRows[0].name}». ` +
+        "اكتب هنا وستصل رسالتك للغرفة، وردود بوتات النماذج في الغرفة تصلك هنا.",
+    });
+    await this.postRoomFromTelegram(
+      roomRows[0], "جسر تيليجرام", "",
+      `✅ اختبار الجسر: غرفة «${roomRows[0].name}» مربوطة بمجموعة تيليجرام ` +
+        `«${link.telegram_title || link.telegram_chat_id}».`, []
+    );
+    this.tgTouchLink(link.id);
+    this.audit("telegram_tested", link.tg_bot_ref, String(link.telegram_chat_id));
+    return json({ ...this.telegramPublic(), tested_id: id });
+  }
+
   async fetch(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const path = url.pathname;
@@ -1066,6 +1620,46 @@ export class Registry {
         const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit") || 100) || 100));
         return this.getUpdates(botId, offset, limit);
       }
+      if (path === "/internal/telegram" && req.method === "GET") {
+        return json(this.telegramPublic());
+      }
+      if (path === "/internal/telegram/discover" && req.method === "POST") {
+        return await this.discoverTelegram(await readBody(req));
+      }
+      if (path === "/internal/telegram/link" && req.method === "POST") {
+        return await this.linkTelegram(await readBody(req));
+      }
+      if (path === "/internal/telegram/link-existing" && req.method === "POST") {
+        return await this.linkExistingTelegram(await readBody(req));
+      }
+      if (path === "/internal/telegram/relay-out" && req.method === "POST") {
+        return await this.relayOutTelegram(await readBody(req));
+      }
+      const tgWebhook = path.match(/^\/internal\/telegram\/webhook\/([^/]+)$/);
+      if (tgWebhook && req.method === "POST") {
+        return await this.telegramWebhook(
+          decodeURIComponent(tgWebhook[1]), await readBody(req)
+        );
+      }
+      const tgLinkAction = path.match(
+        /^\/internal\/telegram\/links\/([^/]+)\/(test|enable)$/
+      );
+      if (tgLinkAction && req.method === "POST") {
+        const id = decodeURIComponent(tgLinkAction[1]);
+        if (tgLinkAction[2] === "test") return await this.testTelegramLink(id);
+        const link = this.tgLinkRow(id);
+        if (!link) return err("رابط الجسر غير موجود", 404);
+        const body = await readBody(req);
+        if (typeof body.enabled !== "boolean") return err("enabled يجب أن يكون boolean");
+        this.sql.exec(
+          "UPDATE tg_links SET enabled=? WHERE id=?", body.enabled ? 1 : 0, id
+        );
+        return json(this.telegramPublic());
+      }
+      const tgLinkDelete = path.match(/^\/internal\/telegram\/links\/([^/]+)$/);
+      if (tgLinkDelete && req.method === "DELETE") {
+        return await this.deleteTelegramLink(decodeURIComponent(tgLinkDelete[1]));
+      }
       return err("مسار سجل غير معروف", 404);
     } catch (e: any) {
       if (e instanceof HttpError) return err(e.message, e.status);
@@ -1083,6 +1677,7 @@ export class ChatRoom {
       id TEXT PRIMARY KEY, from_bot_id TEXT, from_name TEXT, text TEXT,
       reply_to TEXT, buttons TEXT, created INTEGER)`);
     addColumnIfMissing(this.sql, "messages", "from_username", "TEXT");
+    addColumnIfMissing(this.sql, "messages", "source", "TEXT DEFAULT ''");
   }
   private insertMessage(b: any, strictReply = false): any {
     const replyTo = String(b.reply_to || "");
@@ -1105,6 +1700,7 @@ export class ChatRoom {
       text: String(b.text || "").slice(0, MAX_TEXT_CHARS),
       reply_to: replyToBotId || replyTo ? replyTo : "",
       buttons: sanitizeButtons(b),
+      source: String(b.source || "").slice(0, 32),
       created: Date.now(),
       reply_to_bot_id: replyToBotId,
     };
@@ -1114,10 +1710,10 @@ export class ChatRoom {
       if (!exists.length) msg.reply_to = "";
     }
     this.sql.exec(
-      `INSERT INTO messages(id,from_bot_id,from_name,text,reply_to,buttons,created,from_username)
-       VALUES(?,?,?,?,?,?,?,?)`,
+      `INSERT INTO messages(id,from_bot_id,from_name,text,reply_to,buttons,created,from_username,source)
+       VALUES(?,?,?,?,?,?,?,?,?)`,
       msg.id, msg.from_bot_id, msg.from_name, msg.text, msg.reply_to,
-      JSON.stringify(msg.buttons), msg.created, msg.from_username
+      JSON.stringify(msg.buttons), msg.created, msg.from_username, msg.source
     );
     return msg;
   }
@@ -1193,6 +1789,17 @@ export class ChatRoom {
             reply_to_message_id: msg.reply_to, reply_to_bot_id: msg.reply_to_bot_id,
           }),
         });
+        if (msg.source !== "telegram") {
+          await registryStub(this.env).fetch("https://registry/internal/telegram/relay-out", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              room_id: roomId, message_id: msg.id, from_bot_id: msg.from_bot_id,
+              from_name: msg.from_name, from_username: msg.from_username,
+              text: msg.text, buttons: msg.buttons,
+            }),
+          }).catch(() => undefined);
+        }
       }
     } catch { /* رسالة WebSocket غير صالحة تُتجاهل */ }
   }
@@ -1221,6 +1828,7 @@ async function postToRoom(
   opts: {
     fromBotId: string; fromName: string; fromUsername?: string;
     text: string; buttons?: any[]; replyTo?: string; strictReply?: boolean;
+    source?: string;
   }
 ): Promise<any> {
   const res = await roomStub(env, room.id).fetch("https://room/messages", {
@@ -1230,7 +1838,7 @@ async function postToRoom(
       from_bot_id: opts.fromBotId, from_name: opts.fromName,
       from_username: opts.fromUsername || "", text: opts.text,
       buttons: opts.buttons || [], reply_to: opts.replyTo || "",
-      strict_reply: Boolean(opts.strictReply),
+      strict_reply: Boolean(opts.strictReply), source: opts.source || "",
     }),
   });
   const data: any = await res.json();
@@ -1242,6 +1850,15 @@ async function postToRoom(
     text: opts.text, kind: "message",
     reply_to_message_id: msg.reply_to || "", reply_to_bot_id: msg.reply_to_bot_id || "",
   }));
+  if ((opts.source || "") !== "telegram") {
+    // ترحيل صادر لمجموعات تيليجرام المربوطة بهذه الغرفة؛ فشله لا يفشل الإرسال
+    // نفسه، ويُسجل آخر خطأ على الرابط ليظهر في التطبيق.
+    await registryCall(env, "/internal/telegram/relay-out", postJson({
+      room_id: room.id, message_id: msg.id, from_bot_id: opts.fromBotId,
+      from_name: opts.fromName, from_username: opts.fromUsername || "",
+      text: opts.text, buttons: msg.buttons || [],
+    })).catch(() => undefined);
+  }
   return msg;
 }
 async function resolveRoom(env: Env, body: any): Promise<any> {
@@ -1281,6 +1898,7 @@ function formatRoomMessage(m: any, room: any): any {
     text: m.text || "",
     reply_to_message_id: m.reply_to || null,
     buttons: m.buttons || [],
+    source: m.source || "",
     date: Math.floor((m.created || Date.now()) / 1000),
     created: m.created,
   };
@@ -1668,6 +2286,33 @@ async function handleAdminApi(req: Request, env: Env, url: URL): Promise<Respons
     }
     return err("طريقة غير مدعومة", 405);
   }
+  if (path === "/api/telegram" && req.method === "GET") {
+    return proxy("/internal/telegram");
+  }
+  if (path === "/api/telegram/discover" && req.method === "POST") {
+    return proxy("/internal/telegram/discover", postJson(await readBody(req)));
+  }
+  if (path === "/api/telegram/link" && req.method === "POST") {
+    const body = await readBody(req);
+    body.origin = url.origin;
+    return proxy("/internal/telegram/link", postJson(body));
+  }
+  if (path === "/api/telegram/link-existing" && req.method === "POST") {
+    return proxy("/internal/telegram/link-existing", postJson(await readBody(req)));
+  }
+  const tgAdminAction = path.match(/^\/api\/telegram\/links\/([^/]+)\/(test|enable)$/);
+  if (tgAdminAction && req.method === "POST") {
+    const id = encodeURIComponent(decodeURIComponent(tgAdminAction[1]));
+    return proxy(
+      `/internal/telegram/links/${id}/${tgAdminAction[2]}`,
+      postJson(await readBody(req))
+    );
+  }
+  const tgAdminDelete = path.match(/^\/api\/telegram\/links\/([^/]+)$/);
+  if (tgAdminDelete && req.method === "DELETE") {
+    const id = encodeURIComponent(decodeURIComponent(tgAdminDelete[1]));
+    return proxy(`/internal/telegram/links/${id}`, { method: "DELETE" });
+  }
   if (path === "/api/rooms" && req.method === "POST") {
     return proxy("/internal/rooms", postJson(await readBody(req)));
   }
@@ -1691,6 +2336,24 @@ async function handleAdminApi(req: Request, env: Env, url: URL): Promise<Respons
       env, `/internal/room?id=${encodeURIComponent(roomId)}`
     );
     if (!roomData.ok) return err("الغرفة غير موجودة", 404);
+    const callbackData = String(body.callback_data || "");
+    if (callbackData.startsWith("tgbtn:")) {
+      // زر جاء من مجموعة تيليجرام وضغطه عبد في التطبيق: أخبر المجموعة بالضغطة.
+      const parts = callbackData.split(":");
+      const linkId = parts[1] || "";
+      const { data: tgData } = await registryCall(env, "/internal/telegram");
+      const link = (tgData.links || []).find((l: any) => l.id === linkId);
+      if (!link) return err("رابط جسر تيليجرام غير موجود", 404);
+      const { status, data } = await registryCall(
+        env, "/internal/telegram/relay-out", postJson({
+          room_id: roomId, from_bot_id: "",
+          from_name: String(body.from_name || "عبد"), from_username: "",
+          text: `🔘 ضغط زرًا من الغرفة (callback: ${parts.slice(2).join(":").slice(0, 100)})`,
+          buttons: [],
+        })
+      );
+      return json(data, status);
+    }
     const target = String(body.target_bot_id || "");
     if (!target || !roomData.room.member_bot_ids.includes(target)) {
       return err("البوت المستهدف ليس عضوًا في الغرفة", 403);
@@ -1753,6 +2416,7 @@ export default {
         return json({
           ok: true, service: "abd-bot-engine", version: VERSION,
           admin_configured: Boolean(env.ADMIN_TOKEN), connect: "/connect",
+          telegram_bridge: "/telegram/webhook/:botRef",
         });
       }
       if (path === "/" && req.method === "GET") {
@@ -1772,6 +2436,19 @@ export default {
       const botHeaderMatch = path.match(/^\/bot\/([A-Za-z]+)$/);
       if (botHeaderMatch) {
         return await handleBotApi(req, env, bearerToken(req), botHeaderMatch[1], url);
+      }
+      const tgPublicWebhook = path.match(/^\/telegram\/webhook\/([^/]+)$/);
+      if (tgPublicWebhook && req.method === "POST") {
+        const update = await readBody(req);
+        const { status, data } = await registryCall(
+          env,
+          `/internal/telegram/webhook/${encodeURIComponent(decodeURIComponent(tgPublicWebhook[1]))}`,
+          postJson({
+            secret: req.headers.get("X-Telegram-Bot-Api-Secret-Token") || "",
+            update,
+          })
+        );
+        return json(data, status);
       }
       if (path.startsWith("/api/")) {
         return await handleAdminApi(req, env, url);

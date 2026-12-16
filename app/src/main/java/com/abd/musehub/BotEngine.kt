@@ -894,4 +894,139 @@ internal object HostedClient {
             } else e.toString()
         }
     }
+
+    // ---------- جسر تيليجرام ↔ الغرف المستضافة ----------
+
+    private fun parseTgState(j: JSONObject): TgBridgeState {
+        val links = j.optJSONArray("links") ?: JSONArray()
+        val seen = j.optJSONArray("seen_chats") ?: JSONArray()
+        return TgBridgeState(
+            links = (0 until links.length()).map {
+                val l = links.getJSONObject(it)
+                TgLink(
+                    id = l.optString("id"),
+                    botUsername = l.optString("bot_username"),
+                    telegramChatId = l.optString("telegram_chat_id"),
+                    telegramTitle = l.optString("telegram_title"),
+                    roomId = l.optString("room_id"),
+                    roomName = l.optString("room_name"),
+                    enabled = l.optBoolean("enabled", true),
+                    lastRelayAt = hostedTimeAr(l.opt("last_relay_at")),
+                    lastError = l.optString("last_error"),
+                    relayCount = l.optInt("relay_count", 0)
+                )
+            },
+            seenChats = (0 until seen.length()).map {
+                val c = seen.getJSONObject(it)
+                TgSeenChat(
+                    botRef = c.optString("tg_bot_ref"),
+                    botUsername = c.optString("bot_username"),
+                    telegramChatId = c.optString("telegram_chat_id"),
+                    telegramTitle = c.optString("telegram_title"),
+                    chatType = c.optString("chat_type"),
+                    linked = c.optBoolean("linked", false)
+                )
+            }
+        )
+    }
+
+    fun telegramState(base: String, adminToken: String): TgBridgeState =
+        parseTgState(request(base, "/api/telegram", adminToken))
+
+    /** اكتشاف مجموعات البوت من تحديثاته قبل الربط. يعيد (اسم البوت، المجموعات، ملاحظة). */
+    fun telegramDiscover(
+        base: String, adminToken: String, tgToken: String
+    ): Triple<String, List<TgSeenChat>, String> {
+        val j = request(base, "/api/telegram/discover", adminToken, JSONObject().apply {
+            put("tg_token", tgToken)
+        })
+        val chats = j.optJSONArray("chats") ?: JSONArray()
+        return Triple(
+            j.optJSONObject("bot")?.optString("username") ?: "",
+            (0 until chats.length()).map {
+                val c = chats.getJSONObject(it)
+                TgSeenChat(
+                    botRef = "",
+                    botUsername = "",
+                    telegramChatId = c.optString("telegram_chat_id"),
+                    telegramTitle = c.optString("telegram_title"),
+                    chatType = c.optString("chat_type"),
+                    linked = false
+                )
+            },
+            j.optString("note")
+        )
+    }
+
+    /** ربط مجموعة تيليجرام بغرفة مستضافة؛ الخادم يضبط Webhook ويحفظ التوكن مشفرًا. */
+    fun telegramLink(
+        base: String, adminToken: String, tgToken: String,
+        telegramChatId: String, telegramTitle: String, roomId: String
+    ): TgBridgeState = parseTgState(
+        request(base, "/api/telegram/link", adminToken, JSONObject().apply {
+            put("tg_token", tgToken)
+            put("telegram_chat_id", telegramChatId)
+            put("telegram_title", telegramTitle)
+            put("room_id", roomId)
+        })
+    )
+
+    /** ربط مجموعة إضافية ببوت مربوط أصلًا دون إعادة إدخال توكنه. */
+    fun telegramLinkExisting(
+        base: String, adminToken: String, botRef: String,
+        telegramChatId: String, telegramTitle: String, roomId: String
+    ): TgBridgeState = parseTgState(
+        request(base, "/api/telegram/link-existing", adminToken, JSONObject().apply {
+            put("tg_bot_ref", botRef)
+            put("telegram_chat_id", telegramChatId)
+            put("telegram_title", telegramTitle)
+            put("room_id", roomId)
+        })
+    )
+
+    fun telegramTest(base: String, adminToken: String, linkId: String): TgBridgeState =
+        parseTgState(
+            request(base, "/api/telegram/links/${enc(linkId)}/test", adminToken, JSONObject())
+        )
+
+    fun telegramSetEnabled(
+        base: String, adminToken: String, linkId: String, enabled: Boolean
+    ): TgBridgeState = parseTgState(
+        request(base, "/api/telegram/links/${enc(linkId)}/enable", adminToken, JSONObject().apply {
+            put("enabled", enabled)
+        })
+    )
+
+    fun telegramUnlink(base: String, adminToken: String, linkId: String): TgBridgeState =
+        parseTgState(
+            request(base, "/api/telegram/links/${enc(linkId)}", adminToken, method = "DELETE")
+        )
 }
+
+/** رابط جسر تيليجرام كما يعيده الخادم — بلا توكن بوت تيليجرام أبدًا. */
+internal data class TgLink(
+    val id: String,
+    val botUsername: String,
+    val telegramChatId: String,
+    val telegramTitle: String,
+    val roomId: String,
+    val roomName: String,
+    val enabled: Boolean,
+    val lastRelayAt: String,
+    val lastError: String,
+    val relayCount: Int
+)
+
+internal data class TgSeenChat(
+    val botRef: String = "",
+    val botUsername: String,
+    val telegramChatId: String,
+    val telegramTitle: String,
+    val chatType: String,
+    val linked: Boolean
+)
+
+internal data class TgBridgeState(
+    val links: List<TgLink> = emptyList(),
+    val seenChats: List<TgSeenChat> = emptyList()
+)

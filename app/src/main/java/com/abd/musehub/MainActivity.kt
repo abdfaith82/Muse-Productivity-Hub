@@ -76,7 +76,7 @@ import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 
-internal enum class Screen { DASHBOARD, BOT, ACCOUNTS, TASKS, ROOMS, MORE, RELAY, TELEGRAM, TEMPLATES, RESULTS, MEDIA, SETTINGS, BROWSER, CHATROOMS, BOTS, ENGINE, HOSTED }
+internal enum class Screen { DASHBOARD, BOT, ACCOUNTS, TASKS, ROOMS, MORE, RELAY, TELEGRAM, TEMPLATES, RESULTS, MEDIA, SETTINGS, BROWSER, CHATROOMS, BOTS, ENGINE, HOSTED, TGBRIDGE }
 
 internal fun multiProfileSupported(): Boolean = try {
     WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
@@ -156,7 +156,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
 
     fun parentScreen(s: Screen): Screen = when (s) {
         Screen.BROWSER -> Screen.ACCOUNTS
-        Screen.ENGINE, Screen.HOSTED, Screen.BOT, Screen.ROOMS, Screen.RELAY,
+        Screen.ENGINE, Screen.HOSTED, Screen.TGBRIDGE, Screen.BOT, Screen.ROOMS, Screen.RELAY,
         Screen.TELEGRAM, Screen.TASKS, Screen.TEMPLATES, Screen.RESULTS,
         Screen.MEDIA, Screen.SETTINGS -> Screen.MORE
         else -> Screen.DASHBOARD
@@ -279,7 +279,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                 items.forEach { (s, label) ->
                                     NavigationBarItem(
                                         selected = screen == s ||
-                                            (s == Screen.MORE && screen in listOf(Screen.BOT, Screen.ROOMS, Screen.TASKS, Screen.RELAY, Screen.TELEGRAM, Screen.TEMPLATES, Screen.RESULTS, Screen.MEDIA, Screen.SETTINGS, Screen.ENGINE, Screen.HOSTED)),
+                                            (s == Screen.MORE && screen in listOf(Screen.BOT, Screen.ROOMS, Screen.TASKS, Screen.RELAY, Screen.TELEGRAM, Screen.TEMPLATES, Screen.RESULTS, Screen.MEDIA, Screen.SETTINGS, Screen.ENGINE, Screen.HOSTED, Screen.TGBRIDGE)),
                                         onClick = { navigate(s) },
                                         icon = { Text(label.take(1), fontWeight = FontWeight.Bold) },
                                         label = { Text(label, fontSize = 12.sp) }
@@ -332,6 +332,11 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                     showNotice = { notice = it },
                                     pendingShare = pendingShare,
                                     consumeShare = consumeShare
+                                )
+                                Screen.TGBRIDGE -> TelegramBridgeScreen(
+                                    data = data,
+                                    showNotice = { notice = it },
+                                    goHosted = { navigate(Screen.HOSTED) }
                                 )
                                 Screen.TELEGRAM -> TelegramScreen(
                                     data = data,
@@ -420,10 +425,11 @@ private fun MoreScreen(go: (Screen) -> Unit) {
         val entries = listOf(
             Screen.ENGINE to ("لوحة محرك البوتات" to "حماية حلقات، Bot API محلي، سجل المحرك وإيقاف الكل"),
             Screen.HOSTED to ("المحرك المستضاف" to "نفس المحرك على Cloudflare: غرف لا تنام وBot API عبر الإنترنت"),
+            Screen.TGBRIDGE to ("جسر تيليجرام ↔ الغرف" to "مجموعة تيليجرام باب لغرفة المحرك: ترحيل باتجاهين وبوتات النماذج ترد من تيليجرام"),
             Screen.BOT to ("البوت المنسق" to "أوامر محلية تربط حسابات Muse بسلسلة تراسل"),
             Screen.ROOMS to ("غرف العمل القديمة" to "غرف أدوار وقائمة إرسال يدوية لحسابات Muse"),
             Screen.RELAY to ("التراسل والتفاعل" to "ناقل رسائل بين الحسابات وحزم سياق وخط زمني للفريق"),
-            Screen.TELEGRAM to ("جسر تيليجرام" to "بوتك الرسمي غرفة تحكم: أوامر وتنبيهات وأزرار"),
+            Screen.TELEGRAM to ("بوت التحكم بتيليجرام" to "بوتك الرسمي غرفة تحكم داخل الهاتف: أوامر وتنبيهات وأزرار"),
             Screen.TASKS to ("المهام والمهمات" to "أولويات ومواعيد وقوائم تحقق واعتماديات"),
             Screen.TEMPLATES to ("مكتبة قوالب الأوامر" to "قوالب عربية جاهزة وقابلة للتعديل مع متغيرات"),
             Screen.RESULTS to ("صندوق النتائج" to "لصق النتائج وتقييمها ومقارنتها وتصديرها"),
