@@ -68,8 +68,21 @@ export class Registry {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value INTEGER)`);
   }
   private nextChatId(): number {
-    const row = this.sql.exec("SELECT value FROM meta WHERE key='chat_id'").one() as any;
-    const next = row ? Number(row.value) + 1 : 1001;
+    // لا صف meta قبل أول غرفة: .one() ترمي على نتيجة فارغة، فاستخدم toArray.
+    // الأساس أكبر قيمة بين meta وأكبر chat_id لغرفة موجودة، حتى لا يتكرر رقم
+    // لو فُقد صف meta وبقيت غرف قديمة. أول غرفة تحصل على 1001.
+    const metaRows = this.sql.exec(
+      "SELECT value FROM meta WHERE key='chat_id'"
+    ).toArray() as any[];
+    const roomRows = this.sql.exec(
+      "SELECT COALESCE(MAX(chat_id), 0) AS max_id FROM rooms"
+    ).toArray() as any[];
+    const base = Math.max(
+      1000,
+      metaRows.length ? Number(metaRows[0].value) || 0 : 0,
+      roomRows.length ? Number(roomRows[0].max_id) || 0 : 0
+    );
+    const next = base + 1;
     this.sql.exec("INSERT OR REPLACE INTO meta(key,value) VALUES('chat_id',?)", next);
     return next;
   }
