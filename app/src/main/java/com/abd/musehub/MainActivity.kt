@@ -20,6 +20,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -143,6 +144,44 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
     var activeSessions by remember { mutableStateOf<Set<String>>(emptySet()) }
     var unlocked by remember { mutableStateOf(data.settings.pinHash.isEmpty()) }
     var notice by remember { mutableStateOf<String?>(null) }
+    // مكدس تنقل لزر الرجوع: كل انتقال يدفع الشاشة الحالية، والرجوع يفرّغ المكدس أولًا
+    var backStack by remember { mutableStateOf<List<Screen>>(emptyList()) }
+    var lastRootBackAt by remember { mutableStateOf(0L) }
+
+    fun navigate(to: Screen) {
+        if (to == screen) return
+        backStack = backStack + screen
+        screen = to
+    }
+
+    fun parentScreen(s: Screen): Screen = when (s) {
+        Screen.BROWSER -> Screen.ACCOUNTS
+        Screen.ENGINE, Screen.HOSTED, Screen.BOT, Screen.ROOMS, Screen.RELAY,
+        Screen.TELEGRAM, Screen.TASKS, Screen.TEMPLATES, Screen.RESULTS,
+        Screen.MEDIA, Screen.SETTINGS -> Screen.MORE
+        else -> Screen.DASHBOARD
+    }
+
+    fun handleBack() {
+        if (notice != null) { notice = null; return }
+        if (screen == Screen.DASHBOARD) {
+            val now = System.currentTimeMillis()
+            if (now - lastRootBackAt < 2000) {
+                (ctx as? Activity)?.finish()
+            } else {
+                lastRootBackAt = now
+                Toast.makeText(ctx, "اضغط مرة أخرى للخروج", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        val prev = backStack.lastOrNull()
+        if (prev != null) {
+            backStack = backStack.dropLast(1)
+            screen = prev
+        } else {
+            screen = parentScreen(screen)
+        }
+    }
 
     fun update(newData: AppData) {
         data = newData
@@ -162,7 +201,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
         }
     }
     androidx.compose.runtime.LaunchedEffect(pendingShare) {
-        if (pendingShare.isNotBlank()) screen = Screen.RELAY
+        if (pendingShare.isNotBlank()) navigate(Screen.RELAY)
     }
     androidx.compose.runtime.LaunchedEffect(Unit) {
         if (data.settings.localAlerts) {
@@ -200,12 +239,13 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
             if (it.id == account.id) it.copy(lastOpened = System.currentTimeMillis()) else it
         }))
         browserAccountId = account.id
-        screen = Screen.BROWSER
+        navigate(Screen.BROWSER)
     }
 
     MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                BackHandler(enabled = unlocked) { handleBack() }
                 if (!unlocked) {
                     LockScreen(
                         pinHash = data.settings.pinHash,
@@ -218,10 +258,10 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                     } else {
                         BrowserScreen(
                             account = account,
-                            onBack = { screen = Screen.ACCOUNTS },
+                            onBack = { handleBack() },
                             onStopSession = {
                                 activeSessions = activeSessions - account.id
-                                screen = Screen.ACCOUNTS
+                                handleBack()
                             }
                         )
                     }
@@ -240,7 +280,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                     NavigationBarItem(
                                         selected = screen == s ||
                                             (s == Screen.MORE && screen in listOf(Screen.BOT, Screen.ROOMS, Screen.TASKS, Screen.RELAY, Screen.TELEGRAM, Screen.TEMPLATES, Screen.RESULTS, Screen.MEDIA, Screen.SETTINGS, Screen.ENGINE, Screen.HOSTED)),
-                                        onClick = { screen = s },
+                                        onClick = { navigate(s) },
                                         icon = { Text(label.take(1), fontWeight = FontWeight.Bold) },
                                         label = { Text(label, fontSize = 12.sp) }
                                     )
@@ -253,7 +293,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                 Screen.DASHBOARD -> DashboardScreen(
                                     data = data,
                                     update = { update(it) },
-                                    go = { screen = it },
+                                    go = { navigate(it) },
                                     openAccount = { openAccount(it) }
                                 )
                                 Screen.CHATROOMS -> ChatRoomsScreen(
@@ -271,7 +311,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                     data = data,
                                     update = { update(it) },
                                     showNotice = { notice = it },
-                                    goHosted = { screen = Screen.HOSTED }
+                                    goHosted = { navigate(Screen.HOSTED) }
                                 )
                                 Screen.HOSTED -> HostedScreen(
                                     data = data,
@@ -282,7 +322,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                     data = data,
                                     update = { update(it) },
                                     openAccount = { openAccount(it) },
-                                    goRelay = { screen = Screen.RELAY }
+                                    goRelay = { navigate(Screen.RELAY) }
                                 )
                                 Screen.RELAY -> RelayScreen(
                                     data = data,
@@ -311,7 +351,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                     update = { update(it) },
                                     openAccount = { openAccount(it) }
                                 )
-                                Screen.MORE -> MoreScreen(go = { screen = it })
+                                Screen.MORE -> MoreScreen(go = { navigate(it) })
                                 Screen.TEMPLATES -> TemplatesScreen(data = data, update = { update(it) })
                                 Screen.RESULTS -> ResultsScreen(data = data, update = { update(it) })
                                 Screen.MEDIA -> MediaScreen()
@@ -417,7 +457,7 @@ private fun DashboardScreen(data: AppData, update: (AppData) -> Unit, go: (Scree
     LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         item {
             Text("منظومة الإنتاجية", fontSize = 26.sp, fontWeight = FontWeight.Bold)
-            Text("Muse Productivity Hub v2.0 — محرك تراسل يربط حساباتك، والإرسال بيدك دائمًا", fontSize = 14.sp)
+            Text("Muse Productivity Hub v3.1 — محرك بوتات وغرف شات خاصة بنا، والإرسال داخل حسابات Muse بيدك دائمًا", fontSize = 14.sp)
             Gap(12)
             Row(modifier = Modifier.fillMaxWidth()) {
                 StatCard("حسابات", data.accounts.size.toString(), Modifier.weight(1f))
@@ -778,6 +818,11 @@ private fun BrowserScreen(account: Account, onBack: () -> Unit, onStopSession: (
     var loading by remember { mutableStateOf(true) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var fileCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+
+    BackHandler {
+        val wv = webViewRef
+        if (wv != null && wv.canGoBack()) wv.goBack() else onBack()
+    }
 
     val fileLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()

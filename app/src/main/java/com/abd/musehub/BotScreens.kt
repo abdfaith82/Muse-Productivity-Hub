@@ -1,6 +1,7 @@
 package com.abd.musehub
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -427,6 +428,7 @@ internal fun ChatRoomsScreen(
     var creating by remember { mutableStateOf(false) }
     var templateName by remember { mutableStateOf("") }
     val room = data.chatRoomById(selectedRoomId ?: "")
+    BackHandler(enabled = room != null) { selectedRoomId = null }
     if (room != null) {
         ChatRoomDetail(
             data = data, room = room, update = update,
@@ -1121,6 +1123,11 @@ internal fun HostedScreen(
     var roomName by remember { mutableStateOf("") }
     var messages by remember { mutableStateOf<List<String>>(emptyList()) }
     var input by remember { mutableStateOf("") }
+
+    BackHandler(enabled = selectedRoom != null) {
+        selectedRoom = null
+        messages = emptyList()
+    }
 
     fun token(): String = adminToken.ifBlank { SecureStore.secret(ctx, "hosted-admin") }
     fun runAsync(block: () -> String, after: () -> Unit = {}) {
