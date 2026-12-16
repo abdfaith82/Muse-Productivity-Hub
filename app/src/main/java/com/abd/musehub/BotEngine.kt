@@ -512,11 +512,114 @@ internal object EngineRunner {
 internal data class HostedRoom(val id: String, val name: String, val memberBotIds: List<String> = emptyList())
 internal data class HostedUpdate(val updateId: Long, val roomId: String, val fromName: String, val text: String)
 
+/** بوت مستضاف كما يعيده GET /api/bots — بلا أي توكن؛ التوكن يظهر مرة واحدة فقط عند الإنشاء/التدوير. */
+internal data class HostedBot(
+    val id: String,
+    val name: String,
+    val username: String,
+    val role: String = "",
+    val kind: String = "",
+    val description: String = "",
+    val canRead: Boolean = true,
+    val canSend: Boolean = true,
+    val canMentions: Boolean = true,
+    val disabled: Boolean = false,
+    val expiresAt: String = "",
+    val lastUsedAt: String = "",
+    val webhookUrl: String = "",
+    val roomIds: List<String> = emptyList(),
+    val created: String = "",
+    val shortDescription: String = "",
+    val avatar: String = "🤖",
+    val color: String = "#0E7C66",
+    val commands: List<HostedBotCommand> = emptyList(),
+    val allowJoinGroups: Boolean = true,
+    val privacyMode: Boolean = true,
+    val inlineMode: Boolean = false,
+    val listenMode: String = "mention",
+    val listenKeywords: List<String> = emptyList(),
+    val listenContextSize: Int = 20,
+    val listenIgnoreBots: Boolean = true,
+    val listenSenderFilter: List<String> = emptyList()
+)
+
+internal data class HostedBotCommand(val command: String, val description: String)
+
+/** إعدادات بوت مستضاف كما تُرسل عند الإنشاء والتعديل (BotFather + استماع ذكي). */
+internal data class HostedBotConfig(
+    val name: String,
+    val username: String,
+    val role: String = "",
+    val description: String = "",
+    val shortDescription: String = "",
+    val avatar: String = "🤖",
+    val color: String = "#0E7C66",
+    val commands: List<HostedBotCommand> = emptyList(),
+    val allowJoinGroups: Boolean = true,
+    val privacyMode: Boolean = true,
+    val inlineMode: Boolean = false,
+    val canRead: Boolean = true,
+    val canSend: Boolean = true,
+    val canMentions: Boolean = true,
+    val listenMode: String = "mention",
+    val listenKeywords: List<String> = emptyList(),
+    val listenContextSize: Int = 20,
+    val listenIgnoreBots: Boolean = true,
+    val listenSenderFilter: List<String> = emptyList(),
+    val expiresInDays: Int? = null
+)
+
+/** يعرض وقتًا من الخادم (epoch بالميلي/الثانية أو ISO) بصيغة مقروءة، أو فارغًا إن لم يوجد. */
+internal fun hostedTimeAr(value: Any?): String {
+    if (value == null || value == JSONObject.NULL) return ""
+    val ms: Long = when (value) {
+        is Number -> {
+            val n = value.toLong()
+            when {
+                n <= 0L -> return ""
+                n < 100_000_000_000L -> n * 1000L
+                else -> n
+            }
+        }
+        is String -> {
+            val t = value.trim()
+            if (t.isBlank() || t == "null") return ""
+            t.toLongOrNull()?.let { return hostedTimeAr(it) }
+            try {
+                java.time.Instant.parse(t).toEpochMilli()
+            } catch (e: Exception) {
+                return t.take(19).replace('T', ' ')
+            }
+        }
+        else -> return ""
+    }
+    return fmtDate(ms)
+}
+
+/** خطأ HTTP من المحرك المستضاف يحمل رمز الحالة (لتجربة PATCH ثم POST عند التعديل). */
+internal class HostedHttpException(val code: Int, message: String) : IllegalStateException(message)
+
+/** رسالة عربية واضحة لأخطاء الشبكة/التوكن عند الاتصال بالمحرك المستضاف. */
+internal fun hostedErrorAr(e: Exception): String = when (e) {
+    is java.net.UnknownHostException ->
+        "لا اتصال بالإنترنت أو رابط المحرك غير صحيح. تحقق من الاتصال والرابط ثم أعد المحاولة."
+    is java.net.SocketTimeoutException ->
+        "انتهت مهلة الاتصال بالمحرك المستضاف. تحقق من الشبكة ثم أعد المحاولة."
+    is javax.net.ssl.SSLException ->
+        "فشل الاتصال الآمن (SSL) بالمحرك. تأكد أن الرابط https وصحيح."
+    is java.io.IOException ->
+        "تعذر الوصول إلى المحرك المستضاف (${e.message ?: "خطأ شبكة"}). تحقق من الرابط والاتصال."
+    else -> e.message ?: "خطأ غير متوقع عند الاتصال بالمحرك المستضاف."
+}
+
 internal object HostedClient {
-    private fun request(base: String, path: String, adminToken: String, body: JSONObject? = null): JSONObject {
+    private fun request(
+        base: String, path: String, adminToken: String,
+        body: JSONObject? = null, method: String? = null
+    ): JSONObject {
         val url = base.trim().trimEnd('/') + path
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            requestMethod = if (body == null) "GET" else "POST"
+            requestMethod = method ?: if (body == null) "GET" else "POST"
             connectTimeout = 20000
             readTimeout = 30000
             if (adminToken.isNotBlank()) setRequestProperty("Authorization", "Bearer $adminToken")
@@ -532,10 +635,12 @@ internal object HostedClient {
             val text = stream?.bufferedReader(Charsets.UTF_8)?.readText()?.take(200000) ?: ""
             val json = try { JSONObject(text) } catch (e: Exception) { JSONObject().put("raw", text) }
             if (code !in 200..299) {
-                throw IllegalStateException(
+                throw HostedHttpException(code,
                     when (code) {
-                        401, 403 -> "توكن الإدارة مرفوض ($code). تحقق منه داخل شاشة المحرك المستضاف."
-                        404 -> "المسار غير موجود (404). تحقق من رابط المحرك وأنه نُشر بنجاح."
+                        400 -> "الخادم رفض الطلب (400): ${json.optString("error", text.take(200))}"
+                        401, 403 -> "توكن الإدارة مرفوض ($code). تحقق من ADMIN_TOKEN داخل شاشة المحرك المستضاف."
+                        404 -> "غير موجود (404). تحقق من رابط المحرك وأنه نُشر بالإصدار الأحدث، أو أن البوت/الغرفة حُذف."
+                        409 -> "تعارض (409): ${json.optString("error", "ربما @username مستخدم من بوت آخر.")}"
                         else -> "المحرك المستضاف رد بخطأ $code: ${json.optString("error", text.take(200))}"
                     }
                 )
@@ -621,5 +726,172 @@ internal object HostedClient {
             put("text", text); put("from_name", "عبد")
         })
         return "أُرسلت إلى الغرفة المستضافة ✅"
+    }
+
+    // ---------- إدارة البوتات المستضافة (BotFather آمن) ----------
+
+    private fun enc(id: String): String =
+        java.net.URLEncoder.encode(id, "UTF-8").replace("+", "%20")
+
+    private fun parseBot(b: JSONObject): HostedBot {
+        val perms = b.optJSONObject("permissions") ?: JSONObject()
+        val rooms = b.optJSONArray("room_ids") ?: JSONArray()
+        val cmds = b.optJSONArray("commands") ?: JSONArray()
+        val listening = b.optJSONObject("listening") ?: JSONObject()
+        val keywords = listening.optJSONArray("keywords") ?: JSONArray()
+        val senders = listening.optJSONArray("sender_filter") ?: JSONArray()
+        return HostedBot(
+            id = b.optString("id"),
+            name = b.optString("name"),
+            username = b.optString("username"),
+            role = b.optString("role"),
+            kind = b.optString("kind"),
+            description = b.optString("description"),
+            canRead = perms.optBoolean("read", true),
+            canSend = perms.optBoolean("send", true),
+            canMentions = perms.optBoolean("mentions", true),
+            disabled = b.optBoolean("disabled", false),
+            expiresAt = hostedTimeAr(b.opt("expires_at")),
+            lastUsedAt = hostedTimeAr(b.opt("last_used_at")),
+            webhookUrl = b.optString("webhook_url").takeIf { it != "null" } ?: "",
+            roomIds = (0 until rooms.length()).map { rooms.optString(it) },
+            created = hostedTimeAr(b.opt("created")),
+            shortDescription = b.optString("short_description"),
+            avatar = b.optString("avatar").ifBlank { "🤖" },
+            color = b.optString("color").ifBlank { "#0E7C66" },
+            commands = (0 until cmds.length()).map {
+                val c = cmds.optJSONObject(it) ?: JSONObject()
+                HostedBotCommand(c.optString("command"), c.optString("description"))
+            }.filter { it.command.isNotBlank() },
+            allowJoinGroups = b.optBoolean("allow_join_groups", true),
+            privacyMode = b.optBoolean("privacy_mode", true),
+            inlineMode = b.optBoolean("inline_mode", false),
+            listenMode = listening.optString("mode").ifBlank { "mention" },
+            listenKeywords = (0 until keywords.length()).map { keywords.optString(it) }
+                .filter { it.isNotBlank() },
+            listenContextSize = listening.optInt("context_size", 20),
+            listenIgnoreBots = listening.optBoolean("ignore_bots", true),
+            listenSenderFilter = (0 until senders.length()).map { senders.optString(it) }
+                .filter { it.isNotBlank() }
+        )
+    }
+
+    private fun configJson(cfg: HostedBotConfig): JSONObject = JSONObject().apply {
+        put("name", cfg.name)
+        put("username", cfg.username)
+        put("role", cfg.role)
+        put("description", cfg.description)
+        put("short_description", cfg.shortDescription)
+        put("avatar", cfg.avatar)
+        put("color", cfg.color)
+        put("commands", JSONArray().apply {
+            cfg.commands.forEach { c ->
+                put(JSONObject().apply {
+                    put("command", c.command)
+                    put("description", c.description)
+                })
+            }
+        })
+        put("allow_join_groups", cfg.allowJoinGroups)
+        put("privacy_mode", cfg.privacyMode)
+        put("inline_mode", cfg.inlineMode)
+        put("permissions", JSONObject().apply {
+            put("read", cfg.canRead); put("send", cfg.canSend); put("mentions", cfg.canMentions)
+        })
+        put("listening", JSONObject().apply {
+            put("mode", cfg.listenMode)
+            put("keywords", JSONArray(cfg.listenKeywords))
+            put("context_size", cfg.listenContextSize)
+            put("ignore_bots", cfg.listenIgnoreBots)
+            put("sender_filter", JSONArray(cfg.listenSenderFilter))
+        })
+        if (cfg.expiresInDays != null && cfg.expiresInDays > 0) {
+            put("expires_in_days", cfg.expiresInDays)
+        }
+    }
+
+    fun listBots(base: String, adminToken: String): List<HostedBot> {
+        val arr = request(base, "/api/bots", adminToken).optJSONArray("bots") ?: JSONArray()
+        return (0 until arr.length()).map { parseBot(arr.getJSONObject(it)) }
+    }
+
+    /** ينشئ بوتًا مستضافًا بخيارات BotFather والاستماع. يعيد (البوت، التوكن) — التوكن مرة واحدة ولا يُحفظ هنا. */
+    fun createHostedBot(
+        base: String, adminToken: String, cfg: HostedBotConfig
+    ): Pair<HostedBot, String> {
+        val j = request(base, "/api/bots", adminToken, configJson(cfg))
+        val botJson = j.optJSONObject("bot") ?: throw IllegalStateException("رد إنشاء البوت غير مفهوم من الخادم.")
+        val token = j.optString("token")
+        if (token.isBlank()) throw IllegalStateException("أُنشئ البوت لكن الخادم لم يعد التوكن؛ دوّر التوكن من القائمة للحصول على واحد جديد.")
+        return parseBot(botJson) to token
+    }
+
+    /** تعديل بوت بعد الإنشاء: PATCH أولًا، وعند 404/405 يُجرَّب POST على نفس المسار. */
+    fun updateBot(base: String, adminToken: String, botId: String, cfg: HostedBotConfig): HostedBot {
+        val path = "/api/bots/${enc(botId)}"
+        val j = try {
+            request(base, path, adminToken, configJson(cfg), method = "PATCH")
+        } catch (e: HostedHttpException) {
+            if (e.code == 404 || e.code == 405) {
+                request(base, path, adminToken, configJson(cfg), method = "POST")
+            } else {
+                throw e
+            }
+        } catch (e: java.net.ProtocolException) {
+            // HttpURLConnection في أندرويد يرفض PATCH قبل الإرسال أصلًا
+            request(base, path, adminToken, configJson(cfg), method = "POST")
+        }
+        val botJson = j.optJSONObject("bot") ?: return HostedBot(
+            id = botId, name = cfg.name, username = cfg.username
+        )
+        return parseBot(botJson)
+    }
+
+    /** تدوير: يعيد توكنًا جديدًا مرة واحدة، والقديم يُلغى فورًا على الخادم. */
+    fun rotateBotToken(base: String, adminToken: String, botId: String): String {
+        val j = request(base, "/api/bots/${enc(botId)}/rotate", adminToken, JSONObject())
+        val token = j.optString("token")
+        if (token.isBlank()) throw IllegalStateException("الخادم لم يعد التوكن الجديد.")
+        return token
+    }
+
+    fun setBotDisabled(base: String, adminToken: String, botId: String, disabled: Boolean) {
+        request(base, "/api/bots/${enc(botId)}/disable", adminToken, JSONObject().apply {
+            put("disabled", disabled)
+        })
+    }
+
+    fun deleteBot(base: String, adminToken: String, botId: String) {
+        request(base, "/api/bots/${enc(botId)}", adminToken, method = "DELETE")
+    }
+
+    /** يضبط Webhook ويعيد السر مرة واحدة — لا يُحفظ في التطبيق. */
+    fun setBotWebhook(base: String, adminToken: String, botId: String, url: String): String {
+        val j = request(base, "/api/bots/${enc(botId)}/webhook", adminToken, JSONObject().apply {
+            put("url", url)
+        })
+        return j.optString("webhook_secret")
+    }
+
+    fun deleteBotWebhook(base: String, adminToken: String, botId: String) {
+        request(base, "/api/bots/${enc(botId)}/webhook", adminToken, method = "DELETE")
+    }
+
+    /** سجل التدقيق كنصوص جاهزة للعرض (تحليل متسامح مع شكل الرد). */
+    fun auditLog(base: String, adminToken: String): List<String> {
+        val j = request(base, "/api/audit", adminToken)
+        val arr = j.optJSONArray("entries") ?: j.optJSONArray("audit")
+            ?: j.optJSONArray("logs") ?: j.optJSONArray("events") ?: JSONArray()
+        return (0 until arr.length()).map {
+            val e = arr.opt(it)
+            if (e is JSONObject) {
+                val whenText = hostedTimeAr(e.opt("created") ?: e.opt("created_at") ?: e.opt("time"))
+                val what = listOf("action", "event", "type", "detail", "message")
+                    .map { k -> e.optString(k) }.firstOrNull { v -> v.isNotBlank() } ?: e.toString()
+                val who = e.optString("username").ifBlank { e.optString("bot_id") }
+                listOf(whenText, what, if (who.isNotBlank()) "@$who" else "")
+                    .filter { v -> v.isNotBlank() }.joinToString(" — ")
+            } else e.toString()
+        }
     }
 }

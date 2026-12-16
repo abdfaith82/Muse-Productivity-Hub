@@ -458,7 +458,7 @@ private fun DashboardScreen(data: AppData, update: (AppData) -> Unit, go: (Scree
     LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         item {
             Text("منظومة الإنتاجية", fontSize = 26.sp, fontWeight = FontWeight.Bold)
-            Text("Muse Productivity Hub v3.1 — محرك بوتات وغرف شات خاصة بنا، والإرسال داخل حسابات Muse بيدك دائمًا", fontSize = 14.sp)
+            Text("Muse Productivity Hub v3.2 — محرك بوتات وغرف شات خاصة بنا، والإرسال داخل حسابات Muse بيدك دائمًا", fontSize = 14.sp)
             Gap(12)
             Row(modifier = Modifier.fillMaxWidth()) {
                 StatCard("حسابات", data.accounts.size.toString(), Modifier.weight(1f))

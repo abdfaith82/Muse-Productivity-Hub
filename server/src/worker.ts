@@ -1,7 +1,12 @@
 // محرك بوتات عبد — نسخة مستضافة على Cloudflare Workers + Durable Objects
 // غرفة شات لكل Durable Object (SQLite + WebSocket hibernation)، وسجل مركزي للبوتات والتحديثات.
-// Bot API بأسلوب تيليجرام دون تيليجرام: /bot<token>/getMe | getUpdates | sendMessage | answerCallbackQuery
-// الأسرار: ADMIN_TOKEN يُضبط كسر في Cloudflare، ولا يوجد أي سر في هذا الملف.
+// Bot API بأسلوب BotFather/تيليجرام دون تيليجرام:
+//   /bot<token>/getMe | getUpdates | sendMessage | answerCallbackQuery
+//   /bot<token>/sendChatAction | getRooms | getRoomMessages
+//   أو /bot/<method> مع ترويسة Authorization: Bearer <token> (المفضلة: التوكن لا يظهر في الرابط)
+// التوكن الجديد: <botId>:abd_<سر عشوائي 32 بايت hex> يظهر مرة واحدة عند الإنشاء/التدوير،
+// ويُحفظ مجزأ SHA-256 فقط. التوكنات القديمة abd_<hex> تبقى صالحة (بحث بالتجزئة).
+// الأسرار: ADMIN_TOKEN يُضبط كسر في Cloudflare، ولا يوجد أي سر في هذا الملف أو في السجلات.
 
 export interface Env {
   CHAT_ROOM: DurableObjectNamespace;
@@ -9,33 +14,90 @@ export interface Env {
   ADMIN_TOKEN?: string;
 }
 
-const VERSION = "3.0";
+const VERSION = "3.2";
+const MAX_BODY_BYTES = 262144; // 256KB
+const MAX_TEXT_CHARS = 8000;
+const RATE_LIMIT_PER_MINUTE = 60;
+const MAX_LONG_POLL_SECONDS = 25;
+const DEFAULT_PERMISSIONS = { read: true, send: true, mentions: true };
 
-function json(data: unknown, status = 200): Response {
+type Permissions = { read: boolean; send: boolean; mentions: boolean };
+
+class HttpError extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
+  }
+}
+
+function json(data: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json; charset=utf-8" },
+    headers: { "Content-Type": "application/json; charset=utf-8", ...extraHeaders },
   });
 }
-function ok(result: unknown): Response {
-  return json({ ok: true, result });
+function ok(result: unknown, extraHeaders: Record<string, string> = {}): Response {
+  return json({ ok: true, result }, 200, extraHeaders);
 }
-function err(description: string, status = 400): Response {
-  return json({ ok: false, description, error: description }, status);
+function err(description: string, status = 400, extraHeaders: Record<string, string> = {}): Response {
+  return json(
+    { ok: false, description, error: description, error_code: status },
+    status,
+    extraHeaders
+  );
 }
+
+// CORS خاص بـ Bot API فقط: التوكن هو الحماية، فيُسمح لتطبيقات الويب بالاتصال.
+// الخطر موثق في README: أي صفحة تحصل على التوكن تستطيع انتحال البوت في غرفه.
+// واجهة الإدارة /api/* بلا CORS عمدًا.
+const BOT_CORS_HEADERS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization",
+  "Access-Control-Max-Age": "86400",
+};
+function botOk(result: unknown, extra: Record<string, string> = {}): Response {
+  return ok(result, { ...BOT_CORS_HEADERS, ...extra });
+}
+function botErr(description: string, status = 400, extra: Record<string, string> = {}): Response {
+  return err(description, status, { ...BOT_CORS_HEADERS, ...extra });
+}
+
 async function sha256Hex(text: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
-function newToken(): string {
-  const bytes = new Uint8Array(24);
-  crypto.getRandomValues(bytes);
-  return "abd_" + [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+function randomHex(bytes: number): string {
+  const buf = new Uint8Array(bytes);
+  crypto.getRandomValues(buf);
+  return [...buf].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
-function isAdmin(req: Request, env: Env): boolean {
-  if (!env.ADMIN_TOKEN) return false;
-  const auth = req.headers.get("Authorization") || "";
-  return auth === `Bearer ${env.ADMIN_TOKEN}`;
+function newBotToken(botId: string): string {
+  return `${botId}:abd_${randomHex(32)}`;
+}
+// مقارنة ثابتة الزمن: لا خروج مبكر عند أول اختلاف، وفرق الطول يدخل في النتيجة.
+function timingSafeEqual(a: string, b: string): boolean {
+  const ea = new TextEncoder().encode(a);
+  const eb = new TextEncoder().encode(b);
+  let diff = ea.length ^ eb.length;
+  const len = Math.max(ea.length, eb.length);
+  for (let i = 0; i < len; i++) {
+    diff |= (ea[i] ?? 0) ^ (eb[i] ?? 0);
+  }
+  return diff === 0;
+}
+async function hmacSha256Hex(keyText: string, message: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(keyText),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 function registryStub(env: Env): DurableObjectStub {
   return env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
@@ -43,14 +105,360 @@ function registryStub(env: Env): DurableObjectStub {
 function roomStub(env: Env, roomId: string): DurableObjectStub {
   return env.CHAT_ROOM.get(env.CHAT_ROOM.idFromName(roomId));
 }
+
 async function readBody(req: Request): Promise<any> {
   const text = await req.text();
-  if (text.length > 262144) throw new Error("حجم الطلب أكبر من 256KB");
+  if (text.length > MAX_BODY_BYTES) throw new HttpError(413, "حجم الطلب أكبر من 256KB");
   if (!text) return {};
-  return JSON.parse(text);
+  const contentType = req.headers.get("Content-Type") || "";
+  if (contentType.includes("application/x-www-form-urlencoded")) {
+    const out: any = {};
+    for (const [k, v] of new URLSearchParams(text)) {
+      if (k === "reply_markup") {
+        try { out[k] = JSON.parse(v); continue; } catch { /* يبقى نصًا */ }
+      }
+      out[k] = /^-?\d+$/.test(v) ? Number(v) : v;
+    }
+    return out;
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new HttpError(400, "جسم الطلب ليس JSON صالحًا");
+  }
 }
 
-// ---------- السجل المركزي: بوتات، غرف، تحديثات ----------
+function normalizePermissions(input: any): Permissions {
+  // الافتراضي الكل true. إن أُرسل كائن صلاحيات فالمفاتيح الناقصة تبقى true،
+  // ولتقييد بوت بالمنشن فقط أرسل صراحة {read:false, send:false, mentions:true}.
+  if (!input || typeof input !== "object") return { ...DEFAULT_PERMISSIONS };
+  return {
+    read: input.read === undefined ? true : Boolean(input.read),
+    send: input.send === undefined ? true : Boolean(input.send),
+    mentions: input.mentions === undefined ? true : Boolean(input.mentions),
+  };
+}
+function parsePermissions(raw: unknown): Permissions {
+  if (typeof raw !== "string" || !raw) return { ...DEFAULT_PERMISSIONS };
+  try {
+    return normalizePermissions(JSON.parse(raw));
+  } catch {
+    return { ...DEFAULT_PERMISSIONS };
+  }
+}
+
+// ---------- خيارات BotFather وإعدادات الاستماع ----------
+type BotCommand = { command: string; description: string };
+type ListeningMode = "mention" | "keywords" | "summary" | "auto" | "silent";
+type Listening = {
+  mode: ListeningMode;
+  keywords: string[];
+  context_size: number;
+  ignore_bots: boolean;
+  ignore_self: true; // دائمًا: البوت لا يستقبل رسائله أبدًا
+  sender_filter: string[];
+  periodic_summary_minutes: number | null;
+};
+const LISTENING_MODES: ListeningMode[] = ["mention", "keywords", "summary", "auto", "silent"];
+const DEFAULT_LISTENING: Listening = {
+  mode: "auto", keywords: [], context_size: 20, ignore_bots: false,
+  ignore_self: true, sender_filter: [], periodic_summary_minutes: null,
+};
+function stringList(input: any, maxItems: number, maxLen: number): string[] {
+  if (!Array.isArray(input)) return [];
+  return [...new Set(input.map((x: any) => String(x).trim().slice(0, maxLen)).filter(Boolean))]
+    .slice(0, maxItems);
+}
+function normalizeListening(input: any, base?: Listening, strict = false): Listening {
+  const out: Listening = { ...(base || DEFAULT_LISTENING), ignore_self: true };
+  if (!input || typeof input !== "object") return out;
+  if (input.mode !== undefined) {
+    if (LISTENING_MODES.includes(input.mode)) out.mode = input.mode;
+    else if (strict) {
+      throw new HttpError(400, `listening.mode يجب أن يكون واحدًا من: ${LISTENING_MODES.join("|")}`);
+    }
+  }
+  if (input.keywords !== undefined) out.keywords = stringList(input.keywords, 50, 100);
+  if (input.sender_filter !== undefined) {
+    out.sender_filter = stringList(input.sender_filter, 50, 100);
+  }
+  if (input.context_size !== undefined) {
+    const n = Number(input.context_size);
+    if (Number.isFinite(n)) out.context_size = Math.min(500, Math.max(1, Math.round(n)));
+    else if (strict) throw new HttpError(400, "listening.context_size يجب أن يكون رقمًا");
+  }
+  if (input.ignore_bots !== undefined) out.ignore_bots = Boolean(input.ignore_bots);
+  if (input.periodic_summary_minutes !== undefined) {
+    if (input.periodic_summary_minutes === null) {
+      out.periodic_summary_minutes = null;
+    } else {
+      const n = Number(input.periodic_summary_minutes);
+      if (Number.isFinite(n) && n >= 1 && n <= 10080) {
+        out.periodic_summary_minutes = Math.round(n);
+      } else if (strict) {
+        throw new HttpError(400, "listening.periodic_summary_minutes بين 1 و10080 أو null");
+      }
+    }
+  }
+  out.ignore_self = true;
+  return out;
+}
+function parseListening(raw: unknown): Listening {
+  if (typeof raw !== "string" || !raw) return { ...DEFAULT_LISTENING };
+  try {
+    return normalizeListening(JSON.parse(raw));
+  } catch {
+    return { ...DEFAULT_LISTENING };
+  }
+}
+function normalizeCommands(input: any, strict = false): BotCommand[] {
+  if (!Array.isArray(input)) {
+    if (strict && input !== undefined) throw new HttpError(400, "commands يجب أن تكون قائمة");
+    return [];
+  }
+  const seen = new Set<string>();
+  const out: BotCommand[] = [];
+  for (const item of input.slice(0, 100)) {
+    const command = String(item?.command || "").replace(/^\//, "").toLowerCase();
+    const description = String(item?.description || "").trim().slice(0, 256);
+    if (!/^[a-z0-9_]{1,32}$/.test(command) || !description) {
+      if (strict) {
+        throw new HttpError(
+          400, "كل أمر يحتاج command ‏(a-z0-9_ حتى 32) وdescription غير فارغ"
+        );
+      }
+      continue;
+    }
+    if (seen.has(command)) continue;
+    seen.add(command);
+    out.push({ command, description });
+  }
+  return out;
+}
+function parseCommands(raw: unknown): BotCommand[] {
+  if (typeof raw !== "string" || !raw) return [];
+  try {
+    return normalizeCommands(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+function validateAvatar(raw: unknown): string {
+  const value = typeof raw === "string" ? raw.trim() : "";
+  if (!value) return "";
+  if (value.length > 2048) throw new HttpError(400, "avatar طويل جدًا");
+  if (value.includes("://")) {
+    let parsed: URL;
+    try { parsed = new URL(value); } catch { throw new HttpError(400, "avatar رابط غير صالح"); }
+    if (parsed.protocol !== "https:") throw new HttpError(400, "avatar كرابط يجب أن يكون https");
+  }
+  return value; // وإلا فهو emoji/أيقونة نصية قصيرة
+}
+function validateColor(raw: unknown): string {
+  const value = typeof raw === "string" ? raw.trim() : "";
+  if (!value) return "";
+  if (!/^#[0-9a-fA-F]{6}$/.test(value)) {
+    throw new HttpError(400, "color يجب أن يكون بصيغة #RRGGBB");
+  }
+  return value.toLowerCase();
+}
+// شكل البوت العام: لا تجزئة توكن ولا سر webhook أبدًا.
+function publicBot(row: any, roomIds?: string[]): any {
+  const bot: any = {
+    id: row.id,
+    name: row.name,
+    username: row.username,
+    role: row.role,
+    kind: row.kind,
+    description: row.description || "",
+    short_description: row.short_description || "",
+    avatar: row.avatar || "",
+    color: row.color || "",
+    commands: parseCommands(row.commands),
+    allow_join_groups: row.allow_join_groups === null || row.allow_join_groups === undefined
+      ? true : Boolean(row.allow_join_groups),
+    // افتراضي تيليجرام: الخصوصية مفعلة، فلا يصل البوت إلا المنشن والأوامر والردود.
+    privacy_mode: row.privacy_mode === null || row.privacy_mode === undefined
+      ? true : Boolean(row.privacy_mode),
+    inline_mode: Boolean(row.inline_mode),
+    listening: parseListening(row.listening),
+    permissions: parsePermissions(row.permissions),
+    disabled: Boolean(row.disabled),
+    expires_at: row.expires_at ?? null,
+    last_used_at: row.last_used_at ?? null,
+    webhook_url: row.webhook_url ?? null,
+    created: row.created,
+  };
+  if (roomIds) bot.room_ids = roomIds;
+  return bot;
+}
+function sanitizeButtons(input: any): { label: string; data: string; row: number }[] {
+  // يقبل reply_markup.inline_keyboard (صفوف) أو buttons مسطحة بأسلوب التطبيق.
+  const out: { label: string; data: string; row: number }[] = [];
+  const push = (btn: any, row: number) => {
+    if (!btn || typeof btn !== "object" || out.length >= 100) return;
+    const label = String(btn.text ?? btn.label ?? "زر").slice(0, 64);
+    const data = String(btn.callback_data ?? btn.data ?? label).slice(0, 256);
+    out.push({ label, data, row });
+  };
+  const keyboard = input?.reply_markup?.inline_keyboard ?? input?.inline_keyboard;
+  if (Array.isArray(keyboard)) {
+    keyboard.forEach((rowArr: any, rowIdx: number) => {
+      if (Array.isArray(rowArr)) rowArr.forEach((btn: any) => push(btn, rowIdx));
+    });
+    return out;
+  }
+  if (Array.isArray(input?.buttons)) {
+    input.buttons.forEach((btn: any) => push(btn, Number(btn?.row) || 0));
+  }
+  return out;
+}
+function validateText(raw: unknown): string {
+  const text = typeof raw === "string" ? raw : "";
+  if (!text.trim()) throw new HttpError(400, "text فارغ");
+  if (text.length > MAX_TEXT_CHARS) {
+    throw new HttpError(400, `text أطول من ${MAX_TEXT_CHARS} حرف`);
+  }
+  return text;
+}
+function validateWebhookUrl(raw: unknown): string {
+  const value = typeof raw === "string" ? raw.trim() : "";
+  if (!value || value.length > 2048) throw new HttpError(400, "url مطلوب");
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new HttpError(400, "url غير صالح");
+  }
+  if (parsed.protocol !== "https:") {
+    throw new HttpError(400, "webhook_url يجب أن يكون https");
+  }
+  if (parsed.username || parsed.password) {
+    throw new HttpError(400, "webhook_url لا يقبل بيانات اعتماد داخل الرابط");
+  }
+  return parsed.toString();
+}
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+// هل يصل هذا التحديث لبوت؟ تُطبق الطبقات فوق بعضها بهذا الترتيب:
+// 1) تجاهل رسائل البوت نفسه دائمًا، وignore_bots يتجاهل البوتات الأخرى،
+//    وsender_filter (إن لم تكن فارغة) يقصر الوصول على مرسلين محددين
+//    (يطابق from_username أو from_bot_id أو from_name).
+// 2) listening.mode=silent: لا تحديثات رسائل (callback_query يصل لأنه ضغطة
+//    زر موجهة له صراحة، وgetRoomMessages بصلاحية read يبقى لجلب السياق).
+// 3) الصلاحيات: بلا read وبلا mentions لا شيء؛ mentions وحدها = مخاطب فقط.
+// 4) privacy_mode=true (افتراضي تيليجرام): مخاطب فقط، أي منشن @username أو
+//    أمر /command أو رد على رسالة البوت. إيقافه يعني قراءة كل رسائل الغرفة.
+// 5) listening.mode: mention = مخاطب فقط؛ keywords = مخاطب، أو ما يطابق كلمة
+//    مفتاحية أو سؤالًا (؟ أو ?)؛ auto/summary = الكل بحسب الطبقات أعلاه.
+// ملخص دوري: لا Cron خادمي؛ periodic_summary_minutes إعداد محفوظ يجمع به
+// التطبيق/الوكيل السياق عبر getRoomMessages (context_size حد افتراضي) ويلخص.
+type BotProfile = {
+  id: string; username: string; permissions: Permissions;
+  privacy_mode: boolean; commands: BotCommand[]; listening: Listening;
+};
+function botProfileFromRow(row: any): BotProfile {
+  const pub = publicBot(row);
+  return {
+    id: pub.id, username: pub.username, permissions: pub.permissions,
+    privacy_mode: pub.privacy_mode, commands: pub.commands, listening: pub.listening,
+  };
+}
+function isAddressedToBot(
+  bot: BotProfile,
+  update: { text: string; reply_to_bot_id?: string }
+): boolean {
+  if (update.reply_to_bot_id && update.reply_to_bot_id === bot.id) return true;
+  const text = update.text || "";
+  const mention = new RegExp(
+    `(^|[^A-Za-z0-9_])@${escapeRegExp(bot.username)}(?![A-Za-z0-9_])`,
+    "i"
+  );
+  if (mention.test(text)) return true;
+  const commandMatch = text.trimStart().match(/^\/([a-z0-9_]{1,32})(?:@([a-z0-9_]+))?(?=$|[\s])/i);
+  if (commandMatch) {
+    const [, command, suffix] = commandMatch;
+    if (suffix) return suffix.toLowerCase() === bot.username.toLowerCase();
+    // أمر بلا لاحقة: يصل إن كان مسجلًا في أوامر البوت، أو إن لم يسجل أوامر أصلًا.
+    return bot.commands.length === 0 ||
+      bot.commands.some((c) => c.command === command.toLowerCase());
+  }
+  return false;
+}
+function updateVisibleToBot(
+  bot: BotProfile,
+  update: {
+    kind: string; text: string; reply_to_bot_id?: string;
+    from_bot_id?: string; from_username?: string; from_name?: string;
+  }
+): boolean {
+  const p = bot.permissions;
+  const listening = bot.listening;
+  if (update.from_bot_id && update.from_bot_id === bot.id) return false;
+  if (update.kind === "callback_query") return p.read || p.mentions;
+  if (listening.ignore_bots && update.from_bot_id) return false;
+  if (listening.sender_filter.length) {
+    const senderIds = [update.from_username || "", update.from_bot_id || "", update.from_name || ""];
+    if (!listening.sender_filter.some((f) => senderIds.includes(f))) return false;
+  }
+  if (listening.mode === "silent") return false;
+  if (!p.read && !p.mentions) return false;
+  const addressed = isAddressedToBot(bot, update);
+  if (!p.read && p.mentions && !addressed) return false;
+  if (bot.privacy_mode && !addressed) return false;
+  if (listening.mode === "mention" && !addressed) return false;
+  if (listening.mode === "keywords" && !addressed) {
+    const text = (update.text || "").toLowerCase();
+    const keywordHit = listening.keywords.some(
+      (k) => k && text.includes(k.toLowerCase())
+    );
+    const isQuestion = text.includes("؟") || text.includes("?");
+    if (!keywordHit && !isQuestion) return false;
+  }
+  return true;
+}
+function formatUpdate(u: any): any {
+  const chat = {
+    id: u.chat_id ?? null,
+    room_id: u.room_id,
+    title: u.room_name || undefined,
+    type: "group",
+  };
+  const from = {
+    id: u.from_bot_id || null,
+    first_name: u.from_name || "",
+    username: u.from_username || u.from_name || "",
+  };
+  if (u.kind === "callback_query") {
+    return {
+      update_id: u.id,
+      callback_query: {
+        id: String(u.id),
+        from,
+        data: u.callback_data || "",
+        message: { message_id: u.message_id, chat, text: u.text || "" },
+      },
+    };
+  }
+  const message: any = {
+    message_id: u.message_id,
+    date: Math.floor((u.created || Date.now()) / 1000),
+    chat,
+    from,
+    text: u.text || "",
+  };
+  if (u.reply_to_message_id) message.reply_to_message_id = u.reply_to_message_id;
+  return { update_id: u.id, message };
+}
+function addColumnIfMissing(sql: SqlStorage, table: string, column: string, definition: string) {
+  const cols = sql.exec(`PRAGMA table_info(${table})`).toArray() as any[];
+  if (!cols.some((c) => c.name === column)) {
+    sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
+
+// ---------- السجل المركزي: بوتات، غرف، تحديثات، تدقيق، حد معدل ----------
 export class Registry {
   private sql: SqlStorage;
   constructor(private ctx: DurableObjectState, private env: Env) {
@@ -58,6 +466,28 @@ export class Registry {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS bots(
       id TEXT PRIMARY KEY, name TEXT, username TEXT UNIQUE, role TEXT, kind TEXT,
       token_hash TEXT, created INTEGER)`);
+    // ترقية آمنة للمخطط على البيانات الموجودة: أعمدة جديدة فقط إن غابت،
+    // فبوتات وغرف ما قبل الترقية تبقى تعمل وتوكناتها القديمة صالحة.
+    addColumnIfMissing(this.sql, "bots", "description", "TEXT DEFAULT ''");
+    addColumnIfMissing(
+      this.sql, "bots", "permissions",
+      `TEXT DEFAULT '{"read":true,"send":true,"mentions":true}'`
+    );
+    addColumnIfMissing(this.sql, "bots", "disabled", "INTEGER DEFAULT 0");
+    addColumnIfMissing(this.sql, "bots", "expires_at", "INTEGER");
+    addColumnIfMissing(this.sql, "bots", "last_used_at", "INTEGER");
+    addColumnIfMissing(this.sql, "bots", "webhook_url", "TEXT");
+    addColumnIfMissing(this.sql, "bots", "webhook_secret_hash", "TEXT");
+    // خيارات BotFather: تنبيه أن privacy_mode افتراضيه 1 حتى للبوتات القديمة،
+    // فيتوقف وصول رسائل الغرفة غير المخاطبة لها حتى يُطفأ عبر PATCH.
+    addColumnIfMissing(this.sql, "bots", "short_description", "TEXT DEFAULT ''");
+    addColumnIfMissing(this.sql, "bots", "avatar", "TEXT DEFAULT ''");
+    addColumnIfMissing(this.sql, "bots", "color", "TEXT DEFAULT ''");
+    addColumnIfMissing(this.sql, "bots", "commands", "TEXT DEFAULT '[]'");
+    addColumnIfMissing(this.sql, "bots", "allow_join_groups", "INTEGER DEFAULT 1");
+    addColumnIfMissing(this.sql, "bots", "privacy_mode", "INTEGER DEFAULT 1");
+    addColumnIfMissing(this.sql, "bots", "inline_mode", "INTEGER DEFAULT 0");
+    addColumnIfMissing(this.sql, "bots", "listening", "TEXT DEFAULT '{}'");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS rooms(
       id TEXT PRIMARY KEY, chat_id INTEGER, name TEXT, topic TEXT,
       member_bot_ids TEXT, created INTEGER)`);
@@ -65,7 +495,43 @@ export class Registry {
       id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id TEXT, room_id TEXT,
       message_id TEXT, kind TEXT, text TEXT, from_name TEXT,
       callback_data TEXT, created INTEGER)`);
+    addColumnIfMissing(this.sql, "updates", "from_bot_id", "TEXT");
+    addColumnIfMissing(this.sql, "updates", "from_username", "TEXT");
+    addColumnIfMissing(this.sql, "updates", "reply_to_message_id", "TEXT");
+    addColumnIfMissing(this.sql, "updates", "reply_to_bot_id", "TEXT");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value INTEGER)`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS audit(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT, bot_id TEXT,
+      detail TEXT, created INTEGER)`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS rate(
+      bot_id TEXT, window_start INTEGER, count INTEGER,
+      PRIMARY KEY(bot_id, window_start))`);
+    this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_updates_bot ON updates(bot_id, id)`);
+    this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_bots_token_hash ON bots(token_hash)`);
+  }
+
+  private audit(event: string, botId: string, detail = "") {
+    // تفاصيل آمنة فقط: لا توكنات ولا تجزئات ولا أسرار webhook هنا أبدًا.
+    try {
+      this.sql.exec(
+        "INSERT INTO audit(event,bot_id,detail,created) VALUES(?,?,?,?)",
+        event, botId || "", detail.slice(0, 300), Date.now()
+      );
+    } catch { /* التدقيق لا يعطل العملية */ }
+  }
+  private botRow(id: string): any | null {
+    const rows = this.sql.exec("SELECT * FROM bots WHERE id=?", id).toArray() as any[];
+    return rows.length ? rows[0] : null;
+  }
+  private roomRows(): any[] {
+    return (this.sql.exec("SELECT * FROM rooms ORDER BY created").toArray() as any[]).map(
+      (r) => ({ ...r, member_bot_ids: JSON.parse(r.member_bot_ids || "[]") })
+    );
+  }
+  private roomIdsForBot(botId: string): string[] {
+    return this.roomRows()
+      .filter((r) => r.member_bot_ids.includes(botId))
+      .map((r) => r.id);
   }
   private nextChatId(): number {
     // لا صف meta قبل أول غرفة: .one() ترمي على نتيجة فارغة، فاستخدم toArray.
@@ -86,49 +552,477 @@ export class Registry {
     this.sql.exec("INSERT OR REPLACE INTO meta(key,value) VALUES('chat_id',?)", next);
     return next;
   }
+  private joinBlocked(memberIds: string[], existingMembers: string[] = []): string | null {
+    // allow_join_groups=false يمنع الإضافة لغرفة جديدة؛ العضوية القائمة تبقى.
+    for (const memberId of memberIds) {
+      if (existingMembers.includes(memberId)) continue;
+      const bot = this.botRow(memberId);
+      if (bot && bot.allow_join_groups !== null && bot.allow_join_groups !== undefined
+        && !bot.allow_join_groups) {
+        return `@${bot.username} لا يسمح بإضافته إلى مجموعات (allow_join_groups=false)`;
+      }
+    }
+    return null;
+  }
+  private parseExpiresAt(body: any): number | null {
+    if (body.expires_in_days === undefined || body.expires_in_days === null) return null;
+    const days = Number(body.expires_in_days);
+    if (!Number.isFinite(days) || days < 0 || days > 3650) {
+      throw new HttpError(400, "expires_in_days يجب أن يكون بين 0 و3650");
+    }
+    if (days === 0) return null; // صفر يعني بلا انتهاء
+    return Date.now() + Math.round(days * 86400000);
+  }
+
+  private async createBot(body: any): Promise<Response> {
+    const username = String(body.username || "")
+      .replace(/^@/, "").toLowerCase().replace(/[^a-z0-9_]/g, "_");
+    const name = String(body.name || "").trim().slice(0, 80);
+    if (!name || username.length < 3 || username.length > 32) {
+      return err("name مطلوب وusername بين 3 و32 حرفًا (a-z 0-9 _)");
+    }
+    const exists = this.sql.exec("SELECT id FROM bots WHERE username=?", username).toArray();
+    if (exists.length) return err(`@${username} مستخدم من بوت آخر`, 409);
+    const id = crypto.randomUUID();
+    const token = newBotToken(id);
+    const permissions = normalizePermissions(body.permissions);
+    const expiresAt = this.parseExpiresAt(body);
+    this.sql.exec(
+      `INSERT INTO bots(id,name,username,role,kind,token_hash,created,description,
+        permissions,disabled,expires_at,last_used_at,webhook_url,webhook_secret_hash,
+        short_description,avatar,color,commands,allow_join_groups,privacy_mode,
+        inline_mode,listening)
+       VALUES(?,?,?,?,?,?,?,?,?,0,?,NULL,NULL,NULL,?,?,?,?,?,?,?,?)`,
+      id, name, username,
+      String(body.role || "منفذ").slice(0, 80),
+      String(body.kind || "api").slice(0, 40),
+      await sha256Hex(token), Date.now(),
+      String(body.description || "").slice(0, 500),
+      JSON.stringify(permissions), expiresAt,
+      String(body.short_description || "").slice(0, 120),
+      validateAvatar(body.avatar),
+      validateColor(body.color),
+      JSON.stringify(normalizeCommands(body.commands, true)),
+      body.allow_join_groups === undefined ? 1 : body.allow_join_groups ? 1 : 0,
+      body.privacy_mode === undefined ? 1 : body.privacy_mode ? 1 : 0,
+      body.inline_mode ? 1 : 0,
+      JSON.stringify(normalizeListening(body.listening, undefined, true))
+    );
+    this.audit("bot_created", id, `@${username}`);
+    // التوكن يظهر في هذه الاستجابة مرة واحدة فقط؛ المحفوظ تجزئته.
+    return json({ ok: true, bot: publicBot(this.botRow(id), []), token });
+  }
+
+  private async authBot(token: string): Promise<Response> {
+    if (!token || token.length > 512) return err("توكن البوت غير صحيح", 401);
+    const hash = await sha256Hex(token);
+    let row: any | null = null;
+    const colon = token.indexOf(":");
+    if (colon > 0) {
+      // الصيغة الجديدة تحمل botId: ابحث به ثم قارن التجزئة بزمن ثابت.
+      row = this.botRow(token.slice(0, colon));
+    } else {
+      // توكن قديم abd_<hex>: بحث بالتجزئة ثم تحقق ثابت الزمن.
+      const rows = this.sql.exec(
+        "SELECT * FROM bots WHERE token_hash=?", hash
+      ).toArray() as any[];
+      row = rows.length ? rows[0] : null;
+    }
+    if (!row || !timingSafeEqual(String(row.token_hash || ""), hash)) {
+      return err("توكن البوت غير صحيح", 401);
+    }
+    const now = Date.now();
+    if (row.disabled) return err("هذا البوت معطّل من الإدارة", 403);
+    if (row.expires_at && Number(row.expires_at) <= now) {
+      return err("انتهت صلاحية توكن هذا البوت؛ دوّره من الإدارة", 403);
+    }
+    // حد معدل لكل بوت: نافذة ثابتة دقيقة واحدة.
+    const windowStart = Math.floor(now / 60000) * 60000;
+    this.sql.exec(
+      `INSERT INTO rate(bot_id,window_start,count) VALUES(?,?,1)
+       ON CONFLICT(bot_id,window_start) DO UPDATE SET count=count+1`,
+      row.id, windowStart
+    );
+    const countRows = this.sql.exec(
+      "SELECT count FROM rate WHERE bot_id=? AND window_start=?", row.id, windowStart
+    ).toArray() as any[];
+    const count = countRows.length ? Number(countRows[0].count) : 1;
+    this.sql.exec("DELETE FROM rate WHERE window_start<?", windowStart - 3600000);
+    if (count > RATE_LIMIT_PER_MINUTE) {
+      if (count === RATE_LIMIT_PER_MINUTE + 1) {
+        this.audit("rate_limited", row.id, `@${row.username}`);
+      }
+      const retryAfter = Math.max(1, Math.ceil((windowStart + 60000 - now) / 1000));
+      return json(
+        {
+          ok: false, description: "تجاوزت حد المعدل؛ أعد المحاولة بعد قليل",
+          error: "rate_limited", error_code: 429, retry_after: retryAfter,
+        },
+        429,
+        { "Retry-After": String(retryAfter) }
+      );
+    }
+    // تحديث last_used_at بترشيح دقيقة حتى لا نكتب في كل طلب.
+    if (!row.last_used_at || now - Number(row.last_used_at) > 60000) {
+      this.sql.exec("UPDATE bots SET last_used_at=? WHERE id=?", now, row.id);
+      row.last_used_at = now;
+    }
+    return json({
+      ok: true,
+      bot: publicBot(row),
+      rate_remaining: Math.max(0, RATE_LIMIT_PER_MINUTE - count),
+      rate_reset: Math.floor((windowStart + 60000) / 1000),
+    });
+  }
+
+  private async rotateBot(id: string, body: any): Promise<Response> {
+    const row = this.botRow(id);
+    if (!row) return err("البوت غير موجود", 404);
+    const token = newBotToken(id);
+    if (body && body.expires_in_days !== undefined) {
+      // اختياري: تمديد/إلغاء الانتهاء مع التدوير (0 = بلا انتهاء).
+      this.sql.exec(
+        "UPDATE bots SET token_hash=?, expires_at=? WHERE id=?",
+        await sha256Hex(token), this.parseExpiresAt(body), id
+      );
+    } else {
+      this.sql.exec(
+        "UPDATE bots SET token_hash=? WHERE id=?", await sha256Hex(token), id
+      );
+    }
+    // التوكن القديم يموت فورًا: عمود تجزئة واحد فقط.
+    this.audit("bot_rotated", id, `@${row.username}`);
+    return json({ ok: true, bot: publicBot(this.botRow(id), this.roomIdsForBot(id)), token });
+  }
+
+  private updateBot(id: string, body: any): Response {
+    // PATCH: كل خيارات البوت قابلة للتعديل عدا التوكن وwebhook (لهما مساراهما).
+    const row = this.botRow(id);
+    if (!row) return err("البوت غير موجود", 404);
+    if (!body || typeof body !== "object") return err("جسم التعديل مطلوب");
+    for (const forbidden of ["token", "token_hash", "webhook_url", "webhook_secret"]) {
+      if (body[forbidden] !== undefined) {
+        return err(`${forbidden} لا يُعدل هنا؛ التوكن بالتدوير وwebhook بمساره`, 400);
+      }
+    }
+    const sets: string[] = [];
+    const values: any[] = [];
+    const changed: string[] = [];
+    const set = (column: string, value: any) => {
+      sets.push(`${column}=?`);
+      values.push(value);
+      changed.push(column);
+    };
+    if (body.name !== undefined) {
+      const name = String(body.name).trim().slice(0, 80);
+      if (!name) return err("name لا يكون فارغًا");
+      set("name", name);
+    }
+    if (body.username !== undefined) {
+      const username = String(body.username)
+        .replace(/^@/, "").toLowerCase().replace(/[^a-z0-9_]/g, "_");
+      if (username.length < 3 || username.length > 32) {
+        return err("username بين 3 و32 حرفًا (a-z 0-9 _)");
+      }
+      const clash = this.sql.exec(
+        "SELECT id FROM bots WHERE username=? AND id<>?", username, id
+      ).toArray();
+      if (clash.length) return err(`@${username} مستخدم من بوت آخر`, 409);
+      set("username", username);
+    }
+    if (body.role !== undefined) set("role", String(body.role).slice(0, 80));
+    if (body.kind !== undefined) set("kind", String(body.kind).slice(0, 40));
+    if (body.description !== undefined) {
+      set("description", String(body.description).slice(0, 500));
+    }
+    if (body.short_description !== undefined) {
+      set("short_description", String(body.short_description).slice(0, 120));
+    }
+    if (body.avatar !== undefined) set("avatar", validateAvatar(body.avatar));
+    if (body.color !== undefined) set("color", validateColor(body.color));
+    if (body.commands !== undefined) {
+      set("commands", JSON.stringify(normalizeCommands(body.commands, true)));
+    }
+    if (body.allow_join_groups !== undefined) {
+      set("allow_join_groups", body.allow_join_groups ? 1 : 0);
+    }
+    if (body.privacy_mode !== undefined) set("privacy_mode", body.privacy_mode ? 1 : 0);
+    if (body.inline_mode !== undefined) set("inline_mode", body.inline_mode ? 1 : 0);
+    if (body.disabled !== undefined) {
+      if (typeof body.disabled !== "boolean") return err("disabled يجب أن يكون boolean");
+      set("disabled", body.disabled ? 1 : 0);
+    }
+    if (body.permissions !== undefined) {
+      // دمج جزئي: المفاتيح المرسلة فقط تتغير.
+      const merged = { ...parsePermissions(row.permissions) };
+      for (const key of ["read", "send", "mentions"] as const) {
+        if (body.permissions?.[key] !== undefined) {
+          merged[key] = Boolean(body.permissions[key]);
+        }
+      }
+      set("permissions", JSON.stringify(merged));
+    }
+    if (body.listening !== undefined) {
+      set(
+        "listening",
+        JSON.stringify(normalizeListening(body.listening, parseListening(row.listening), true))
+      );
+    }
+    if (body.expires_in_days !== undefined) {
+      set("expires_at", this.parseExpiresAt(body));
+    }
+    if (!sets.length) return err("لا حقول قابلة للتعديل في الطلب");
+    this.sql.exec(`UPDATE bots SET ${sets.join(", ")} WHERE id=?`, ...values, id);
+    this.audit("bot_updated", id, changed.join(","));
+    return json({ ok: true, bot: publicBot(this.botRow(id), this.roomIdsForBot(id)) });
+  }
+
+  private deleteBot(id: string): Response {
+    const row = this.botRow(id);
+    if (!row) return err("البوت غير موجود", 404);
+    for (const room of this.roomRows()) {
+      if (room.member_bot_ids.includes(id)) {
+        const members = room.member_bot_ids.filter((m: string) => m !== id);
+        this.sql.exec(
+          "UPDATE rooms SET member_bot_ids=? WHERE id=?", JSON.stringify(members), room.id
+        );
+      }
+    }
+    this.sql.exec("DELETE FROM updates WHERE bot_id=?", id);
+    this.sql.exec("DELETE FROM rate WHERE bot_id=?", id);
+    this.sql.exec("DELETE FROM bots WHERE id=?", id);
+    // رسائله القديمة في الغرف تبقى كسجل تاريخي؛ التوكن والعضويات يزولان نهائيًا.
+    this.audit("bot_deleted", id, `@${row.username}`);
+    return json({ ok: true, deleted: id });
+  }
+
+  private async setWebhook(id: string, body: any): Promise<Response> {
+    const row = this.botRow(id);
+    if (!row) return err("البوت غير موجود", 404);
+    const url = validateWebhookUrl(body.url);
+    // سر تحقق يظهر مرة واحدة؛ يُحفظ مجزأ فقط، ومفتاح توقيع HMAC هو
+    // SHA-256 hex لهذا السر (أي القيمة المحفوظة نفسها) كما هو موثق.
+    const secret = `abd_whsec_${randomHex(32)}`;
+    this.sql.exec(
+      "UPDATE bots SET webhook_url=?, webhook_secret_hash=? WHERE id=?",
+      url, await sha256Hex(secret), id
+    );
+    this.audit("webhook_set", id, new URL(url).host);
+    return json({ ok: true, webhook_url: url, webhook_secret: secret });
+  }
+
+  private async deliverWebhook(
+    botId: string, url: string, secretHash: string, payload: any
+  ): Promise<void> {
+    const body = JSON.stringify(payload);
+    const signature = await hmacSha256Hex(secretHash, body);
+    let lastStatus = 0;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "X-Abd-Signature": `sha256=${signature}`,
+            "X-Abd-Event": "update",
+            "User-Agent": `abd-bot-engine/${VERSION}`,
+          },
+          body,
+          signal: (AbortSignal as any).timeout?.(5000),
+        });
+        lastStatus = res.status;
+        if (res.ok) return;
+        if (res.status < 500 && res.status !== 429) break; // خطأ عميل: لا إعادة
+      } catch {
+        lastStatus = 0;
+      }
+      if (attempt < 3) await sleep(attempt * 1000);
+    }
+    this.audit("webhook_failed", botId, `${new URL(url).host} status=${lastStatus}`);
+  }
+
+  private createUpdates(body: any): Response {
+    const roomRows = this.sql.exec(
+      "SELECT * FROM rooms WHERE id=?", String(body.room_id || "")
+    ).toArray() as any[];
+    if (!roomRows.length) return err("الغرفة غير موجودة", 404);
+    const room = roomRows[0];
+    const members: string[] = JSON.parse(room.member_bot_ids || "[]");
+    const kind = String(body.kind || "message");
+    const recipients: string[] = body.target_bot_id
+      ? [String(body.target_bot_id)]
+      : members.filter((m) => m !== body.from_bot_id);
+    const deliveries: Promise<void>[] = [];
+    let delivered = 0;
+    for (const memberId of recipients) {
+      const bot = this.botRow(memberId);
+      if (!bot) continue;
+      if (body.target_bot_id && !members.includes(memberId)) continue;
+      const candidate = {
+        kind,
+        text: String(body.text || ""),
+        reply_to_bot_id: String(body.reply_to_bot_id || ""),
+        from_bot_id: String(body.from_bot_id || ""),
+        from_username: String(body.from_username || ""),
+        from_name: String(body.from_name || ""),
+      };
+      if (!updateVisibleToBot(botProfileFromRow(bot), candidate)) {
+        continue;
+      }
+      const created = Date.now();
+      this.sql.exec(
+        `INSERT INTO updates(bot_id,room_id,message_id,kind,text,from_name,callback_data,
+           created,from_bot_id,from_username,reply_to_message_id,reply_to_bot_id)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+        memberId, room.id, String(body.message_id || ""), kind,
+        candidate.text.slice(0, MAX_TEXT_CHARS), String(body.from_name || ""),
+        String(body.callback_data || "").slice(0, 256), created,
+        String(body.from_bot_id || ""), String(body.from_username || ""),
+        String(body.reply_to_message_id || ""), candidate.reply_to_bot_id
+      );
+      const idRows = this.sql.exec("SELECT last_insert_rowid() AS id").toArray() as any[];
+      delivered++;
+      const expired = bot.expires_at && Number(bot.expires_at) <= created;
+      if (bot.webhook_url && bot.webhook_secret_hash && !bot.disabled && !expired) {
+        const payload = formatUpdate({
+          id: idRows.length ? idRows[0].id : 0,
+          room_id: room.id, chat_id: room.chat_id, room_name: room.name,
+          message_id: String(body.message_id || ""), kind,
+          text: candidate.text, from_name: String(body.from_name || ""),
+          from_bot_id: String(body.from_bot_id || ""),
+          from_username: String(body.from_username || ""),
+          callback_data: String(body.callback_data || ""),
+          reply_to_message_id: String(body.reply_to_message_id || ""),
+          created,
+        });
+        deliveries.push(
+          this.deliverWebhook(bot.id, bot.webhook_url, bot.webhook_secret_hash, payload)
+        );
+      }
+    }
+    if (deliveries.length) {
+      // لا نحجب إرسال الرسالة بانتظار webhook: waitUntil إن توفر.
+      const all = Promise.allSettled(deliveries).then(() => undefined);
+      const waitUntil = (this.ctx as any).waitUntil?.bind(this.ctx);
+      if (waitUntil) waitUntil(all);
+      else void all.catch(() => undefined);
+    }
+    return json({ ok: true, delivered });
+  }
+
+  private getUpdates(botId: string, offset: number, limit: number): Response {
+    const bot = this.botRow(botId);
+    if (!bot) return err("البوت غير موجود", 404);
+    if (offset > 0) {
+      // تأكيد الاستلام بأسلوب تيليجرام: offset = آخر update_id + 1 يحذف ما قبله.
+      this.sql.exec("DELETE FROM updates WHERE bot_id=? AND id<?", botId, offset);
+    }
+    const rows = this.sql.exec(
+      `SELECT u.*, r.chat_id AS chat_id, r.name AS room_name
+       FROM updates u LEFT JOIN rooms r ON r.id = u.room_id
+       WHERE u.bot_id=? AND u.id>=? ORDER BY u.id LIMIT 500`,
+      botId, offset
+    ).toArray() as any[];
+    const profile = botProfileFromRow(bot);
+    const visible = rows
+      .filter((u) =>
+        updateVisibleToBot(profile, {
+          kind: u.kind, text: u.text || "", reply_to_bot_id: u.reply_to_bot_id || "",
+          from_bot_id: u.from_bot_id || "", from_username: u.from_username || "",
+          from_name: u.from_name || "",
+        })
+      )
+      .slice(0, limit);
+    return json({ ok: true, updates: visible });
+  }
+
   async fetch(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const path = url.pathname;
     try {
       if (path === "/internal/bots" && req.method === "POST") {
-        const b = await readBody(req);
-        const username = String(b.username || "").replace(/^@/, "").toLowerCase().replace(/[^a-z0-9_]/g, "_");
-        if (!b.name || !username) return err("name وusername مطلوبان");
-        const exists = this.sql.exec("SELECT id FROM bots WHERE username=?", username).toArray();
-        if (exists.length) return err(`@${username} مستخدم من بوت آخر`, 409);
-        const token = newToken();
-        const bot = {
-          id: crypto.randomUUID(), name: String(b.name), username,
-          role: String(b.role || "منفذ"), kind: String(b.kind || "api"),
-        };
-        this.sql.exec(
-          "INSERT INTO bots(id,name,username,role,kind,token_hash,created) VALUES(?,?,?,?,?,?,?)",
-          bot.id, bot.name, bot.username, bot.role, bot.kind,
-          await sha256Hex(token), Date.now()
-        );
-        return json({ ok: true, bot, token });
+        return await this.createBot(await readBody(req));
       }
       if (path === "/internal/bots" && req.method === "GET") {
-        const bots = this.sql.exec("SELECT id,name,username,role,kind,created FROM bots").toArray();
+        const bots = (this.sql.exec("SELECT * FROM bots ORDER BY created").toArray() as any[])
+          .map((row) => publicBot(row, this.roomIdsForBot(row.id)));
         return json({ ok: true, bots });
       }
-      if (path === "/internal/bot-by-token") {
-        const token = url.searchParams.get("token") || "";
-        const hash = await sha256Hex(token);
-        const rows = this.sql.exec(
-          "SELECT id,name,username,role,kind FROM bots WHERE token_hash=?", hash
-        ).toArray() as any[];
-        if (!rows.length) return err("توكن البوت غير صحيح", 401);
-        return json({ ok: true, bot: rows[0] });
+      if (path === "/internal/bot-auth" && req.method === "POST") {
+        const body = await readBody(req);
+        return await this.authBot(String(body.token || ""));
+      }
+      const botAction = path.match(/^\/internal\/bots\/([^/]+)\/(rotate|disable|webhook)$/);
+      if (botAction) {
+        const id = decodeURIComponent(botAction[1]);
+        const action = botAction[2];
+        if (action === "rotate" && req.method === "POST") {
+          return await this.rotateBot(id, await readBody(req));
+        }
+        if (action === "disable" && req.method === "POST") {
+          const body = await readBody(req);
+          const row = this.botRow(id);
+          if (!row) return err("البوت غير موجود", 404);
+          if (typeof body.disabled !== "boolean") {
+            return err("disabled يجب أن يكون boolean");
+          }
+          this.sql.exec(
+            "UPDATE bots SET disabled=? WHERE id=?", body.disabled ? 1 : 0, id
+          );
+          this.audit(body.disabled ? "bot_disabled" : "bot_enabled", id, `@${row.username}`);
+          return json({
+            ok: true,
+            bot: publicBot(this.botRow(id), this.roomIdsForBot(id)),
+          });
+        }
+        if (action === "webhook" && req.method === "POST") {
+          return await this.setWebhook(id, await readBody(req));
+        }
+        if (action === "webhook" && req.method === "DELETE") {
+          const row = this.botRow(id);
+          if (!row) return err("البوت غير موجود", 404);
+          this.sql.exec(
+            "UPDATE bots SET webhook_url=NULL, webhook_secret_hash=NULL WHERE id=?", id
+          );
+          this.audit("webhook_removed", id, `@${row.username}`);
+          return json({ ok: true, webhook_url: null });
+        }
+        return err("طريقة غير مدعومة", 405);
+      }
+      const botDelete = path.match(/^\/internal\/bots\/([^/]+)$/);
+      if (botDelete && req.method === "DELETE") {
+        return this.deleteBot(decodeURIComponent(botDelete[1]));
+      }
+      if (botDelete && (req.method === "PATCH" || req.method === "POST")) {
+        return this.updateBot(decodeURIComponent(botDelete[1]), await readBody(req));
+      }
+      if (path === "/internal/audit" && req.method === "GET") {
+        const events = this.sql.exec(
+          "SELECT id,event,bot_id,detail,created FROM audit ORDER BY id DESC LIMIT 100"
+        ).toArray();
+        return json({ ok: true, events });
+      }
+      if (path === "/internal/bot-rooms" && req.method === "GET") {
+        const botId = url.searchParams.get("bot_id") || "";
+        const rooms = this.roomRows()
+          .filter((r) => r.member_bot_ids.includes(botId))
+          .map((r) => ({
+            id: r.id, chat_id: r.chat_id, name: r.name, topic: r.topic || "",
+            member_count: r.member_bot_ids.length, created: r.created,
+          }));
+        return json({ ok: true, rooms });
       }
       if (path === "/internal/rooms" && req.method === "POST") {
         const b = await readBody(req);
         if (!b.name) return err("اسم الغرفة مطلوب");
         const room = {
           id: crypto.randomUUID(), chat_id: this.nextChatId(),
-          name: String(b.name), topic: String(b.topic || ""),
-          member_bot_ids: Array.isArray(b.memberBotIds) ? b.memberBotIds : [],
+          name: String(b.name).slice(0, 120), topic: String(b.topic || "").slice(0, 500),
+          member_bot_ids: Array.isArray(b.memberBotIds)
+            ? [...new Set<string>(b.memberBotIds.map((x: any) => String(x)))] : [],
         };
+        const blocked = this.joinBlocked(room.member_bot_ids);
+        if (blocked) return err(blocked, 403);
         this.sql.exec(
           "INSERT INTO rooms(id,chat_id,name,topic,member_bot_ids,created) VALUES(?,?,?,?,?,?)",
           room.id, room.chat_id, room.name, room.topic,
@@ -137,9 +1031,7 @@ export class Registry {
         return json({ ok: true, room });
       }
       if (path === "/internal/rooms" && req.method === "GET") {
-        const rooms = (this.sql.exec("SELECT * FROM rooms ORDER BY created").toArray() as any[])
-          .map((r) => ({ ...r, member_bot_ids: JSON.parse(r.member_bot_ids || "[]") }));
-        return json({ ok: true, rooms });
+        return json({ ok: true, rooms: this.roomRows() });
       }
       if (path === "/internal/room-members" && req.method === "POST") {
         const b = await readBody(req);
@@ -147,6 +1039,10 @@ export class Registry {
         if (!rows.length) return err("الغرفة غير موجودة", 404);
         const members: string[] = Array.isArray(b.memberBotIds)
           ? [...new Set<string>(b.memberBotIds.map((x: any) => String(x)))] : [];
+        const blocked = this.joinBlocked(
+          members, JSON.parse(rows[0].member_bot_ids || "[]")
+        );
+        if (blocked) return err(blocked, 403);
         this.sql.exec("UPDATE rooms SET member_bot_ids=? WHERE id=?", JSON.stringify(members), String(b.id));
         const r = rows[0];
         return json({ ok: true, room: { ...r, member_bot_ids: members } });
@@ -162,36 +1058,17 @@ export class Registry {
         return json({ ok: true, room: { ...r, member_bot_ids: JSON.parse(r.member_bot_ids || "[]") } });
       }
       if (path === "/internal/updates" && req.method === "POST") {
-        const b = await readBody(req);
-        const roomRows = this.sql.exec("SELECT member_bot_ids FROM rooms WHERE id=?", b.room_id).toArray() as any[];
-        const members: string[] = roomRows.length ? JSON.parse(roomRows[0].member_bot_ids || "[]") : [];
-        for (const memberId of members) {
-          if (memberId === b.from_bot_id) continue;
-          this.sql.exec(
-            "INSERT INTO updates(bot_id,room_id,message_id,kind,text,from_name,callback_data,created) VALUES(?,?,?,?,?,?,?,?)",
-            memberId, b.room_id, b.message_id || "", b.kind || "message",
-            b.text || "", b.from_name || "", b.callback_data || "", Date.now()
-          );
-        }
-        if (b.target_bot_id) {
-          this.sql.exec(
-            "INSERT INTO updates(bot_id,room_id,message_id,kind,text,from_name,callback_data,created) VALUES(?,?,?,?,?,?,?,?)",
-            b.target_bot_id, b.room_id, b.message_id || "", b.kind || "callback_query",
-            b.text || "", b.from_name || "", b.callback_data || "", Date.now()
-          );
-        }
-        return ok(true);
+        return this.createUpdates(await readBody(req));
       }
       if (path === "/internal/updates" && req.method === "GET") {
         const botId = url.searchParams.get("bot_id") || "";
-        const offset = Number(url.searchParams.get("offset") || 0);
-        const rows = this.sql.exec(
-          "SELECT * FROM updates WHERE bot_id=? AND id>=? ORDER BY id LIMIT 100", botId, offset
-        ).toArray();
-        return json({ ok: true, updates: rows });
+        const offset = Math.max(0, Number(url.searchParams.get("offset") || 0) || 0);
+        const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit") || 100) || 100));
+        return this.getUpdates(botId, offset, limit);
       }
       return err("مسار سجل غير معروف", 404);
     } catch (e: any) {
+      if (e instanceof HttpError) return err(e.message, e.status);
       return err(`خطأ سجل: ${e.message}`, 500);
     }
   }
@@ -205,68 +1082,115 @@ export class ChatRoom {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS messages(
       id TEXT PRIMARY KEY, from_bot_id TEXT, from_name TEXT, text TEXT,
       reply_to TEXT, buttons TEXT, created INTEGER)`);
+    addColumnIfMissing(this.sql, "messages", "from_username", "TEXT");
   }
-  private insertMessage(b: any): any {
+  private insertMessage(b: any, strictReply = false): any {
+    const replyTo = String(b.reply_to || "");
+    let replyToBotId = "";
+    if (replyTo) {
+      const rows = this.sql.exec(
+        "SELECT from_bot_id FROM messages WHERE id=?", replyTo
+      ).toArray() as any[];
+      if (!rows.length) {
+        if (strictReply) throw new HttpError(400, "الرسالة المردود عليها غير موجودة في الغرفة");
+      } else {
+        replyToBotId = String(rows[0].from_bot_id || "");
+      }
+    }
     const msg = {
       id: crypto.randomUUID(),
       from_bot_id: String(b.from_bot_id || ""),
-      from_name: String(b.from_name || "عبد"),
-      text: String(b.text || "").slice(0, 8000),
-      reply_to: String(b.reply_to || ""),
-      buttons: Array.isArray(b.buttons) ? b.buttons : [],
+      from_name: String(b.from_name || "عبد").slice(0, 80),
+      from_username: String(b.from_username || "").slice(0, 64),
+      text: String(b.text || "").slice(0, MAX_TEXT_CHARS),
+      reply_to: replyToBotId || replyTo ? replyTo : "",
+      buttons: sanitizeButtons(b),
       created: Date.now(),
+      reply_to_bot_id: replyToBotId,
     };
+    if (!replyToBotId && strictReply === false && replyTo) {
+      // مسار WebSocket المتساهل: رد على رسالة مجهولة يتحول لرسالة عادية.
+      const exists = this.sql.exec("SELECT id FROM messages WHERE id=?", replyTo).toArray();
+      if (!exists.length) msg.reply_to = "";
+    }
     this.sql.exec(
-      "INSERT INTO messages(id,from_bot_id,from_name,text,reply_to,buttons,created) VALUES(?,?,?,?,?,?,?)",
+      `INSERT INTO messages(id,from_bot_id,from_name,text,reply_to,buttons,created,from_username)
+       VALUES(?,?,?,?,?,?,?,?)`,
       msg.id, msg.from_bot_id, msg.from_name, msg.text, msg.reply_to,
-      JSON.stringify(msg.buttons), msg.created
+      JSON.stringify(msg.buttons), msg.created, msg.from_username
     );
     return msg;
   }
-  private broadcast(msg: any) {
-    const payload = JSON.stringify({ type: "message", message: msg });
+  private broadcast(payload: any) {
+    const text = JSON.stringify(payload);
     for (const ws of this.ctx.getWebSockets()) {
-      try { ws.send(payload); } catch { /* مقبس مغلق */ }
+      try { ws.send(text); } catch { /* مقبس مغلق */ }
     }
   }
   async fetch(req: Request): Promise<Response> {
     const url = new URL(req.url);
-    if (url.pathname === "/ws") {
-      if (req.headers.get("Upgrade") !== "websocket") return err("يلزم ترقية WebSocket", 426);
-      const pair = new WebSocketPair();
-      this.ctx.acceptWebSocket(pair[1]);
-      return new Response(null, { status: 101, webSocket: pair[0] });
+    try {
+      if (url.pathname === "/ws") {
+        if (req.headers.get("Upgrade") !== "websocket") return err("يلزم ترقية WebSocket", 426);
+        const pair = new WebSocketPair();
+        this.ctx.acceptWebSocket(pair[1]);
+        try {
+          (pair[1] as any).serializeAttachment?.({
+            room_id: url.searchParams.get("room_id") || "",
+          });
+        } catch { /* مرفق اختياري */ }
+        return new Response(null, { status: 101, webSocket: pair[0] });
+      }
+      if (url.pathname === "/messages" && req.method === "GET") {
+        const after = Number(url.searchParams.get("after") || 0) || 0;
+        const limit = Math.min(
+          500, Math.max(1, Number(url.searchParams.get("limit") || 500) || 500)
+        );
+        const rows = (this.sql.exec(
+          "SELECT * FROM messages WHERE created>? ORDER BY created LIMIT ?", after, limit
+        ).toArray() as any[]).map((m) => ({ ...m, buttons: JSON.parse(m.buttons || "[]") }));
+        return json({ ok: true, messages: rows });
+      }
+      if (url.pathname === "/messages" && req.method === "POST") {
+        const b = await readBody(req);
+        validateText(b.text);
+        const msg = this.insertMessage(b, Boolean(b.strict_reply));
+        this.broadcast({ type: "message", message: msg });
+        return json({ ok: true, message: msg });
+      }
+      if (url.pathname === "/broadcast" && req.method === "POST") {
+        // حدث عابر فقط (كتابة/إجابة زر): يبث للمقابس ولا يُخزن.
+        const b = await readBody(req);
+        this.broadcast(b.payload ?? b);
+        return json({ ok: true, clients: this.ctx.getWebSockets().length });
+      }
+      return err("مسار غرفة غير معروف", 404);
+    } catch (e: any) {
+      if (e instanceof HttpError) return err(e.message, e.status);
+      return err(`خطأ غرفة: ${e.message}`, 500);
     }
-    if (url.pathname === "/messages" && req.method === "GET") {
-      const after = Number(url.searchParams.get("after") || 0);
-      const rows = (this.sql.exec(
-        "SELECT * FROM messages WHERE created>? ORDER BY created LIMIT 500", after
-      ).toArray() as any[]).map((m) => ({ ...m, buttons: JSON.parse(m.buttons || "[]") }));
-      return json({ ok: true, messages: rows });
-    }
-    if (url.pathname === "/messages" && req.method === "POST") {
-      const b = await readBody(req);
-      if (!b.text) return err("text فارغ");
-      const msg = this.insertMessage(b);
-      this.broadcast(msg);
-      return json({ ok: true, message: msg });
-    }
-    return err("مسار غرفة غير معروف", 404);
   }
   async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer) {
     try {
       const b = JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw));
-      if (!b.text) return;
-      const roomId = String(b.room_id || "");
+      if (typeof b.text !== "string" || !b.text.trim() || b.text.length > MAX_TEXT_CHARS) return;
+      let roomId = String(b.room_id || "");
+      if (!roomId) {
+        try {
+          roomId = String((ws as any).deserializeAttachment?.()?.room_id || "");
+        } catch { /* بلا مرفق */ }
+      }
       const msg = this.insertMessage(b);
-      this.broadcast(msg);
+      this.broadcast({ type: "message", message: msg });
       if (roomId) {
         await registryStub(this.env).fetch("https://registry/internal/updates", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             room_id: roomId, message_id: msg.id, from_bot_id: msg.from_bot_id,
-            from_name: msg.from_name, text: msg.text, kind: "message",
+            from_name: msg.from_name, from_username: msg.from_username,
+            text: msg.text, kind: "message",
+            reply_to_message_id: msg.reply_to, reply_to_bot_id: msg.reply_to_bot_id,
           }),
         });
       }
@@ -277,32 +1201,547 @@ export class ChatRoom {
   }
 }
 
-// ---------- موجه Worker ----------
-async function registryJson(env: Env, path: string, init?: RequestInit): Promise<any> {
+// ---------- أدوات موجه Worker ----------
+async function registryCall(
+  env: Env, path: string, init?: RequestInit
+): Promise<{ status: number; data: any }> {
   const res = await registryStub(env).fetch(`https://registry${path}`, init);
-  return res.json();
+  const data: any = await res.json().catch(() => ({ ok: false, description: "رد سجل غير صالح" }));
+  return { status: res.status, data };
 }
-async function botByToken(env: Env, token: string): Promise<any | null> {
-  const data = await registryJson(env, `/internal/bot-by-token?token=${encodeURIComponent(token)}`);
-  return data.ok ? data.bot : null;
+function postJson(body: unknown): RequestInit {
+  return {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  };
 }
-async function postToRoom(env: Env, room: any, fromBotId: string, fromName: string, text: string, buttons: any[] = []): Promise<any> {
+async function postToRoom(
+  env: Env, room: any,
+  opts: {
+    fromBotId: string; fromName: string; fromUsername?: string;
+    text: string; buttons?: any[]; replyTo?: string; strictReply?: boolean;
+  }
+): Promise<any> {
   const res = await roomStub(env, room.id).fetch("https://room/messages", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ from_bot_id: fromBotId, from_name: fromName, text, buttons }),
-  });
-  const data: any = await res.json();
-  if (!data.ok) throw new Error(data.description || "تعذر النشر في الغرفة");
-  await registryJson(env, "/internal/updates", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      room_id: room.id, message_id: data.message.id, from_bot_id: fromBotId,
-      from_name: fromName, text, kind: "message",
+      from_bot_id: opts.fromBotId, from_name: opts.fromName,
+      from_username: opts.fromUsername || "", text: opts.text,
+      buttons: opts.buttons || [], reply_to: opts.replyTo || "",
+      strict_reply: Boolean(opts.strictReply),
     }),
   });
-  return data.message;
+  const data: any = await res.json();
+  if (!data.ok) throw new HttpError(res.status || 400, data.description || "تعذر النشر في الغرفة");
+  const msg = data.message;
+  await registryCall(env, "/internal/updates", postJson({
+    room_id: room.id, message_id: msg.id, from_bot_id: opts.fromBotId,
+    from_name: opts.fromName, from_username: opts.fromUsername || "",
+    text: opts.text, kind: "message",
+    reply_to_message_id: msg.reply_to || "", reply_to_bot_id: msg.reply_to_bot_id || "",
+  }));
+  return msg;
+}
+async function resolveRoom(env: Env, body: any): Promise<any> {
+  const roomId = typeof body.room_id === "string" ? body.room_id : "";
+  const chatId = Number(body.chat_id || 0);
+  if (!roomId && !chatId) throw new HttpError(400, "chat_id أو room_id مطلوب");
+  const { data } = await registryCall(
+    env,
+    roomId
+      ? `/internal/room?id=${encodeURIComponent(roomId)}`
+      : `/internal/room?chat_id=${chatId}`
+  );
+  if (!data.ok) throw new HttpError(404, "الغرفة غير موجودة");
+  return data.room;
+}
+function requireMembership(room: any, botId: string) {
+  // عضوية صارمة: قائمة أعضاء فارغة تعني لا أحد، لا تعني الجميع.
+  if (!Array.isArray(room.member_bot_ids) || !room.member_bot_ids.includes(botId)) {
+    throw new HttpError(403, "هذا البوت ليس عضوًا في الغرفة");
+  }
+}
+function formatRoomMessage(m: any, room: any): any {
+  return {
+    message_id: m.id,
+    id: m.id,
+    chat: { id: room.chat_id, room_id: room.id, title: room.name, type: "group" },
+    chat_id: room.chat_id,
+    room_id: room.id,
+    from: {
+      id: m.from_bot_id || null,
+      first_name: m.from_name || "",
+      username: m.from_username || "",
+    },
+    from_bot_id: m.from_bot_id || "",
+    from_name: m.from_name || "",
+    from_username: m.from_username || "",
+    text: m.text || "",
+    reply_to_message_id: m.reply_to || null,
+    buttons: m.buttons || [],
+    date: Math.floor((m.created || Date.now()) / 1000),
+    created: m.created,
+  };
+}
+function bearerToken(req: Request): string {
+  const auth = req.headers.get("Authorization") || "";
+  return auth.startsWith("Bearer ") ? auth.slice(7) : "";
+}
+function looksLikeBotToken(token: string): boolean {
+  // توكن بوت لا يصلح إدارة أبدًا، حتى قبل مقارنة ADMIN_TOKEN.
+  return /^[^:\s]+:abd_[0-9a-f]{64}$/.test(token) || /^abd_[0-9a-f]{48,64}$/.test(token);
+}
+
+// ---------- صفحة /connect: ربط بوت من المتصفح بتوكنه فقط ----------
+// التوكن يعيش في ذاكرة الصفحة فقط (لا localStorage)، ولا ADMIN_TOKEN هنا أبدًا.
+// الرسائل تُعرض بـ textContent فلا تُنفذ HTML منها. CSP صارمة في الترويسات.
+const CONNECT_PAGE = `<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ربط بوت — محرك بوتات عبد</title>
+<style>
+  body{font-family:system-ui,sans-serif;margin:0;background:#0f172a;color:#e2e8f0}
+  main{max-width:760px;margin:0 auto;padding:16px}
+  h1{font-size:20px} label{display:block;margin:12px 0 4px;font-size:14px;color:#94a3b8}
+  input,select,textarea{width:100%;box-sizing:border-box;padding:10px;border-radius:8px;
+    border:1px solid #334155;background:#1e293b;color:#e2e8f0;font-size:15px}
+  .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+  button{padding:10px 16px;border:0;border-radius:8px;background:#2563eb;color:#fff;
+    font-size:15px;cursor:pointer}
+  button.secondary{background:#334155} button:disabled{opacity:.5}
+  #status{margin-top:12px;font-size:14px;color:#7dd3fc;min-height:20px}
+  #messages{margin-top:16px;display:flex;flex-direction:column;gap:8px}
+  .msg{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:10px}
+  .msg .who{font-size:12px;color:#94a3b8;margin-bottom:4px}
+  .msg .text{white-space:pre-wrap;word-break:break-word}
+  .note{font-size:13px;color:#94a3b8;line-height:1.7}
+</style>
+</head>
+<body>
+<main>
+  <h1>ربط بوت بمحرك بوتات عبد</h1>
+  <p class="note">الصق توكن البوت فقط (لا توكن الإدارة أبدًا). التوكن يبقى في ذاكرة
+  هذه الصفحة ويزول بتحديثها أو بزر «مسح التوكن»، ولا يُحفظ في المتصفح.
+  من يملك التوكن ينتحل البوت في غرفه فقط، فعامله ككلمة مرور.</p>
+  <label for="token">توكن البوت</label>
+  <input id="token" type="password" autocomplete="off" dir="ltr" placeholder="botId:abd_...">
+  <div class="row">
+    <button id="connectBtn" type="button">اتصال</button>
+    <button id="clearBtn" type="button" class="secondary">مسح التوكن</button>
+  </div>
+  <label for="roomSelect">غرف البوت</label>
+  <select id="roomSelect"></select>
+  <label for="chatId">رقم الغرفة chat_id</label>
+  <input id="chatId" type="number" inputmode="numeric" dir="ltr" placeholder="1001">
+  <div class="row">
+    <button id="fetchBtn" type="button" class="secondary">جلب الرسائل</button>
+    <button id="listenBtn" type="button" class="secondary">بدء الاستماع</button>
+  </div>
+  <div id="status"></div>
+  <div id="messages"></div>
+  <label for="outgoing">رسالة جديدة</label>
+  <textarea id="outgoing" rows="3" maxlength="8000"></textarea>
+  <div class="row"><button id="sendBtn" type="button">إرسال</button></div>
+</main>
+<script>
+"use strict";
+var token = "";
+var nextOffset = 0;
+var listening = false;
+var lastCreated = 0;
+function el(id){ return document.getElementById(id); }
+function setStatus(text){ el("status").textContent = text; }
+function api(method, body){
+  var opts = { method: body ? "POST" : "GET",
+    headers: { "Authorization": "Bearer " + token } };
+  if (body) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  return fetch("/bot/" + method, opts).then(function(res){
+    return res.json().then(function(data){
+      if (!data.ok) throw new Error(data.description || ("HTTP " + res.status));
+      return data.result;
+    });
+  });
+}
+function chatId(){ return Number(el("chatId").value || 0); }
+function renderMessages(messages, append){
+  var box = el("messages");
+  if (!append) { box.textContent = ""; lastCreated = 0; }
+  messages.forEach(function(m){
+    var div = document.createElement("div"); div.className = "msg";
+    var who = document.createElement("div"); who.className = "who";
+    who.textContent = (m.from_name || "؟") +
+      (m.from_username ? " (@" + m.from_username + ")" : "");
+    var text = document.createElement("div"); text.className = "text";
+    text.textContent = m.text || "";
+    div.appendChild(who); div.appendChild(text); box.appendChild(div);
+    if (m.created > lastCreated) lastCreated = m.created;
+  });
+  if (messages.length) window.scrollTo(0, document.body.scrollHeight);
+}
+function fetchMessages(){
+  if (!chatId()) { setStatus("اختر غرفة أو أدخل chat_id أولًا"); return Promise.resolve(); }
+  return api("getRoomMessages", { chat_id: chatId(), after: 0, limit: 100 })
+    .then(function(messages){
+      renderMessages(messages, false);
+      setStatus("آخر " + messages.length + " رسالة في الغرفة " + chatId());
+    })
+    .catch(function(e){ setStatus("خطأ: " + e.message); });
+}
+el("connectBtn").addEventListener("click", function(){
+  token = el("token").value.trim();
+  if (!token) { setStatus("الصق توكن البوت أولًا"); return; }
+  api("getMe").then(function(me){
+    setStatus("متصل كـ @" + me.username + " (" + me.first_name + ")");
+    return api("getRooms");
+  }).then(function(rooms){
+    var select = el("roomSelect"); select.textContent = "";
+    rooms.forEach(function(room){
+      var opt = document.createElement("option");
+      opt.value = String(room.chat_id);
+      opt.textContent = room.name + " — chat_id " + room.chat_id;
+      select.appendChild(opt);
+    });
+    if (rooms.length) { el("chatId").value = String(rooms[0].chat_id); fetchMessages(); }
+    else setStatus("البوت ليس عضوًا في أي غرفة بعد؛ أضفه من التطبيق أولًا");
+  }).catch(function(e){ setStatus("فشل الاتصال: " + e.message); });
+});
+el("clearBtn").addEventListener("click", function(){
+  token = ""; listening = false; el("token").value = "";
+  el("messages").textContent = ""; setStatus("مُسح التوكن من ذاكرة الصفحة");
+  el("listenBtn").textContent = "بدء الاستماع";
+});
+el("roomSelect").addEventListener("change", function(){
+  el("chatId").value = el("roomSelect").value; fetchMessages();
+});
+el("fetchBtn").addEventListener("click", fetchMessages);
+el("sendBtn").addEventListener("click", function(){
+  var text = el("outgoing").value.trim();
+  if (!text || !chatId()) { setStatus("اكتب رسالة واختر غرفة أولًا"); return; }
+  api("sendMessage", { chat_id: chatId(), text: text }).then(function(){
+    el("outgoing").value = ""; fetchMessages();
+  }).catch(function(e){ setStatus("فشل الإرسال: " + e.message); });
+});
+function poll(){
+  if (!listening) return;
+  api("getUpdates", { offset: nextOffset, timeout: 20 }).then(function(updates){
+    var relevant = false;
+    updates.forEach(function(u){
+      if (u.update_id >= nextOffset) nextOffset = u.update_id + 1;
+      var chat = (u.message && u.message.chat) || {};
+      if (Number(chat.id) === chatId()) relevant = true;
+    });
+    if (relevant) fetchMessages();
+    poll();
+  }).catch(function(e){
+    setStatus("توقف الاستماع: " + e.message);
+    listening = false; el("listenBtn").textContent = "بدء الاستماع";
+  });
+}
+el("listenBtn").addEventListener("click", function(){
+  if (!token) { setStatus("اتصل بالتوكن أولًا"); return; }
+  listening = !listening;
+  el("listenBtn").textContent = listening ? "إيقاف الاستماع" : "بدء الاستماع";
+  if (listening) { setStatus("يستمع للتحديثات (long polling)…"); poll(); }
+});
+</script>
+</body>
+</html>`;
+
+function connectPageResponse(): Response {
+  return new Response(CONNECT_PAGE, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Content-Security-Policy":
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
+        "connect-src 'self'; img-src data:; base-uri 'none'; frame-ancestors 'none'; " +
+        "form-action 'none'",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
+// ---------- Bot API ----------
+async function handleBotApi(
+  req: Request, env: Env, token: string, method: string, url: URL
+): Promise<Response> {
+  if (req.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: BOT_CORS_HEADERS });
+  }
+  const auth = await registryCall(env, "/internal/bot-auth", postJson({ token }));
+  if (!auth.data.ok) {
+    const extra: Record<string, string> = {};
+    if (auth.data.retry_after) extra["Retry-After"] = String(auth.data.retry_after);
+    return botErr(auth.data.description || "توكن البوت غير صحيح", auth.status || 401, extra);
+  }
+  const bot = auth.data.bot;
+  const rateHeaders: Record<string, string> = {
+    "X-RateLimit-Limit": String(RATE_LIMIT_PER_MINUTE),
+    "X-RateLimit-Remaining": String(auth.data.rate_remaining ?? ""),
+    "X-RateLimit-Reset": String(auth.data.rate_reset ?? ""),
+  };
+  const body: any = req.method === "POST" ? await readBody(req) : {};
+  const param = (name: string) => url.searchParams.get(name) ?? body[name];
+  const permissions: Permissions = bot.permissions;
+
+  try {
+    if (method === "getMe") {
+      return botOk({
+        id: bot.id, is_bot: true, first_name: bot.name, username: bot.username,
+        role: bot.role, kind: bot.kind, description: bot.description,
+        short_description: bot.short_description, avatar: bot.avatar, color: bot.color,
+        commands: bot.commands, allow_join_groups: bot.allow_join_groups,
+        privacy_mode: bot.privacy_mode, inline_mode: bot.inline_mode,
+        listening: bot.listening, permissions,
+        has_webhook: Boolean(bot.webhook_url), expires_at: bot.expires_at,
+      }, rateHeaders);
+    }
+    if (method === "getUpdates") {
+      if (!permissions.read && !permissions.mentions) {
+        return botErr("هذا البوت بلا صلاحية قراءة ولا منشن", 403, rateHeaders);
+      }
+      const offset = Math.max(0, Number(param("offset") || 0) || 0);
+      const limit = Math.min(100, Math.max(1, Number(param("limit") || 100) || 100));
+      const timeoutSec = Math.min(
+        MAX_LONG_POLL_SECONDS, Math.max(0, Number(param("timeout") || 0) || 0)
+      );
+      const deadline = Date.now() + timeoutSec * 1000;
+      for (;;) {
+        const { data } = await registryCall(
+          env, `/internal/updates?bot_id=${bot.id}&offset=${offset}&limit=${limit}`
+        );
+        const updates = (data.updates || []).map(formatUpdate);
+        if (updates.length || Date.now() >= deadline || req.signal?.aborted) {
+          return botOk(updates, rateHeaders);
+        }
+        await sleep(Math.min(1000, Math.max(50, deadline - Date.now())));
+      }
+    }
+    if (method === "getRooms") {
+      const { data } = await registryCall(env, `/internal/bot-rooms?bot_id=${bot.id}`);
+      return botOk(data.rooms || [], rateHeaders);
+    }
+    if (method === "getRoomMessages") {
+      if (!permissions.read) {
+        return botErr("getRoomMessages يحتاج صلاحية read", 403, rateHeaders);
+      }
+      const room = await resolveRoom(env, {
+        room_id: param("room_id"), chat_id: param("chat_id"),
+      });
+      requireMembership(room, bot.id);
+      const after = Number(param("after") || 0) || 0;
+      // context_size من إعدادات الاستماع هو الحد الافتراضي لسياق القراءة.
+      const defaultLimit = bot.listening?.context_size || 100;
+      const limit = Math.min(
+        500, Math.max(1, Number(param("limit") || defaultLimit) || defaultLimit)
+      );
+      const res = await roomStub(env, room.id).fetch(
+        `https://room/messages?after=${after}&limit=${limit}`
+      );
+      const data: any = await res.json();
+      const messages = (data.messages || []).map((m: any) => formatRoomMessage(m, room));
+      return botOk(messages, rateHeaders);
+    }
+    if (method === "sendMessage") {
+      if (!permissions.send) return botErr("هذا البوت بلا صلاحية إرسال", 403, rateHeaders);
+      const room = await resolveRoom(env, body);
+      requireMembership(room, bot.id);
+      const text = validateText(body.text);
+      const replyTo = String(body.reply_to_message_id ?? body.reply_to ?? "");
+      const msg = await postToRoom(env, room, {
+        fromBotId: bot.id, fromName: bot.name, fromUsername: bot.username,
+        text, buttons: sanitizeButtons(body), replyTo, strictReply: Boolean(replyTo),
+      });
+      return botOk(formatRoomMessage(msg, room), rateHeaders);
+    }
+    if (method === "sendChatAction") {
+      if (!permissions.send) return botErr("هذا البوت بلا صلاحية إرسال", 403, rateHeaders);
+      const room = await resolveRoom(env, body);
+      requireMembership(room, bot.id);
+      const action = String(body.action || "typing").slice(0, 32);
+      await roomStub(env, room.id).fetch("https://room/broadcast", postJson({
+        payload: {
+          type: "chat_action", action, room_id: room.id, chat_id: room.chat_id,
+          from_bot_id: bot.id, from_name: bot.name, from_username: bot.username,
+          created: Date.now(),
+        },
+      }));
+      return botOk(true, rateHeaders);
+    }
+    if (method === "answerCallbackQuery") {
+      if (!permissions.read && !permissions.mentions && !permissions.send) {
+        return botErr("هذا البوت بلا أي صلاحية", 403, rateHeaders);
+      }
+      const text = String(body.text || "").slice(0, 200);
+      if (body.chat_id || body.room_id) {
+        const room = await resolveRoom(env, body);
+        requireMembership(room, bot.id);
+        await roomStub(env, room.id).fetch("https://room/broadcast", postJson({
+          payload: {
+            type: "callback_answer",
+            callback_query_id: String(body.callback_query_id || ""),
+            text, room_id: room.id, chat_id: room.chat_id,
+            from_bot_id: bot.id, from_name: bot.name, created: Date.now(),
+          },
+        }));
+      }
+      return botOk(true, rateHeaders);
+    }
+    return botErr(`طريقة غير مدعومة: ${method}`, 404, rateHeaders);
+  } catch (e: any) {
+    if (e instanceof HttpError) return botErr(e.message, e.status, rateHeaders);
+    throw e;
+  }
+}
+
+// ---------- واجهة الإدارة ----------
+async function handleAdminApi(req: Request, env: Env, url: URL): Promise<Response> {
+  const path = url.pathname;
+  if (!env.ADMIN_TOKEN) {
+    return err("ADMIN_TOKEN غير مضبوط في أسرار Cloudflare بعد. اضبطه ثم أعد النشر.", 503);
+  }
+  const token = bearerToken(req);
+  if (looksLikeBotToken(token)) {
+    return err("توكن بوت لا يصلح للإدارة؛ استخدم ADMIN_TOKEN", 401);
+  }
+  // مقارنة ثابتة الزمن على التجزئات حتى لا يتسرب طول/محتوى السر بالتوقيت.
+  const [givenHash, adminHash] = await Promise.all([
+    sha256Hex(token), sha256Hex(env.ADMIN_TOKEN),
+  ]);
+  if (!token || !timingSafeEqual(givenHash, adminHash)) {
+    return err("توكن الإدارة مرفوض", 401);
+  }
+  const proxy = async (internalPath: string, init?: RequestInit): Promise<Response> => {
+    const { status, data } = await registryCall(env, internalPath, init);
+    return json(data, status);
+  };
+
+  if (path === "/api/bots" && req.method === "POST") {
+    return proxy("/internal/bots", postJson(await readBody(req)));
+  }
+  if (path === "/api/bots" && req.method === "GET") {
+    return proxy("/internal/bots");
+  }
+  if (path === "/api/audit" && req.method === "GET") {
+    return proxy("/internal/audit");
+  }
+  const botAction = path.match(/^\/api\/bots\/([^/]+)\/(rotate|disable|webhook)$/);
+  if (botAction) {
+    const id = encodeURIComponent(decodeURIComponent(botAction[1]));
+    const action = botAction[2];
+    if (action === "rotate" && req.method === "POST") {
+      return proxy(`/internal/bots/${id}/rotate`, postJson(await readBody(req)));
+    }
+    if (action === "disable" && req.method === "POST") {
+      return proxy(`/internal/bots/${id}/disable`, postJson(await readBody(req)));
+    }
+    if (action === "webhook" && req.method === "POST") {
+      return proxy(`/internal/bots/${id}/webhook`, postJson(await readBody(req)));
+    }
+    if (action === "webhook" && req.method === "DELETE") {
+      return proxy(`/internal/bots/${id}/webhook`, { method: "DELETE" });
+    }
+    return err("طريقة غير مدعومة", 405);
+  }
+  const botById = path.match(/^\/api\/bots\/([^/]+)$/);
+  if (botById) {
+    const id = encodeURIComponent(decodeURIComponent(botById[1]));
+    if (req.method === "DELETE") {
+      return proxy(`/internal/bots/${id}`, { method: "DELETE" });
+    }
+    if (req.method === "PATCH" || req.method === "POST") {
+      // تعديل كل خيارات البوت بعد الإنشاء عدا التوكن (التدوير له مساره).
+      return proxy(`/internal/bots/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(await readBody(req)),
+      });
+    }
+    return err("طريقة غير مدعومة", 405);
+  }
+  if (path === "/api/rooms" && req.method === "POST") {
+    return proxy("/internal/rooms", postJson(await readBody(req)));
+  }
+  if (path === "/api/rooms" && req.method === "GET") {
+    return proxy("/internal/rooms");
+  }
+  const membersMatch = path.match(/^\/api\/rooms\/([^/]+)\/members$/);
+  if (membersMatch && req.method === "POST") {
+    const body = await readBody(req);
+    return proxy("/internal/room-members", postJson({
+      id: decodeURIComponent(membersMatch[1]),
+      memberBotIds: body.memberBotIds || [],
+    }));
+  }
+  const callbackMatch = path.match(/^\/api\/rooms\/([^/]+)\/callback$/);
+  if (callbackMatch && req.method === "POST") {
+    // ضغطة زر inline من التطبيق تصل البوت المستهدف كـ callback_query.
+    const roomId = decodeURIComponent(callbackMatch[1]);
+    const body = await readBody(req);
+    const { data: roomData } = await registryCall(
+      env, `/internal/room?id=${encodeURIComponent(roomId)}`
+    );
+    if (!roomData.ok) return err("الغرفة غير موجودة", 404);
+    const target = String(body.target_bot_id || "");
+    if (!target || !roomData.room.member_bot_ids.includes(target)) {
+      return err("البوت المستهدف ليس عضوًا في الغرفة", 403);
+    }
+    const { status, data } = await registryCall(env, "/internal/updates", postJson({
+      room_id: roomId, message_id: String(body.message_id || ""),
+      kind: "callback_query", target_bot_id: target,
+      text: String(body.text || "").slice(0, MAX_TEXT_CHARS),
+      callback_data: String(body.callback_data || "").slice(0, 256),
+      from_bot_id: "", from_name: String(body.from_name || "عبد"),
+      from_username: "",
+    }));
+    return json(data, status);
+  }
+  const roomMatch = path.match(/^\/api\/rooms\/([^/]+)\/(messages|ws)$/);
+  if (roomMatch) {
+    const roomId = decodeURIComponent(roomMatch[1]);
+    const { data: roomData } = await registryCall(
+      env, `/internal/room?id=${encodeURIComponent(roomId)}`
+    );
+    if (!roomData.ok) return err("الغرفة غير موجودة", 404);
+    const room = roomData.room;
+    if (roomMatch[2] === "ws") {
+      return roomStub(env, room.id).fetch(
+        new Request(`https://room/ws?room_id=${room.id}`, req)
+      );
+    }
+    if (req.method === "GET") {
+      const after = Number(url.searchParams.get("after") || 0) || 0;
+      const limit = Math.min(
+        500, Math.max(1, Number(url.searchParams.get("limit") || 500) || 500)
+      );
+      return roomStub(env, room.id).fetch(
+        `https://room/messages?after=${after}&limit=${limit}`
+      );
+    }
+    if (req.method === "POST") {
+      const body = await readBody(req);
+      const text = validateText(body.text);
+      const replyTo = String(body.reply_to_message_id ?? body.reply_to ?? "");
+      const msg = await postToRoom(env, room, {
+        fromBotId: String(body.from_bot_id || ""),
+        fromName: String(body.from_name || "عبد"),
+        fromUsername: String(body.from_username || ""),
+        text, buttons: sanitizeButtons(body), replyTo,
+        strictReply: Boolean(replyTo),
+      });
+      return json({ ok: true, message: msg });
+    }
+  }
+  return err("مسار API غير معروف", 404);
 }
 
 export default {
@@ -313,130 +1752,33 @@ export default {
       if (path === "/health") {
         return json({
           ok: true, service: "abd-bot-engine", version: VERSION,
-          admin_configured: Boolean(env.ADMIN_TOKEN),
+          admin_configured: Boolean(env.ADMIN_TOKEN), connect: "/connect",
         });
       }
-      // Bot API بأسلوب تيليجرام
-      const botMatch = path.match(/^\/bot([^/]+)\/([A-Za-z]+)$/);
-      if (botMatch) {
-        const token = decodeURIComponent(botMatch[1]);
-        const method = botMatch[2];
-        const bot = await botByToken(env, token);
-        if (!bot) return err("توكن البوت غير صحيح", 401);
-        if (method === "getMe") {
-          return ok({ id: bot.id, is_bot: true, first_name: bot.name, username: bot.username, role: bot.role, kind: bot.kind });
-        }
-        if (method === "getUpdates") {
-          const body = req.method === "POST" ? await readBody(req) : {};
-          const offset = Number(url.searchParams.get("offset") || body.offset || 0);
-          const data = await registryJson(env, `/internal/updates?bot_id=${bot.id}&offset=${offset}`);
-          const updates = (data.updates || []).map((u: any) => u.kind === "callback_query"
-            ? {
-                update_id: u.id,
-                callback_query: {
-                  id: String(u.id), from: { username: u.from_name }, data: u.callback_data,
-                  message: { message_id: u.message_id, chat: { id: u.room_id }, text: u.text },
-                },
-              }
-            : {
-                update_id: u.id,
-                message: {
-                  message_id: u.message_id, date: Math.floor(u.created / 1000),
-                  chat: { id: u.room_id, type: "group" },
-                  from: { username: u.from_name }, text: u.text,
-                },
-              });
-          return ok(updates);
-        }
-        if (method === "sendMessage") {
-          const body = await readBody(req);
-          const roomData = body.room_id
-            ? await registryJson(env, `/internal/room?id=${encodeURIComponent(body.room_id)}`)
-            : await registryJson(env, `/internal/room?chat_id=${Number(body.chat_id || 0)}`);
-          if (!roomData.ok) return err("الغرفة غير موجودة", 404);
-          const room = roomData.room;
-          if (room.member_bot_ids.length && !room.member_bot_ids.includes(bot.id)) {
-            return err("هذا البوت ليس عضوًا في الغرفة", 403);
-          }
-          const buttons: any[] = [];
-          const keyboard = body.reply_markup?.inline_keyboard;
-          if (Array.isArray(keyboard)) {
-            for (const row of keyboard) for (const btn of row) {
-              buttons.push({ label: btn.text || "زر", data: btn.callback_data || btn.text || "زر" });
-            }
-          }
-          const msg = await postToRoom(env, room, bot.id, bot.name, String(body.text || ""), buttons);
-          return ok({ message_id: msg.id, chat: { id: room.chat_id, title: room.name }, text: msg.text });
-        }
-        if (method === "answerCallbackQuery") return ok(true);
-        return err(`طريقة غير مدعومة: ${method}`, 404);
+      if (path === "/" && req.method === "GET") {
+        return Response.redirect(`${url.origin}/connect`, 302);
       }
-      // واجهة الإدارة والغرف (توكن إدارة)
+      if (path === "/connect" && req.method === "GET") {
+        return connectPageResponse();
+      }
+      // Bot API: /bot<token>/<method> بأسلوب تيليجرام،
+      // أو /bot/<method> مع Authorization: Bearer <token>.
+      const botPathMatch = path.match(/^\/bot([^/]+)\/([A-Za-z]+)$/);
+      if (botPathMatch) {
+        return await handleBotApi(
+          req, env, decodeURIComponent(botPathMatch[1]), botPathMatch[2], url
+        );
+      }
+      const botHeaderMatch = path.match(/^\/bot\/([A-Za-z]+)$/);
+      if (botHeaderMatch) {
+        return await handleBotApi(req, env, bearerToken(req), botHeaderMatch[1], url);
+      }
       if (path.startsWith("/api/")) {
-        if (!env.ADMIN_TOKEN) {
-          return err("ADMIN_TOKEN غير مضبوط في أسرار Cloudflare بعد. اضبطه ثم أعد النشر.", 503);
-        }
-        if (!isAdmin(req, env)) return err("توكن الإدارة مرفوض", 401);
-        if (path === "/api/bots" && req.method === "POST") {
-          const body = await readBody(req);
-          const data = await registryJson(env, "/internal/bots", {
-            method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(body),
-          });
-          return json(data, data.ok ? 200 : 400);
-        }
-        if (path === "/api/bots" && req.method === "GET") {
-          return json(await registryJson(env, "/internal/bots"));
-        }
-        if (path === "/api/rooms" && req.method === "POST") {
-          const body = await readBody(req);
-          const data = await registryJson(env, "/internal/rooms", {
-            method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(body),
-          });
-          return json(data, data.ok ? 200 : 400);
-        }
-        if (path === "/api/rooms" && req.method === "GET") {
-          return json(await registryJson(env, "/internal/rooms"));
-        }
-        const membersMatch = path.match(/^\/api\/rooms\/([^/]+)\/members$/);
-        if (membersMatch && req.method === "POST") {
-          const body = await readBody(req);
-          const data = await registryJson(env, "/internal/room-members", {
-            method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ id: decodeURIComponent(membersMatch[1]), memberBotIds: body.memberBotIds || [] }),
-          });
-          return json(data, data.ok ? 200 : 400);
-        }
-        const roomMatch = path.match(/^\/api\/rooms\/([^/]+)\/(messages|ws)$/);
-        if (roomMatch) {
-          const roomId = decodeURIComponent(roomMatch[1]);
-          const roomData = await registryJson(env, `/internal/room?id=${encodeURIComponent(roomId)}`);
-          if (!roomData.ok) return err("الغرفة غير موجودة", 404);
-          const room = roomData.room;
-          if (roomMatch[2] === "ws") {
-            return roomStub(env, room.id).fetch(
-              new Request(`https://room/ws?room_id=${room.id}`, req)
-            );
-          }
-          if (req.method === "GET") {
-            const res = await roomStub(env, room.id).fetch(
-              `https://room/messages?after=${Number(url.searchParams.get("after") || 0)}`
-            );
-            return res;
-          }
-          if (req.method === "POST") {
-            const body = await readBody(req);
-            const fromBotId = String(body.from_bot_id || "");
-            const fromName = String(body.from_name || "عبد");
-            const msg = await postToRoom(env, room, fromBotId, fromName, String(body.text || ""));
-            return json({ ok: true, message: msg });
-          }
-        }
-        return err("مسار API غير معروف", 404);
+        return await handleAdminApi(req, env, url);
       }
-      return err("محرك بوتات عبد: جرّب /health أو /bot<token>/getMe", 404);
+      return err("محرك بوتات عبد: جرّب /health أو /connect أو /bot<token>/getMe", 404);
     } catch (e: any) {
+      if (e instanceof HttpError) return err(e.message, e.status);
       return err(`خطأ محرك: ${e.message}`, 500);
     }
   },

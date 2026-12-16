@@ -1212,6 +1212,10 @@ internal fun HostedRoomsPanel(
         val generation = EngineControl.generation
         while (bridgeOn && EngineControl.generation == generation) {
             val cur = dataState.value
+            // إعدادات البوتات المستضافة (الخصوصية والاستماع الذكي) من الخادم
+            val hostedBots = try {
+                withContext(Dispatchers.IO) { HostedClient.listBots(url, token()) }
+            } catch (e: Exception) { emptyList() }
             for (link in cur.hostedLinks) {
                 if (!bridgeOn || EngineControl.generation != generation) break
                 val localBot = cur.botById(link.localBotId) ?: continue
@@ -1222,9 +1226,23 @@ internal fun HostedRoomsPanel(
                     val updates = withContext(Dispatchers.IO) {
                         HostedClient.botUpdates(url, botToken, link.offset)
                     }
+                    val hb = hostedBots.firstOrNull { it.id == link.hostedBotId }
                     for (u in updates) {
                         val mentioned = u.text.lowercase().contains("@" + link.username.lowercase()) ||
                             u.text.trim().startsWith("/all")
+                        // قراءة ذكية: الخادم سلّم التحديث بحسب الخصوصية ووضع
+                        // الاستماع؛ الجسر يقرر الرد: منشن دائمًا، وauto يرد على
+                        // كل ما يصله، وkeywords على كلماته/الأسئلة، وsummary/silent
+                        // عند المناداة فقط مع سياق كامل.
+                        val mode = hb?.listenMode ?: "mention"
+                        val keywordHit = hb?.listenKeywords?.any {
+                            it.isNotBlank() && u.text.lowercase().contains(it.lowercase())
+                        } == true
+                        val shouldReply = mentioned || when (mode) {
+                            "auto" -> hb?.privacyMode == false
+                            "keywords" -> keywordHit || u.text.contains("؟") || u.text.contains("?")
+                            else -> false
+                        }
                         val nextOffset = u.updateId + 1
                         withContext(Dispatchers.Main) {
                             val d = dataState.value
@@ -1232,7 +1250,7 @@ internal fun HostedRoomsPanel(
                                 if (it.localBotId == link.localBotId) it.copy(offset = nextOffset) else it
                             }))
                         }
-                        if (!mentioned || u.fromName == localBot.name) continue
+                        if (!shouldReply || u.fromName == localBot.name || u.fromName == link.username) continue
                         // حماية حلقات: رسائل بوتات متتالية منذ آخر رسالة من عبد
                         val roomMsgs = withContext(Dispatchers.IO) {
                             HostedClient.messages(url, token(), u.roomId)
@@ -1246,7 +1264,7 @@ internal fun HostedRoomsPanel(
                             continue
                         }
                         withContext(Dispatchers.Main) { bridgeBusy = localBot.name }
-                        val transcript = roomMsgs.takeLast(20).joinToString("\n\n")
+                        val transcript = roomMsgs.takeLast((hb?.listenContextSize ?: 20).coerceIn(1, 100)).joinToString("\n\n")
                         val system = (localBot.systemPrompt.ifBlank {
                             "أنت ${localBot.name} ودورك ${localBot.role} في فريق عمل. التزم بدورك، وكن عمليًا ومختصرًا."
                         }) + "\nأنت بوت @${link.username} في غرفة مستضافة. رد باسمك على آخر رسالة، وإذا احتجت عضوًا آخر فاذكره بمنشن @username ليتابع. رد بالعربية ما لم يُطلب غير ذلك."
@@ -1518,6 +1536,13 @@ internal fun HostedScreen(
             )
             if (busy) Text("جارٍ الاتصال…", fontSize = 13.sp)
             Gap(10)
+            if (url.isBlank()) {
+                SectionTitle("بوتات مستضافة بتوكن آمن 🔑")
+                EmptyHint("احفظ رابط المحرك وتوكن الإدارة أعلاه أولًا، ثم أنشئ بوتات بتوكن يظهر مرة واحدة بأسلوب BotFather.")
+            } else {
+                HostedBotsPanel(data = data, update = update, url = url, token = { token() }, showNotice = showNotice)
+            }
+            Gap(14)
             SectionTitle("غرف المستضاف ☁️")
             Text("تظهر هذه الغرف نفسها مدمجة في تبويب «الغرف» بجانب المحلية.", fontSize = 13.sp)
             if (url.isBlank()) {
