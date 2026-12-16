@@ -1,0 +1,18 @@
+name = "abd-bot-engine"
+main = "src/worker.ts"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+# غرفة شات لكل Durable Object + سجل مركزي، بتخزين SQLite داخل Durable Objects
+# (متاح في الخطة المجانية). لا أسرار هنا: ADMIN_TOKEN يُضبط كسر في Cloudflare.
+[[durable_objects.bindings]]
+name = "CHAT_ROOM"
+class_name = "ChatRoom"
+
+[[durable_objects.bindings]]
+name = "REGISTRY"
+class_name = "Registry"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ChatRoom", "Registry"]

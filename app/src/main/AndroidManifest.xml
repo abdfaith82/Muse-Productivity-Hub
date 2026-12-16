@@ -37,6 +37,11 @@
         </activity>
 
         <service
+            android:name=".BotApiService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <service
             android:name=".TelegramService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />

@@ -1,0 +1,1271 @@
+package com.abd.musehub
+
+import android.widget.Toast
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+// ---------- BotFather الخاص بنا ----------
+
+@Composable
+internal fun BotsScreen(
+    data: AppData,
+    update: (AppData) -> Unit,
+    showNotice: (String) -> Unit
+) {
+    val ctx = LocalContext.current
+    var editing by remember { mutableStateOf<BotDef?>(null) }
+    var creating by remember { mutableStateOf(false) }
+    var shownToken by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var confirmDelete by remember { mutableStateOf<BotDef?>(null) }
+
+    fun saveBot(bot: BotDef, apiKey: String, webhookSecret: String, isNew: Boolean) {
+        val username = bot.username.trim().removePrefix("@").lowercase()
+            .replace(Regex("[^a-z0-9_]"), "_")
+        if (username.isBlank() || bot.name.isBlank()) {
+            showNotice("اسم البوت و@username مطلوبان.")
+            return
+        }
+        if (data.bots.any { it.username == username && it.id != bot.id }) {
+            showNotice("@$username مستخدم من بوت آخر. اختر اسمًا فريدًا.")
+            return
+        }
+        var saved = bot.copy(username = username)
+        if (isNew || saved.tokenHash.isBlank()) {
+            val token = generateBotToken()
+            saved = saved.copy(tokenHash = sha256Raw(token))
+            shownToken = saved.username to token
+        }
+        if (apiKey.isNotBlank()) SecureStore.saveSecret(ctx, "botkey:${saved.id}", apiKey)
+        if (webhookSecret.isNotBlank()) SecureStore.saveSecret(ctx, "webhook:${saved.id}", webhookSecret)
+        val bots = if (data.bots.any { it.id == saved.id }) {
+            data.bots.map { if (it.id == saved.id) saved else it }
+        } else data.bots + saved
+        update(data.copy(bots = bots).logEngine("حُفظ بوت @${saved.username} (${botKindAr(saved.kind)})."))
+        editing = null
+        creating = false
+    }
+
+    LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+        item {
+            SectionTitle("محرك بوتات عبد 🤖")
+            Text(
+                "BotFather خاص بنا دون تيليجرام: أدخل النماذج كبوتات — Muse أو API أو Webhook أو قواعد محلية — ثم اجمعها في غرف شات لتتواصل. نماذج API وWebhook ترد تلقائيًا؛ حساب Muse يرد بيدك من جلسته المعزولة.",
+                fontSize = 14.sp
+            )
+            Gap(8)
+            Button(onClick = { creating = true }, modifier = Modifier.fillMaxWidth()) {
+                Text("＋ إنشاء بوت جديد /newbot")
+            }
+            Gap(6)
+            SmallButtons(
+                "تحويل حسابات Muse إلى بوتات" to {
+                    val existing = data.bots.mapNotNull { it.accountId.ifBlank { null } }.toSet()
+                    var bots = data.bots
+                    var added = 0
+                    data.accounts.filter { it.id !in existing }.forEach { acc ->
+                        val base = acc.name.lowercase().replace(Regex("[^a-z0-9]+"), "_")
+                            .trim('_').ifBlank { "muse" }
+                        var username = base + "_bot"
+                        var n = 2
+                        while (bots.any { it.username == username }) username = base + "_bot" + (n++)
+                        val token = generateBotToken()
+                        bots = bots + BotDef(
+                            id = newId(), name = acc.name, username = username,
+                            role = acc.role, kind = "muse", accountId = acc.id,
+                            colorHex = acc.colorHex, icon = "✨",
+                            description = "حساب Muse بجلسة معزولة",
+                            tokenHash = sha256Raw(token)
+                        )
+                        added++
+                    }
+                    update(data.copy(bots = bots))
+                    showNotice(
+                        if (added == 0) "كل حسابات Muse لها بوتات بالفعل، أو لا توجد حسابات بعد."
+                        else "أُنشئ $added بوت Muse. توكناتها الداخلية محفوظة مجزأة؛ أعد توليد توكن أي بوت من بطاقته إن احتجته لبرنامج خارجي."
+                    )
+                },
+                "بوت عبد/إنسان" to {
+                    if (data.bots.any { it.kind == "human" }) {
+                        showNotice("يوجد بوت إنسان بالفعل.")
+                    } else {
+                        val token = generateBotToken()
+                        update(data.copy(bots = data.bots + BotDef(
+                            id = newId(), name = "عبد", username = "abd",
+                            role = "قائد", kind = "human", icon = "👤",
+                            description = "قائد الفريق", tokenHash = sha256Raw(token)
+                        )))
+                        shownToken = "abd" to token
+                    }
+                }
+            )
+            Gap(8)
+            if (data.bots.isEmpty()) {
+                EmptyHint("لا بوتات بعد. أنشئ بوت API بمفتاحك، أو حوّل حسابات Muse إلى بوتات، ثم اصنع غرفة شات من تبويب الغرف.")
+            }
+        }
+        items(data.bots) { bot ->
+            Card(modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        ColorDot(bot.colorHex, 22)
+                        HGap(8)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("${bot.icon} ${bot.name}  @${bot.username}", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                            Text(
+                                "${botKindAr(bot.kind)} • ${bot.role}" +
+                                    (if (bot.kind == "api") " • ${bot.model.ifBlank { "بلا نموذج" }}" else "") +
+                                    (if (bot.enabled) "" else " • موقوف"),
+                                fontSize = 13.sp
+                            )
+                        }
+                        Switch(
+                            checked = bot.enabled,
+                            onCheckedChange = { on ->
+                                update(data.copy(bots = data.bots.map {
+                                    if (it.id == bot.id) it.copy(enabled = on) else it
+                                }))
+                            }
+                        )
+                    }
+                    if (bot.description.isNotBlank()) Text(bot.description, fontSize = 13.sp)
+                    val avgLatency = if (bot.msgCount > 0) bot.totalLatencyMs / bot.msgCount else 0L
+                    Text(
+                        "رسائل: ${bot.msgCount} • tokens: ${bot.totalTokens} • متوسط رد: ${avgLatency}ms • أخطاء: ${bot.errorCount}" +
+                            (if (bot.kind == "api") " • مفتاح: ${if (SecureStore.hasSecret(ctx, "botkey:${bot.id}")) "محفوظ مشفرًا ✅" else "غير مدخل ⚠️"}" else ""),
+                        fontSize = 12.sp
+                    )
+                    if (bot.lastError.isNotBlank()) {
+                        Text("آخر خطأ: ${bot.lastError}", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                    }
+                    Gap(4)
+                    SmallButtons(
+                        "✏️ تحرير" to { editing = bot },
+                        "🔑 توكن جديد" to {
+                            val token = generateBotToken()
+                            update(data.copy(bots = data.bots.map {
+                                if (it.id == bot.id) it.copy(tokenHash = sha256Raw(token)) else it
+                            }))
+                            shownToken = bot.username to token
+                        },
+                        "📋 نسخ التعريف" to {
+                            copyText(
+                                ctx, "bot definition",
+                                "name=${bot.name}\nusername=@${bot.username}\nkind=${bot.kind}\nrole=${bot.role}\nprovider=${bot.provider}\nmodel=${bot.model}\nbaseUrl=${bot.baseUrl}\ncommands:\n${bot.commands}"
+                            )
+                        },
+                        "🗑 حذف" to { confirmDelete = bot }
+                    )
+                }
+            }
+        }
+    }
+
+    if (creating) {
+        BotFormDialog(
+            data = data, initial = null,
+            onDismiss = { creating = false },
+            onSave = { bot, key, secret -> saveBot(bot, key, secret, isNew = true) },
+            showNotice = showNotice
+        )
+    }
+    editing?.let { bot ->
+        BotFormDialog(
+            data = data, initial = bot,
+            onDismiss = { editing = null },
+            onSave = { b, key, secret -> saveBot(b, key, secret, isNew = false) },
+            showNotice = showNotice
+        )
+    }
+    shownToken?.let { (username, token) ->
+        AlertDialog(
+            onDismissRequest = { shownToken = null },
+            title = { Text("توكن @${username} الداخلي") },
+            text = {
+                Column {
+                    Text("يظهر مرة واحدة؛ نحفظ تجزئته فقط. استخدمه في Bot API المحلي أو برنامج خارجي، ولا تشاركه.")
+                    Gap(8)
+                    Text(token, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                }
+            },
+            confirmButton = {
+                Button(onClick = { copyText(ctx, "bot token", token) }) { Text("نسخ") }
+            },
+            dismissButton = { TextButton(onClick = { shownToken = null }) { Text("إغلاق") } }
+        )
+    }
+    confirmDelete?.let { bot ->
+        ConfirmDialog(
+            title = "حذف @${bot.username}؟",
+            text = "سيُحذف البوت ومفتاحه المشفر من هذا الهاتف. رسائله القديمة في الغرف تبقى باسمه.",
+            confirmLabel = "حذف",
+            onConfirm = {
+                SecureStore.saveSecret(ctx, "botkey:${bot.id}", "")
+                SecureStore.saveSecret(ctx, "webhook:${bot.id}", "")
+                update(data.copy(
+                    bots = data.bots.filter { it.id != bot.id },
+                    chatRooms = data.chatRooms.map {
+                        it.copy(memberBotIds = it.memberBotIds.filter { id -> id != bot.id })
+                    }
+                ))
+                confirmDelete = null
+            },
+            onDismiss = { confirmDelete = null }
+        )
+    }
+}
+
+@Composable
+private fun BotFormDialog(
+    data: AppData,
+    initial: BotDef?,
+    onDismiss: () -> Unit,
+    onSave: (BotDef, String, String) -> Unit,
+    showNotice: (String) -> Unit
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var name by remember { mutableStateOf(initial?.name ?: "") }
+    var username by remember { mutableStateOf(initial?.username ?: "") }
+    var role by remember { mutableStateOf(initial?.role ?: "منفذ") }
+    var kind by remember { mutableStateOf(initial?.kind ?: "api") }
+    var description by remember { mutableStateOf(initial?.description ?: "") }
+    var icon by remember { mutableStateOf(initial?.icon ?: "🤖") }
+    var accountId by remember { mutableStateOf(initial?.accountId ?: "") }
+    var provider by remember { mutableStateOf(initial?.provider ?: "openai") }
+    var baseUrl by remember { mutableStateOf(initial?.baseUrl ?: "https://api.openai.com/v1") }
+    var model by remember { mutableStateOf(initial?.model ?: "") }
+    var systemPrompt by remember { mutableStateOf(initial?.systemPrompt ?: "") }
+    var temperature by remember { mutableStateOf((initial?.temperature ?: 0.7).toString()) }
+    var maxTokens by remember { mutableStateOf((initial?.maxTokens ?: 1200).toString()) }
+    var webhookUrl by remember { mutableStateOf(initial?.webhookUrl ?: "") }
+    var localReply by remember { mutableStateOf(initial?.localReply ?: "") }
+    var commands by remember { mutableStateOf(initial?.commands ?: "/help - مساعدة\n/status - الحالة") }
+    var canTrigger by remember { mutableStateOf(initial?.canTrigger ?: "") }
+    var autoReply by remember { mutableStateOf(initial?.autoReply ?: true) }
+    var apiKey by remember { mutableStateOf("") }
+    var webhookSecret by remember { mutableStateOf("") }
+    var testing by remember { mutableStateOf(false) }
+
+    fun buildBot(): BotDef = (initial ?: BotDef(id = newId(), name = "", username = "")).copy(
+        name = name.trim(), username = username.trim(), role = role,
+        description = description.trim(), icon = icon.ifBlank { "🤖" }, kind = kind,
+        accountId = if (kind == "muse") accountId else "",
+        provider = provider, baseUrl = baseUrl.trim(), model = model.trim(),
+        systemPrompt = systemPrompt.trim(),
+        temperature = temperature.toDoubleOrNull()?.coerceIn(0.0, 2.0) ?: 0.7,
+        maxTokens = maxTokens.toIntOrNull()?.coerceIn(64, 32000) ?: 1200,
+        webhookUrl = webhookUrl.trim(), localReply = localReply,
+        commands = commands, canTrigger = canTrigger.trim(), autoReply = autoReply
+    )
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (initial == null) "إنشاء بوت /newbot" else "تحرير @${initial.username}") },
+        text = {
+            LazyColumn {
+                item {
+                    Field("اسم البوت", name, { name = it })
+                    Field("@username فريد (إنجليزي)", username, { username = it })
+                    Text("النوع", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    ChipRow(BOT_KINDS.map { botKindAr(it) }, botKindAr(kind)) { label ->
+                        kind = BOT_KINDS.first { botKindAr(it) == label }
+                    }
+                    Text("الدور", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    ChipRow(ROLES + "قائد", role) { role = it }
+                    Field("أيقونة (إيموجي)", icon, { icon = it })
+                    Field("وصف", description, { description = it }, singleLine = false, minLines = 2)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("يرد تلقائيًا في الغرف", modifier = Modifier.weight(1f), fontSize = 14.sp)
+                        Switch(checked = autoReply, onCheckedChange = { autoReply = it })
+                    }
+                    Field("يستطيع مناداته فقط (usernames بفواصل، فارغ=الكل)", canTrigger, { canTrigger = it })
+                    when (kind) {
+                        "muse" -> {
+                            Text("حساب Muse المرتبط", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            if (data.accounts.isEmpty()) {
+                                Text("لا حسابات Muse بعد؛ أضف حسابًا من تبويب الحسابات أولًا.", fontSize = 13.sp)
+                            }
+                            data.accounts.forEach { acc ->
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth()
+                                        .clickable { accountId = acc.id }.padding(vertical = 4.dp)
+                                ) {
+                                    Text(if (accountId == acc.id) "🔘" else "⚪")
+                                    HGap(6)
+                                    Text("${acc.name} (${acc.role})", fontSize = 14.sp)
+                                }
+                            }
+                            Text(
+                                "بوت Muse عضو في الغرف، لكن إرساله داخل جلسته والتقاط رده بيدك — لا أتمتة خفية داخل muse.ai.",
+                                fontSize = 12.sp
+                            )
+                        }
+                        "api" -> {
+                            Text("مزود API رسمي", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            ChipRow(PROVIDER_PRESETS.map { it.first }, PROVIDER_PRESETS.firstOrNull {
+                                it.second == provider && it.third == baseUrl
+                            }?.first ?: "مخصص متوافق OpenAI") { label ->
+                                val preset = PROVIDER_PRESETS.first { it.first == label }
+                                provider = preset.second
+                                if (preset.third.isNotBlank()) baseUrl = preset.third
+                            }
+                            Field("قاعدة URL", baseUrl, { baseUrl = it })
+                            Field("اسم النموذج كما عند المزود", model, { model = it })
+                            Field(
+                                if (initial != null && SecureStore.hasSecret(ctx, "botkey:${initial.id}"))
+                                    "مفتاح API (اتركه فارغًا للإبقاء على المحفوظ)" else "مفتاح API — داخل التطبيق فقط",
+                                apiKey, { apiKey = it }
+                            )
+                            Field("تعليمات الدور System Prompt", systemPrompt, { systemPrompt = it }, singleLine = false, minLines = 3)
+                            Row {
+                                Box(modifier = Modifier.weight(1f)) { Field("حرارة 0-2", temperature, { temperature = it }) }
+                                HGap(8)
+                                Box(modifier = Modifier.weight(1f)) { Field("حد tokens للرد", maxTokens, { maxTokens = it }) }
+                            }
+                            OutlinedButton(
+                                enabled = !testing,
+                                onClick = {
+                                    val bot = buildBot()
+                                    if (apiKey.isNotBlank()) SecureStore.saveSecret(ctx, "botkey:${bot.id}", apiKey)
+                                    testing = true
+                                    scope.launch(Dispatchers.IO) {
+                                        val result = try {
+                                            val reply = ProviderClient.call(
+                                                ctx, bot,
+                                                "أنت بوت اختبار. رد بكلمة واحدة: جاهز",
+                                                "اختبار اتصال"
+                                            )
+                                            "الاتصال يعمل ✅ رد النموذج: ${reply.text.take(120)} (${reply.latencyMs}ms)"
+                                        } catch (e: Exception) {
+                                            "فشل الاختبار: ${e.message}"
+                                        }
+                                        withContext(Dispatchers.Main) {
+                                            testing = false
+                                            showNotice(result)
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text(if (testing) "جارٍ الاختبار…" else "اختبار الاتصال بالنموذج") }
+                        }
+                        "webhook" -> {
+                            Field("رابط Webhook يبدأ https://", webhookUrl, { webhookUrl = it })
+                            Field("سر Webhook اختياري (يُحفظ مشفرًا)", webhookSecret, { webhookSecret = it })
+                            Text(
+                                "سنرسل update JSON فيه bot وroom وmessage وtranscript، وننتظر {\"text\":\"الرد\"}. السر يصلك في ترويسة X-Abd-Bot-Secret.",
+                                fontSize = 12.sp
+                            )
+                        }
+                        "local" -> {
+                            Field(
+                                "رد القوالب (متغيرات {text} {room} {from})",
+                                localReply, { localReply = it }, singleLine = false, minLines = 3
+                            )
+                            Text("يدعم أيضًا /help و/status دون إنترنت.", fontSize = 12.sp)
+                        }
+                        else -> Text("بوت إنسان: عضو يمثل شخصًا في الغرفة، لا يرد تلقائيًا.", fontSize = 13.sp)
+                    }
+                    Field("أوامر البوت (سطر لكل أمر)", commands, { commands = it }, singleLine = false, minLines = 2)
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onSave(buildBot(), apiKey, webhookSecret) }) { Text("حفظ البوت") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
+    )
+}
+
+// ---------- غرف الشات ----------
+
+@Composable
+internal fun ChatRoomsScreen(
+    data: AppData,
+    update: (AppData) -> Unit,
+    openAccount: (Account) -> Unit,
+    showNotice: (String) -> Unit
+) {
+    var selectedRoomId by remember { mutableStateOf<String?>(null) }
+    var creating by remember { mutableStateOf(false) }
+    var templateName by remember { mutableStateOf("") }
+    val room = data.chatRoomById(selectedRoomId ?: "")
+    if (room != null) {
+        ChatRoomDetail(
+            data = data, room = room, update = update,
+            openAccount = openAccount, showNotice = showNotice,
+            onBack = { selectedRoomId = null }
+        )
+        return
+    }
+    LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+        item {
+            SectionTitle("غرف الشات 💬")
+            Text(
+                "غرف خاصة بنا: النماذج أعضاء كبوتات وتتواصل بالمنشن والأدوار. اختر نمط التفاعل لكل غرفة، والمحرك يحميك من الحلقات بحد أدوار وميزانية وزر إيقاف.",
+                fontSize = 14.sp
+            )
+            Gap(8)
+            Button(onClick = { creating = true }, modifier = Modifier.fillMaxWidth()) {
+                Text("＋ إنشاء غرفة شات")
+            }
+            Gap(6)
+            Text("قوالب غرف جاهزة (تختار البوتات عند الإنشاء):", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            SmallButtons(
+                "🛠 فريق تطوير" to { templateName = "فريق تطوير"; creating = true },
+                "🔎 بحث ومراجعة" to { templateName = "بحث ومراجعة"; creating = true },
+                "🎬 صناعة محتوى" to { templateName = "صناعة محتوى"; creating = true },
+                "⚔️ مناظرة نماذج" to { templateName = "مناظرة نماذج"; creating = true }
+            )
+            Gap(8)
+            if (data.chatRooms.isEmpty()) {
+                EmptyHint("لا غرف بعد. أنشئ بوتين على الأقل من تبويب البوتات، ثم اصنع أول غرفة واذكر بوتًا بمنشن @username.")
+            }
+        }
+        items(data.chatRooms) { r ->
+            val last = data.chatMsgs.lastOrNull { it.roomId == r.id }
+            val typing = data.typingBots.any {
+                it.split('|').getOrNull(1) == r.id &&
+                    (it.substringAfterLast('|').toLongOrNull() ?: 0L) > System.currentTimeMillis()
+            }
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp)
+                    .clickable { selectedRoomId = r.id }
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Text("💬 ${r.name}", fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                    Text(
+                        "${r.mode} • ${r.memberBotIds.size} بوت • chat_id=${r.chatId}" +
+                            if (typing) " • يكتب الآن…" else "",
+                        fontSize = 13.sp
+                    )
+                    if (r.topic.isNotBlank()) Text(r.topic, fontSize = 13.sp)
+                    Text(
+                        r.memberBotIds.mapNotNull { data.botById(it) }
+                            .joinToString(" ") { "@${it.username}" },
+                        fontSize = 12.sp, color = MaterialTheme.colorScheme.primary
+                    )
+                    if (last != null) {
+                        Text(
+                            "${last.fromName}: ${last.text.take(110)}",
+                            fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+    if (creating) {
+        ChatRoomFormDialog(
+            data = data, initial = null, presetName = templateName,
+            onDismiss = { creating = false; templateName = "" },
+            onSave = { saved ->
+                val isNew = data.chatRooms.none { it.id == saved.id }
+                val finalRoom = if (isNew) saved.copy(chatId = data.nextChatId) else saved
+                update(data.copy(
+                    chatRooms = if (isNew) data.chatRooms + finalRoom
+                    else data.chatRooms.map { if (it.id == saved.id) finalRoom else it },
+                    nextChatId = if (isNew) data.nextChatId + 1 else data.nextChatId
+                ))
+                creating = false
+                templateName = ""
+                selectedRoomId = finalRoom.id
+            }
+        )
+    }
+}
+
+@Composable
+private fun ChatRoomFormDialog(
+    data: AppData,
+    initial: ChatRoomDef?,
+    presetName: String = "",
+    onDismiss: () -> Unit,
+    onSave: (ChatRoomDef) -> Unit
+) {
+    var name by remember { mutableStateOf(initial?.name ?: presetName) }
+    var topic by remember { mutableStateOf(initial?.topic ?: "") }
+    var mode by remember {
+        mutableStateOf(
+            initial?.mode ?: when (presetName) {
+                "مناظرة نماذج" -> "مناظرة"
+                "فريق تطوير" -> "خط إنتاج"
+                "بحث ومراجعة" -> "مشرف يلخص"
+                "صناعة محتوى" -> "بث ثم دمج"
+                else -> "منشن فقط"
+            }
+        )
+    }
+    var members by remember { mutableStateOf(initial?.memberBotIds?.toSet() ?: emptySet()) }
+    var moderator by remember { mutableStateOf(initial?.moderatorBotId ?: "") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (initial == null) "إنشاء غرفة شات" else "تحرير الغرفة") },
+        text = {
+            LazyColumn {
+                item {
+                    Field("اسم الغرفة", name, { name = it })
+                    Field("موضوع الغرفة", topic, { topic = it }, singleLine = false, minLines = 2)
+                    Text("نمط التفاعل", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    ChipRow(ROOM_MODES, mode) { mode = it }
+                    Text(
+                        when (mode) {
+                            "منشن فقط" -> "يرد فقط من تذكره @username، وردوده قد تنادي غيره."
+                            "بث ثم دمج" -> "كل النماذج التلقائية ترد على رسالتك، ثم يدمج المشرف."
+                            "خط إنتاج" -> "النماذج ترد بالترتيب، كل واحد يرى ما قبله."
+                            "مناظرة" -> "النماذج تتناوب الرد حتى حد الأدوار."
+                            else -> "النماذج ترد، ثم المشرف يلخص ويقرر الخطوة التالية."
+                        },
+                        fontSize = 12.sp
+                    )
+                    Gap(6)
+                    Text("الأعضاء من البوتات", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    if (data.bots.isEmpty()) Text("لا بوتات بعد — أنشئها من تبويب البوتات.", fontSize = 13.sp)
+                }
+                items(data.bots) { bot ->
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("${bot.icon} ${bot.name} @${bot.username}", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                            Text("${botKindAr(bot.kind)} • ${bot.role}", fontSize = 12.sp)
+                        }
+                        Switch(
+                            checked = bot.id in members,
+                            onCheckedChange = { on ->
+                                members = if (on) members + bot.id else members - bot.id
+                            }
+                        )
+                    }
+                }
+                item {
+                    Gap(6)
+                    Text("المشرف/الدامج (اختياري)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    ChipRow(
+                        listOf("تلقائي") + data.bots.filter { it.id in members }.map { "@${it.username}" },
+                        data.botById(moderator)?.let { "@${it.username}" } ?: "تلقائي"
+                    ) { label ->
+                        moderator = data.bots.firstOrNull { "@${it.username}" == label }?.id ?: ""
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = name.isNotBlank() && members.isNotEmpty(),
+                onClick = {
+                    onSave(
+                        (initial ?: ChatRoomDef(id = newId(), chatId = 0L, name = "")).copy(
+                            name = name.trim(), topic = topic.trim(),
+                            memberBotIds = data.bots.filter { it.id in members }.map { it.id },
+                            mode = mode, moderatorBotId = moderator
+                        )
+                    )
+                }
+            ) { Text("حفظ الغرفة") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
+    )
+}
+
+@Composable
+private fun ChatRoomDetail(
+    data: AppData,
+    room: ChatRoomDef,
+    update: (AppData) -> Unit,
+    openAccount: (Account) -> Unit,
+    showNotice: (String) -> Unit,
+    onBack: () -> Unit
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var input by remember { mutableStateOf("") }
+    var search by remember { mutableStateOf("") }
+    var editing by remember { mutableStateOf(false) }
+    var replyTo by remember { mutableStateOf<ChatMsg?>(null) }
+    var captureFor by remember { mutableStateOf<BotDef?>(null) }
+    var captureText by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
+    val msgs = data.chatMsgs.filter { it.roomId == room.id }
+        .filter { search.isBlank() || it.text.contains(search, true) || it.fromName.contains(search, true) }
+    val typingNames = data.typingBots
+        .filter {
+            it.split('|').getOrNull(1) == room.id &&
+                (it.substringAfterLast('|').toLongOrNull() ?: 0L) > System.currentTimeMillis()
+        }
+        .mapNotNull { data.botById(it.substringBefore('|'))?.username }
+    val pinned = data.chatMsgs.firstOrNull { it.id == room.pinnedMessageId }
+
+    LaunchedEffect(msgs.size) {
+        if (msgs.isNotEmpty()) listState.animateScrollToItem(msgs.lastIndex)
+    }
+
+    fun runEngine(triggerId: String, summary: String) {
+        if (data.settings.engineRequireApproval) {
+            val cur = Store.load(ctx)
+            update(cur.copy(pendingRuns = cur.pendingRuns + PendingRun(
+                id = newId(), roomId = room.id, triggerMessageId = triggerId, summary = summary
+            )))
+            showNotice("التشغيل التلقائي بانتظار اعتمادك من لوحة المحرك (وضع الاعتماد مفعّل).")
+        } else {
+            scope.launch(Dispatchers.IO) { EngineRunner.runRoom(ctx, room.id, triggerId) }
+        }
+    }
+
+    fun sendAsAbd(text: String) {
+        val clean = text.trim()
+        if (clean.isBlank()) return
+        when {
+            clean == "/stop" -> {
+                EngineControl.stopAll()
+                showNotice("أُوقف كل تشغيل تلقائي فورًا.")
+                input = ""
+                return
+            }
+            clean == "/help" -> {
+                showNotice("أوامر الغرفة: /all نص = مناداة كل البوتات، /status، /pin آخر رسالة، /export محضر، /stop إيقاف فوري. أو اذكر بوتًا @username.")
+                input = ""
+                return
+            }
+            clean == "/status" -> {
+                showNotice(
+                    "غرفة «${room.name}»: ${msgs.size} رسالة، النمط ${room.mode}، " +
+                        "الأعضاء ${room.memberBotIds.mapNotNull { data.botById(it) }.joinToString(" ") { "@" + it.username }}"
+                )
+                input = ""
+                return
+            }
+            clean == "/pin" -> {
+                val last = msgs.lastOrNull()
+                if (last != null) {
+                    update(data.copy(chatRooms = data.chatRooms.map {
+                        if (it.id == room.id) it.copy(pinnedMessageId = last.id) else it
+                    }))
+                    showNotice("ثُبتت آخر رسالة في الغرفة.")
+                }
+                input = ""
+                return
+            }
+            clean == "/export" -> {
+                val md = buildString {
+                    append("# محضر غرفة ${room.name}\n\nالموضوع: ${room.topic}\nالنمط: ${room.mode}\n\n")
+                    msgs.forEach { append("**${it.fromName}** (${fmtDate(it.createdAt)}):\n${it.text}\n\n") }
+                }
+                shareText(ctx, "محضر غرفة ${room.name}", md)
+                input = ""
+                return
+            }
+        }
+        val expanded = if (clean.startsWith("/all ")) {
+            val mentions = room.memberBotIds.mapNotNull { data.botById(it) }
+                .filter { it.kind != "human" }.joinToString(" ") { "@${it.username}" }
+            mentions + "\n" + clean.removePrefix("/all ").trim()
+        } else clean
+        val (d2, msg) = data.postChatMessage(room, null, expanded, replyToId = replyTo?.id ?: "")
+        update(d2)
+        input = ""
+        replyTo = null
+        runEngine(msg.id, expanded.take(120))
+    }
+
+    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedButton(onClick = onBack) { Text("→ الغرف") }
+            HGap(8)
+            Column(modifier = Modifier.weight(1f)) {
+                Text("💬 ${room.name}", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                Text(
+                    "${room.mode} • " + room.memberBotIds.mapNotNull { data.botById(it) }
+                        .joinToString(" ") { "@${it.username}" },
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.primary
+                )
+            }
+            OutlinedButton(onClick = { editing = true }) { Text("تحرير") }
+        }
+        if (room.topic.isNotBlank()) Text(room.topic, fontSize = 13.sp)
+        if (pinned != null) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+            ) {
+                Text(
+                    "📌 ${pinned.fromName}: ${pinned.text.take(180)}",
+                    fontSize = 13.sp, modifier = Modifier.padding(10.dp)
+                )
+            }
+        }
+        if (typingNames.isNotEmpty()) {
+            Text("✍️ ${typingNames.joinToString("، ") { "@$it" }} يكتب الآن…", fontSize = 13.sp)
+        }
+        // بوتات Muse المنتظرة ردًا يدويًا
+        val museBots = room.memberBotIds.mapNotNull { data.botById(it) }.filter { it.kind == "muse" && it.enabled }
+        museBots.forEach { muse ->
+            val lastMention = msgs.lastOrNull {
+                it.fromBotId != muse.id && it.fromBotId != "system" &&
+                    it.text.lowercase().contains("@" + muse.username.lowercase())
+            }
+            val repliedAfter = lastMention != null && msgs.any {
+                it.fromBotId == muse.id && it.createdAt > lastMention.createdAt
+            }
+            if (lastMention != null && !repliedAfter) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text("📩 @${muse.username} بانتظار ردك من جلسة Muse", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        SmallButtons(
+                            "نسخ حزمة السياق" to {
+                                copyText(
+                                    ctx, "context packet",
+                                    "أنت @${muse.username} (${muse.role}) في غرفة «${room.name}».\n" +
+                                        "الموضوع: ${room.topic}\n\nمحضر الغرفة:\n" +
+                                        roomTranscript(data, room) +
+                                        "\n\nرد على آخر رسالة موجهة إليك، واذكر @username من يحتاج المتابعة بعدك."
+                                )
+                            },
+                            "فتح جلسة Muse" to {
+                                data.accounts.firstOrNull { it.id == muse.accountId }
+                                    ?.let { openAccount(it) }
+                                    ?: showNotice("هذا البوت غير مرتبط بحساب Muse موجود.")
+                            },
+                            "التقاط الرد" to {
+                                captureFor = muse
+                                captureText = clipboardText(ctx)
+                            }
+                        )
+                    }
+                }
+            }
+        }
+        Field("بحث في الغرفة", search, { search = it })
+        LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth()) {
+            if (msgs.isEmpty()) {
+                item {
+                    EmptyHint("ابدأ برسالة واذكر بوتًا مثل @username، أو /all لينادي الجميع. في أنماط البث وخط الإنتاج والمناظرة ترد النماذج التلقائية على رسالتك مباشرة.")
+                }
+            }
+            items(msgs) { msg ->
+                val bot = data.botById(msg.fromBotId)
+                val mine = msg.fromBotId.isBlank()
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                    horizontalArrangement = if (mine) Arrangement.End else Arrangement.Start
+                ) {
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = when {
+                                mine -> MaterialTheme.colorScheme.primaryContainer
+                                msg.fromBotId == "system" -> MaterialTheme.colorScheme.surfaceVariant
+                                else -> MaterialTheme.colorScheme.secondaryContainer
+                            }
+                        ),
+                        modifier = Modifier.fillMaxWidth(0.9f)
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (bot != null) {
+                                    ColorDot(bot.colorHex, 14)
+                                    HGap(6)
+                                }
+                                Text(
+                                    if (bot != null) "${bot.icon} ${bot.name} @${bot.username} • ${bot.role}"
+                                    else msg.fromName,
+                                    fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            if (msg.replyToId.isNotBlank()) {
+                                val parent = data.chatMsgs.firstOrNull { it.id == msg.replyToId }
+                                if (parent != null) {
+                                    Text(
+                                        "↩ رد على ${parent.fromName}: ${parent.text.take(80)}",
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            }
+                            Text(msg.text, fontSize = 14.sp)
+                            if (msg.buttons.isNotEmpty()) {
+                                Gap(4)
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    msg.buttons.forEach { btn ->
+                                        OutlinedButton(onClick = {
+                                            val author = data.botById(msg.fromBotId)
+                                            var d2 = data
+                                            if (author != null) {
+                                                d2 = d2.postCallbackUpdate(room, author.id, msg, btn.data, "عبد")
+                                            }
+                                            val mention = if (author != null) "@${author.username} " else ""
+                                            val (d3, posted) = d2.postChatMessage(
+                                                room, null,
+                                                "${mention}🔘 ضغطت زر «${btn.label}» (callback: ${btn.data})",
+                                                replyToId = msg.id
+                                            )
+                                            update(d3)
+                                            if (room.mode == "منشن فقط") runEngine(posted.id, "callback ${btn.data}")
+                                        }) { Text(btn.label, fontSize = 12.sp) }
+                                    }
+                                }
+                            }
+                            Row {
+                                Text(
+                                    fmtDate(msg.createdAt) +
+                                        (if (msg.tokens > 0) " • ${msg.tokens} tokens" else "") +
+                                        (if (msg.latencyMs > 0) " • ${msg.latencyMs}ms" else ""),
+                                    fontSize = 11.sp, modifier = Modifier.weight(1f)
+                                )
+                                TextButton(onClick = { replyTo = msg }) { Text("رد", fontSize = 12.sp) }
+                                TextButton(onClick = {
+                                    update(data.copy(chatRooms = data.chatRooms.map {
+                                        if (it.id == room.id) it.copy(pinnedMessageId = msg.id) else it
+                                    }))
+                                }) { Text("تثبيت", fontSize = 12.sp) }
+                                TextButton(onClick = { copyText(ctx, "message", msg.text) }) {
+                                    Text("نسخ", fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (replyTo != null) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "↩ ترد على ${replyTo?.fromName}: ${replyTo?.text?.take(60)}",
+                    fontSize = 12.sp, modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = { replyTo = null }) { Text("إلغاء") }
+            }
+        }
+        SmallButtons(
+            "📣 /all" to { input = "/all " },
+            "⏹ إيقاف فوري" to {
+                EngineControl.stopAll()
+                showNotice("أُوقف كل تشغيل تلقائي فورًا.")
+            },
+            "📤 تصدير المحضر" to { sendAsAbd("/export") },
+            "❓ أوامر" to { sendAsAbd("/help") }
+        )
+        Gap(6)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(modifier = Modifier.weight(1f)) {
+                Field("رسالة للغرفة… اذكر @username", input, { input = it }, singleLine = false, minLines = 1)
+            }
+            HGap(8)
+            Button(onClick = { sendAsAbd(input) }, enabled = input.isNotBlank()) { Text("إرسال") }
+        }
+    }
+
+    if (editing) {
+        ChatRoomFormDialog(
+            data = data, initial = room,
+            onDismiss = { editing = false },
+            onSave = { saved ->
+                update(data.copy(chatRooms = data.chatRooms.map {
+                    if (it.id == saved.id) saved else it
+                }))
+                editing = false
+            }
+        )
+    }
+    captureFor?.let { muse ->
+        AlertDialog(
+            onDismissRequest = { captureFor = null },
+            title = { Text("التقاط رد @${muse.username}") },
+            text = {
+                Column {
+                    Text("الصق رد Muse هنا ليُنشر في الغرفة باسم البوت وتكمل السلسلة.", fontSize = 13.sp)
+                    Field("نص الرد", captureText, { captureText = it }, singleLine = false, minLines = 4)
+                    OutlinedButton(onClick = { captureText = clipboardText(ctx) }) {
+                        Text("لصق من الحافظة")
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = captureText.isNotBlank(),
+                    onClick = {
+                        val (d2, posted) = data.postChatMessage(room, muse, captureText.trim())
+                        update(d2)
+                        captureFor = null
+                        captureText = ""
+                        runEngine(posted.id, "رد Muse @${muse.username}")
+                    }
+                ) { Text("نشر في الغرفة") }
+            },
+            dismissButton = { TextButton(onClick = { captureFor = null }) { Text("إلغاء") } }
+        )
+    }
+}
+
+// ---------- لوحة المحرك والمطور ----------
+
+@Composable
+internal fun EngineScreen(
+    data: AppData,
+    update: (AppData) -> Unit,
+    showNotice: (String) -> Unit,
+    goHosted: () -> Unit
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var portText by remember { mutableStateOf(data.settings.localApiPort.toString()) }
+    val todayStart = System.currentTimeMillis() - 24 * 3600 * 1000L
+    val msgsToday = data.chatMsgs.count { it.createdAt >= todayStart }
+    val errors = data.bots.sumOf { it.errorCount }
+    val tokens = data.bots.sumOf { it.totalTokens }
+    val avgLatency = data.bots.filter { it.msgCount > 0 }
+        .map { it.totalLatencyMs / it.msgCount }.average().toLong()
+
+    LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+        item {
+            SectionTitle("لوحة محرك البوتات ⚙️")
+            Text(
+                "محرك خاص بنا مستقل عن تيليجرام: بوتات وغرف شات وBot API محلي. نماذج API وWebhook تتفاعل تلقائيًا؛ Muse بيدك من جلسته.",
+                fontSize = 14.sp
+            )
+            Gap(8)
+            Row(modifier = Modifier.fillMaxWidth()) {
+                StatCard("بوتات نشطة", "${data.bots.count { it.enabled }}/${data.bots.size}", Modifier.weight(1f))
+                StatCard("غرف", data.chatRooms.size.toString(), Modifier.weight(1f))
+                StatCard("رسائل اليوم", msgsToday.toString(), Modifier.weight(1f))
+            }
+            Row(modifier = Modifier.fillMaxWidth()) {
+                StatCard("tokens كلية", tokens.toString(), Modifier.weight(1f))
+                StatCard("متوسط رد ms", avgLatency.toString(), Modifier.weight(1f))
+                StatCard("أخطاء", errors.toString(), Modifier.weight(1f))
+            }
+            Gap(8)
+            Button(
+                onClick = {
+                    EngineControl.stopAll()
+                    update(data.copy(typingBots = emptyList())
+                        .logEngine("ضغط عبد زر إيقاف الكل."))
+                    showNotice("أُوقف كل تشغيل تلقائي فورًا.")
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("⏹ إيقاف الكل فورًا (Kill Switch)") }
+            Gap(10)
+            SectionTitle("حماية الحلقات والميزانية")
+            Text("حد الأدوار لكل تشغيل: ${data.settings.engineMaxTurns}", fontSize = 14.sp)
+            ChipRow(listOf("3", "6", "10", "20"), data.settings.engineMaxTurns.toString()) {
+                update(data.copy(settings = data.settings.copy(engineMaxTurns = it.toInt())))
+            }
+            Text("ميزانية tokens تقريبية لكل تشغيل: ${data.settings.engineTokenBudget}", fontSize = 14.sp)
+            ChipRow(listOf("5000", "20000", "50000", "100000"), data.settings.engineTokenBudget.toString()) {
+                update(data.copy(settings = data.settings.copy(engineTokenBudget = it.toInt())))
+            }
+            Text("تهدئة بين الردود: ${data.settings.engineCooldownSec} ثانية", fontSize = 14.sp)
+            ChipRow(listOf("0", "2", "5", "10"), data.settings.engineCooldownSec.toString()) {
+                update(data.copy(settings = data.settings.copy(engineCooldownSec = it.toInt())))
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("اعتماد عبد قبل كل تشغيل تلقائي", modifier = Modifier.weight(1f), fontSize = 14.sp)
+                Switch(
+                    checked = data.settings.engineRequireApproval,
+                    onCheckedChange = {
+                        update(data.copy(settings = data.settings.copy(engineRequireApproval = it)))
+                    }
+                )
+            }
+            if (data.pendingRuns.isNotEmpty()) {
+                Gap(6)
+                Text("تشغيلات بانتظار اعتمادك", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                data.pendingRuns.forEach { pending ->
+                    val room = data.chatRoomById(pending.roomId)
+                    Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text("غرفة «${room?.name ?: "?"}»: ${pending.summary}", fontSize = 13.sp)
+                            SmallButtons(
+                                "✅ اعتماد وتشغيل" to {
+                                    update(data.copy(pendingRuns = data.pendingRuns.filter { it.id != pending.id }))
+                                    scope.launch(Dispatchers.IO) {
+                                        EngineRunner.runRoom(ctx, pending.roomId, pending.triggerMessageId)
+                                    }
+                                },
+                                "رفض" to {
+                                    update(data.copy(pendingRuns = data.pendingRuns.filter { it.id != pending.id }))
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+            Gap(10)
+            SectionTitle("Bot API المحلي للمطور")
+            Text(
+                "خادم داخل هاتفك بأسلوب تيليجرام: أي برنامج أو وكيل يدخل كبوت بتوكنه الداخلي دون تيليجرام. الربط localhost افتراضيًا؛ LAN يفتحه لأجهزة شبكتك فلا تفعّله إلا بثقة.",
+                fontSize = 13.sp
+            )
+            Text(
+                "الحالة: ${if (LocalApiState.running) "يعمل على ${LocalApiState.address} ✅" else "متوقف"}" +
+                    if (LocalApiState.lastError.isNotBlank()) "\n${LocalApiState.lastError}" else "",
+                fontSize = 13.sp, fontWeight = FontWeight.Bold
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(modifier = Modifier.weight(1f)) {
+                    Field("المنفذ", portText, { portText = it.filter { c -> c.isDigit() } })
+                }
+                HGap(8)
+                Column {
+                    Text("LAN", fontSize = 12.sp)
+                    Switch(
+                        checked = data.settings.localApiLan,
+                        onCheckedChange = {
+                            update(data.copy(settings = data.settings.copy(localApiLan = it)))
+                            if (it) showNotice("تحذير: LAN يعني أن أجهزة شبكتك تستطيع محاولة الاتصال. التوكن ما زال مطلوبًا، لكن أوقفه عند الانتهاء.")
+                        }
+                    )
+                }
+            }
+            SmallButtons(
+                "▶ تشغيل الخادم المحلي" to {
+                    val port = portText.toIntOrNull()?.coerceIn(1024, 65535) ?: 8787
+                    update(data.copy(settings = data.settings.copy(localApiPort = port)))
+                    BotApiService.start(ctx)
+                    showNotice("بدأ خادم Bot API المحلي على المنفذ $port. جرّب أمثلة curl بالأسفل من Termux.")
+                },
+                "⏹ إيقاف الخادم" to {
+                    BotApiService.stop(ctx)
+                    showNotice("أُوقف خادم Bot API المحلي.")
+                },
+                "☁️ المحرك المستضاف" to { goHosted() }
+            )
+            Gap(6)
+            val exampleBot = data.bots.firstOrNull()
+            val exampleRoom = data.chatRooms.firstOrNull()
+            val curl = """
+# من Termux على نفس الهاتف (استبدل TOKEN بتوكن بوتك الداخلي):
+curl http://127.0.0.1:${data.settings.localApiPort}/botTOKEN/getMe
+curl "http://127.0.0.1:${data.settings.localApiPort}/botTOKEN/getUpdates?offset=0"
+curl -X POST http://127.0.0.1:${data.settings.localApiPort}/botTOKEN/sendMessage \
+  -H 'Content-Type: application/json' \
+  -d '{"chat_id":${exampleRoom?.chatId ?: 1001},"text":"مرحبًا من وكيل خارجي @${exampleBot?.username ?: "bot"}"}'
+# تأكيد الاستلام: مرر offset = آخر update_id + 1 في getUpdates التالية.
+            """.trimIndent()
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Text(curl, fontSize = 12.sp)
+                    Gap(6)
+                    OutlinedButton(onClick = { copyText(ctx, "curl examples", curl) }) {
+                        Text("نسخ أمثلة curl/Termux")
+                    }
+                }
+            }
+            Gap(10)
+            SectionTitle("سجل المحرك")
+            if (data.engineLogs.isEmpty()) EmptyHint("لا أحداث بعد. أنشئ بوتات وغرفة وجرّب منشن.")
+        }
+        items(data.engineLogs.reversed().take(60)) { log ->
+            Text(
+                "${if (log.isError) "⚠️" else "•"} ${fmtDate(log.createdAt)} — ${log.text}",
+                fontSize = 12.sp,
+                color = if (log.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.padding(vertical = 2.dp)
+            )
+        }
+    }
+}
+
+// ---------- المحرك المستضاف Cloudflare ----------
+
+@Composable
+internal fun HostedScreen(
+    data: AppData,
+    update: (AppData) -> Unit,
+    showNotice: (String) -> Unit
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var url by remember { mutableStateOf(data.settings.hostedUrl) }
+    var adminToken by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var rooms by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var selectedRoom by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var roomName by remember { mutableStateOf("") }
+    var messages by remember { mutableStateOf<List<String>>(emptyList()) }
+    var input by remember { mutableStateOf("") }
+
+    fun token(): String = adminToken.ifBlank { SecureStore.secret(ctx, "hosted-admin") }
+    fun runAsync(block: () -> String, after: () -> Unit = {}) {
+        if (url.isBlank()) {
+            showNotice("أدخل رابط المحرك المستضاف أولًا، مثل https://abd-bot-engine.حسابك.workers.dev")
+            return
+        }
+        busy = true
+        scope.launch(Dispatchers.IO) {
+            val result = try {
+                block()
+            } catch (e: Exception) {
+                "خطأ: ${e.message}"
+            }
+            withContext(Dispatchers.Main) {
+                busy = false
+                showNotice(result)
+                after()
+            }
+        }
+    }
+    fun refreshRooms() {
+        scope.launch(Dispatchers.IO) {
+            try {
+                val list = HostedClient.listRooms(url, token())
+                withContext(Dispatchers.Main) { rooms = list }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) { showNotice("تعذر جلب الغرف: ${e.message}") }
+            }
+        }
+    }
+    fun refreshMessages() {
+        val room = selectedRoom ?: return
+        scope.launch(Dispatchers.IO) {
+            try {
+                val list = HostedClient.messages(url, token(), room.first)
+                withContext(Dispatchers.Main) { messages = list }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) { showNotice("تعذر جلب الرسائل: ${e.message}") }
+            }
+        }
+    }
+
+    LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+        item {
+            SectionTitle("المحرك المستضاف ☁️")
+            Text(
+                "نفس محرك البوتات لكن على Cloudflare Workers + Durable Objects: غرفة لكل Durable Object مع WebSocket، لا ينام، وحدوده المجانية واسعة (100 ألف طلب/يوم تقريبًا). حد CPU المجاني 10ms لكل استدعاء؛ عند كثافة معالجة قد تحتاج ترقية 5 دولارات. البدائل: Render ينام بعد 15 دقيقة، وSupabase يوقف المشروع بعد أسبوع خمول.",
+                fontSize = 13.sp
+            )
+            Gap(6)
+            Text(
+                "النشر يحتاج حساب Cloudflare خاصًا بك وموافقتك على التسجيل — لا ننشئ حسابًا ولا نطلب توكن في المحادثة. كود الخادم جاهز في مجلد server/ بالمستودع مع تعليمات عربية خطوة بخطوة؛ بعد النشر الصق الرابط هنا.",
+                fontSize = 13.sp
+            )
+            Gap(8)
+            Text("وضع العمل", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            ChipRow(listOf("محلي", "مستضاف"), data.settings.hostedMode) { mode ->
+                update(data.copy(settings = data.settings.copy(hostedMode = mode)))
+            }
+            Field("رابط المحرك المستضاف https://…workers.dev", url, { url = it })
+            Field(
+                if (SecureStore.hasSecret(ctx, "hosted-admin"))
+                    "توكن الإدارة (اتركه فارغًا للإبقاء على المحفوظ المشفر)"
+                else "توكن الإدارة ADMIN_TOKEN — داخل التطبيق فقط",
+                adminToken, { adminToken = it }
+            )
+            SmallButtons(
+                "💾 حفظ الرابط والتوكن" to {
+                    if (adminToken.isNotBlank()) SecureStore.saveSecret(ctx, "hosted-admin", adminToken)
+                    update(data.copy(settings = data.settings.copy(hostedUrl = url.trim())))
+                    showNotice("حُفظ الرابط، والتوكن مشفرًا داخل الهاتف فقط.")
+                },
+                "🩺 اختبار /health" to { runAsync({ HostedClient.health(url) }) },
+                "🔄 جلب الغرف" to { refreshRooms() }
+            )
+            if (busy) Text("جارٍ الاتصال…", fontSize = 13.sp)
+            Gap(10)
+            SectionTitle("غرف المستضاف")
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(modifier = Modifier.weight(1f)) {
+                    Field("اسم غرفة مستضافة جديدة", roomName, { roomName = it })
+                }
+                HGap(8)
+                Button(
+                    enabled = roomName.isNotBlank() && !busy,
+                    onClick = {
+                        runAsync({
+                            val created = HostedClient.createRoom(url, token(), roomName.trim(), "")
+                            selectedRoom = created
+                            "أُنشئت غرفة «${created.second}» على المستضاف ✅"
+                        }, after = { refreshRooms(); refreshMessages() })
+                    }
+                ) { Text("إنشاء") }
+            }
+            if (rooms.isEmpty()) {
+                EmptyHint("لا غرف معروضة بعد. احفظ الرابط والتوكن ثم اضغط «جلب الغرف»، أو أنشئ غرفة جديدة.")
+            }
+        }
+        items(rooms) { room ->
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                    .clickable {
+                        selectedRoom = room
+                        refreshMessages()
+                    },
+                colors = CardDefaults.cardColors(
+                    containerColor = if (selectedRoom?.first == room.first)
+                        MaterialTheme.colorScheme.primaryContainer
+                    else MaterialTheme.colorScheme.surfaceVariant
+                )
+            ) {
+                Text("☁️ ${room.second}  (${room.first})", modifier = Modifier.padding(12.dp), fontSize = 14.sp)
+            }
+        }
+        item {
+            selectedRoom?.let { room ->
+                Gap(8)
+                SectionTitle("رسائل «${room.second}»")
+                SmallButtons("🔄 تحديث الرسائل" to { refreshMessages() })
+                if (messages.isEmpty()) EmptyHint("لا رسائل بعد في هذه الغرفة المستضافة.")
+                messages.forEach { line ->
+                    Card(modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+                        Text(line, fontSize = 14.sp, modifier = Modifier.padding(12.dp))
+                    }
+                }
+                Gap(6)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        Field("رسالة إلى الغرفة المستضافة…", input, { input = it }, singleLine = false)
+                    }
+                    HGap(8)
+                    Button(
+                        enabled = input.isNotBlank() && !busy,
+                        onClick = {
+                            val text = input
+                            input = ""
+                            runAsync(
+                                { HostedClient.send(url, token(), room.first, text) },
+                                after = { refreshMessages() }
+                            )
+                        }
+                    ) { Text("إرسال") }
+                }
+            }
+        }
+    }
+}

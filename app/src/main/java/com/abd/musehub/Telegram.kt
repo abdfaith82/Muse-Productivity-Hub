@@ -67,6 +67,25 @@ internal object SecureStore {
         return String(cipher.doFinal(ct), Charsets.UTF_8)
     }
 
+    // أسرار عامة مشفرة: مفاتيح API البوتات، سر Webhook، توكن المحرك المستضاف
+    fun saveSecret(ctx: Context, name: String, value: String) {
+        if (value.isBlank()) {
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove("secret:$name").apply()
+        } else {
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putString("secret:$name", encrypt(value.trim())).apply()
+        }
+    }
+
+    fun secret(ctx: Context, name: String): String = try {
+        val stored = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("secret:$name", "") ?: ""
+        if (stored.isBlank()) "" else decrypt(stored)
+    } catch (e: Exception) {
+        ""
+    }
+
+    fun hasSecret(ctx: Context, name: String): Boolean = secret(ctx, name).isNotBlank()
+
     fun saveToken(ctx: Context, token: String) {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString("token", encrypt(token.trim())).apply()

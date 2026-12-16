@@ -75,7 +75,7 @@ import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 
-internal enum class Screen { DASHBOARD, BOT, ACCOUNTS, TASKS, ROOMS, MORE, RELAY, TELEGRAM, TEMPLATES, RESULTS, MEDIA, SETTINGS, BROWSER }
+internal enum class Screen { DASHBOARD, BOT, ACCOUNTS, TASKS, ROOMS, MORE, RELAY, TELEGRAM, TEMPLATES, RESULTS, MEDIA, SETTINGS, BROWSER, CHATROOMS, BOTS, ENGINE, HOSTED }
 
 internal fun multiProfileSupported(): Boolean = try {
     WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
@@ -231,15 +231,15 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                             NavigationBar {
                                 val items = listOf(
                                     Screen.DASHBOARD to "اللوحة",
-                                    Screen.BOT to "البوت",
+                                    Screen.CHATROOMS to "الغرف",
+                                    Screen.BOTS to "البوتات",
                                     Screen.ACCOUNTS to "الحسابات",
-                                    Screen.ROOMS to "الغرف",
                                     Screen.MORE to "المزيد"
                                 )
                                 items.forEach { (s, label) ->
                                     NavigationBarItem(
                                         selected = screen == s ||
-                                            (s == Screen.MORE && screen in listOf(Screen.TASKS, Screen.RELAY, Screen.TELEGRAM, Screen.TEMPLATES, Screen.RESULTS, Screen.MEDIA, Screen.SETTINGS)),
+                                            (s == Screen.MORE && screen in listOf(Screen.BOT, Screen.ROOMS, Screen.TASKS, Screen.RELAY, Screen.TELEGRAM, Screen.TEMPLATES, Screen.RESULTS, Screen.MEDIA, Screen.SETTINGS, Screen.ENGINE, Screen.HOSTED)),
                                         onClick = { screen = s },
                                         icon = { Text(label.take(1), fontWeight = FontWeight.Bold) },
                                         label = { Text(label, fontSize = 12.sp) }
@@ -255,6 +255,28 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                     update = { update(it) },
                                     go = { screen = it },
                                     openAccount = { openAccount(it) }
+                                )
+                                Screen.CHATROOMS -> ChatRoomsScreen(
+                                    data = data,
+                                    update = { update(it) },
+                                    openAccount = { openAccount(it) },
+                                    showNotice = { notice = it }
+                                )
+                                Screen.BOTS -> BotsScreen(
+                                    data = data,
+                                    update = { update(it) },
+                                    showNotice = { notice = it }
+                                )
+                                Screen.ENGINE -> EngineScreen(
+                                    data = data,
+                                    update = { update(it) },
+                                    showNotice = { notice = it },
+                                    goHosted = { screen = Screen.HOSTED }
+                                )
+                                Screen.HOSTED -> HostedScreen(
+                                    data = data,
+                                    update = { update(it) },
+                                    showNotice = { notice = it }
                                 )
                                 Screen.BOT -> BotScreen(
                                     data = data,
@@ -355,6 +377,10 @@ private fun MoreScreen(go: (Screen) -> Unit) {
     LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         item { SectionTitle("المزيد") }
         val entries = listOf(
+            Screen.ENGINE to ("لوحة محرك البوتات" to "حماية حلقات، Bot API محلي، سجل المحرك وإيقاف الكل"),
+            Screen.HOSTED to ("المحرك المستضاف" to "نفس المحرك على Cloudflare: غرف لا تنام وBot API عبر الإنترنت"),
+            Screen.BOT to ("البوت المنسق" to "أوامر محلية تربط حسابات Muse بسلسلة تراسل"),
+            Screen.ROOMS to ("غرف العمل القديمة" to "غرف أدوار وقائمة إرسال يدوية لحسابات Muse"),
             Screen.RELAY to ("التراسل والتفاعل" to "ناقل رسائل بين الحسابات وحزم سياق وخط زمني للفريق"),
             Screen.TELEGRAM to ("جسر تيليجرام" to "بوتك الرسمي غرفة تحكم: أوامر وتنبيهات وأزرار"),
             Screen.TASKS to ("المهام والمهمات" to "أولويات ومواعيد وقوائم تحقق واعتماديات"),

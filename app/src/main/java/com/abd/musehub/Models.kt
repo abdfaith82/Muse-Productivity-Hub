@@ -128,7 +128,15 @@ internal data class Settings(
     val pinHash: String = "",
     val stuckHours: Int = 24,
     val autoHandoff: Boolean = true,
-    val localAlerts: Boolean = true
+    val localAlerts: Boolean = true,
+    val engineMaxTurns: Int = 6,
+    val engineTokenBudget: Int = 20000,
+    val engineCooldownSec: Int = 2,
+    val engineRequireApproval: Boolean = false,
+    val hostedUrl: String = "",
+    val hostedMode: String = "محلي",
+    val localApiPort: Int = 8787,
+    val localApiLan: Boolean = false
 )
 
 internal data class AppData(
@@ -141,8 +149,135 @@ internal data class AppData(
     val mergeNote: String = "",
     val settings: Settings = Settings(),
     val messages: List<RelayMessage> = emptyList(),
-    val botLog: List<BotEntry> = emptyList()
+    val botLog: List<BotEntry> = emptyList(),
+    val bots: List<BotDef> = emptyList(),
+    val chatRooms: List<ChatRoomDef> = emptyList(),
+    val chatMsgs: List<ChatMsg> = emptyList(),
+    val botUpdates: List<BotUpdate> = emptyList(),
+    val pendingRuns: List<PendingRun> = emptyList(),
+    val engineLogs: List<EngineLog> = emptyList(),
+    val typingBots: List<String> = emptyList(),
+    val nextUpdateId: Long = 1L,
+    val nextChatId: Long = 1001L
 )
+
+
+// ---------- محرك بوتات عبد: غرف شات وبوتات نماذج ----------
+internal data class BotDef(
+    val id: String,
+    val name: String,
+    val username: String,
+    val role: String = "منفذ",
+    val description: String = "",
+    val colorHex: String = "#0E7C66",
+    val icon: String = "🤖",
+    val kind: String = "api", // muse/api/webhook/local/human
+    val accountId: String = "",
+    val provider: String = "openai", // openai/gemini/anthropic (openai = متوافق مع OpenAI)
+    val baseUrl: String = "https://api.openai.com/v1",
+    val model: String = "",
+    val systemPrompt: String = "",
+    val temperature: Double = 0.7,
+    val maxTokens: Int = 1200,
+    val webhookUrl: String = "",
+    val localReply: String = "",
+    val commands: String = "/help - مساعدة\n/status - الحالة",
+    val tokenHash: String = "",
+    val enabled: Boolean = true,
+    val autoReply: Boolean = true,
+    val canTrigger: String = "", // usernames مفصولة بفواصل، فارغ = الكل
+    val updateOffset: Long = 0L,
+    val createdAt: Long = System.currentTimeMillis(),
+    val msgCount: Int = 0,
+    val totalTokens: Long = 0L,
+    val totalLatencyMs: Long = 0L,
+    val errorCount: Int = 0,
+    val lastError: String = ""
+)
+
+internal data class ChatRoomDef(
+    val id: String,
+    val chatId: Long,
+    val name: String,
+    val topic: String = "",
+    val memberBotIds: List<String> = emptyList(),
+    val mode: String = "منشن فقط", // منشن فقط/بث ثم دمج/خط إنتاج/مناظرة/مشرف يلخص
+    val moderatorBotId: String = "",
+    val pinnedMessageId: String = "",
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+internal data class ChatButton(val label: String, val data: String)
+
+internal data class ChatMsg(
+    val id: String,
+    val roomId: String,
+    val fromBotId: String = "", // فارغ = عبد
+    val fromName: String = "عبد",
+    val text: String,
+    val replyToId: String = "",
+    val threadId: String = "",
+    val buttons: List<ChatButton> = emptyList(),
+    val createdAt: Long = System.currentTimeMillis(),
+    val runId: String = "",
+    val tokens: Int = 0,
+    val latencyMs: Long = 0L,
+    val error: String = ""
+)
+
+internal data class BotUpdate(
+    val updateId: Long,
+    val botId: String,
+    val roomId: String,
+    val messageId: String = "",
+    val kind: String = "message", // message/callback_query
+    val text: String = "",
+    val fromName: String = "",
+    val callbackData: String = "",
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+internal data class PendingRun(
+    val id: String,
+    val roomId: String,
+    val triggerMessageId: String,
+    val summary: String = "",
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+internal data class EngineLog(
+    val id: String,
+    val text: String,
+    val isError: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+internal val BOT_KINDS = listOf("api", "muse", "webhook", "local", "human")
+internal fun botKindAr(kind: String): String = when (kind) {
+    "api" -> "نموذج API تلقائي"
+    "muse" -> "حساب Muse"
+    "webhook" -> "وكيل Webhook"
+    "local" -> "بوت محلي/قواعد"
+    "human" -> "إنسان"
+    else -> kind
+}
+internal val ROOM_MODES = listOf("منشن فقط", "بث ثم دمج", "خط إنتاج", "مناظرة", "مشرف يلخص")
+internal val PROVIDER_PRESETS = listOf(
+    Triple("OpenAI", "openai", "https://api.openai.com/v1"),
+    Triple("Groq", "openai", "https://api.groq.com/openai/v1"),
+    Triple("OpenRouter", "openai", "https://openrouter.ai/api/v1"),
+    Triple("DeepSeek", "openai", "https://api.deepseek.com/v1"),
+    Triple("Qwen", "openai", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+    Triple("xAI Grok", "openai", "https://api.x.ai/v1"),
+    Triple("Gemini", "gemini", "https://generativelanguage.googleapis.com/v1beta"),
+    Triple("Anthropic Claude", "anthropic", "https://api.anthropic.com/v1"),
+    Triple("مخصص متوافق OpenAI", "openai", "")
+)
+
+internal fun sha256Raw(text: String): String {
+    val bytes = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+    return bytes.joinToString("") { "%02x".format(it) }
+}
 
 internal val ROLES = listOf("مخطط", "باحث", "منفذ", "مراجع", "وسائط", "مخصص")
 internal val ACCOUNT_STATUSES = listOf("جاهز", "مشغول", "يحتاج تسجيل دخول", "موقوف مؤقتًا")
@@ -259,7 +394,7 @@ internal object Store {
 
     private fun toJson(d: AppData, includePin: Boolean = true): JSONObject {
         val o = JSONObject()
-        o.put("version", 2)
+        o.put("version", 3)
         o.put("note", "بيانات وصفية فقط — لا كوكيز ولا جلسات ولا كلمات مرور")
         o.put("accounts", JSONArray().apply {
             d.accounts.forEach { a ->
@@ -343,6 +478,77 @@ internal object Store {
                 })
             }
         })
+        o.put("bots", JSONArray().apply {
+            d.bots.forEach { b ->
+                put(JSONObject().apply {
+                    put("id", b.id); put("name", b.name); put("username", b.username)
+                    put("role", b.role); put("description", b.description); put("colorHex", b.colorHex)
+                    put("icon", b.icon); put("kind", b.kind); put("accountId", b.accountId)
+                    put("provider", b.provider); put("baseUrl", b.baseUrl); put("model", b.model)
+                    put("systemPrompt", b.systemPrompt); put("temperature", b.temperature)
+                    put("maxTokens", b.maxTokens); put("webhookUrl", b.webhookUrl)
+                    put("localReply", b.localReply); put("commands", b.commands)
+                    if (includePin) put("tokenHash", b.tokenHash)
+                    put("enabled", b.enabled); put("autoReply", b.autoReply)
+                    put("canTrigger", b.canTrigger); put("updateOffset", b.updateOffset)
+                    put("createdAt", b.createdAt); put("msgCount", b.msgCount)
+                    put("totalTokens", b.totalTokens); put("totalLatencyMs", b.totalLatencyMs)
+                    put("errorCount", b.errorCount); put("lastError", b.lastError)
+                })
+            }
+        })
+        o.put("chatRooms", JSONArray().apply {
+            d.chatRooms.forEach { r ->
+                put(JSONObject().apply {
+                    put("id", r.id); put("chatId", r.chatId); put("name", r.name)
+                    put("topic", r.topic); put("memberBotIds", JSONArray(r.memberBotIds))
+                    put("mode", r.mode); put("moderatorBotId", r.moderatorBotId)
+                    put("pinnedMessageId", r.pinnedMessageId); put("createdAt", r.createdAt)
+                })
+            }
+        })
+        o.put("chatMsgs", JSONArray().apply {
+            d.chatMsgs.takeLast(3000).forEach { m ->
+                put(JSONObject().apply {
+                    put("id", m.id); put("roomId", m.roomId); put("fromBotId", m.fromBotId)
+                    put("fromName", m.fromName); put("text", m.text); put("replyToId", m.replyToId)
+                    put("threadId", m.threadId); put("createdAt", m.createdAt); put("runId", m.runId)
+                    put("tokens", m.tokens); put("latencyMs", m.latencyMs); put("error", m.error)
+                    put("buttons", JSONArray().apply {
+                        m.buttons.forEach { btn -> put(JSONObject().apply { put("label", btn.label); put("data", btn.data) }) }
+                    })
+                })
+            }
+        })
+        o.put("botUpdates", JSONArray().apply {
+            d.botUpdates.takeLast(2000).forEach { u ->
+                put(JSONObject().apply {
+                    put("updateId", u.updateId); put("botId", u.botId); put("roomId", u.roomId)
+                    put("messageId", u.messageId); put("kind", u.kind); put("text", u.text)
+                    put("fromName", u.fromName); put("callbackData", u.callbackData)
+                    put("createdAt", u.createdAt)
+                })
+            }
+        })
+        o.put("pendingRuns", JSONArray().apply {
+            d.pendingRuns.forEach { r ->
+                put(JSONObject().apply {
+                    put("id", r.id); put("roomId", r.roomId)
+                    put("triggerMessageId", r.triggerMessageId); put("summary", r.summary)
+                    put("createdAt", r.createdAt)
+                })
+            }
+        })
+        o.put("engineLogs", JSONArray().apply {
+            d.engineLogs.takeLast(300).forEach { l ->
+                put(JSONObject().apply {
+                    put("id", l.id); put("text", l.text); put("isError", l.isError)
+                    put("createdAt", l.createdAt)
+                })
+            }
+        })
+        o.put("nextUpdateId", d.nextUpdateId)
+        o.put("nextChatId", d.nextChatId)
         o.put("mergeNote", d.mergeNote)
         o.put("settings", JSONObject().apply {
             put("darkMode", d.settings.darkMode?.toString() ?: "system")
@@ -351,6 +557,14 @@ internal object Store {
             put("stuckHours", d.settings.stuckHours)
             put("autoHandoff", d.settings.autoHandoff)
             put("localAlerts", d.settings.localAlerts)
+            put("engineMaxTurns", d.settings.engineMaxTurns)
+            put("engineTokenBudget", d.settings.engineTokenBudget)
+            put("engineCooldownSec", d.settings.engineCooldownSec)
+            put("engineRequireApproval", d.settings.engineRequireApproval)
+            put("hostedUrl", d.settings.hostedUrl)
+            put("hostedMode", d.settings.hostedMode)
+            put("localApiPort", d.settings.localApiPort)
+            put("localApiLan", d.settings.localApiLan)
             if (includePin) put("pinHash", d.settings.pinHash)
         })
         return o
@@ -467,13 +681,114 @@ internal object Store {
             pinHash = so.optString("pinHash", ""),
             stuckHours = so.optInt("stuckHours", 24).coerceIn(1, 720),
             autoHandoff = so.optBoolean("autoHandoff", true),
-            localAlerts = so.optBoolean("localAlerts", true)
+            localAlerts = so.optBoolean("localAlerts", true),
+            engineMaxTurns = so.optInt("engineMaxTurns", 6).coerceIn(1, 50),
+            engineTokenBudget = so.optInt("engineTokenBudget", 20000).coerceIn(500, 500000),
+            engineCooldownSec = so.optInt("engineCooldownSec", 2).coerceIn(0, 60),
+            engineRequireApproval = so.optBoolean("engineRequireApproval", false),
+            hostedUrl = so.optString("hostedUrl"),
+            hostedMode = so.optString("hostedMode", "محلي"),
+            localApiPort = so.optInt("localApiPort", 8787).coerceIn(1024, 65535),
+            localApiLan = so.optBoolean("localApiLan", false)
         )
+
+        val bots = mutableListOf<BotDef>()
+        val bta = arr("bots")
+        for (i in 0 until bta.length()) {
+            val b = bta.getJSONObject(i)
+            bots += BotDef(
+                id = b.optString("id", newId()), name = b.optString("name"),
+                username = b.optString("username"), role = b.optString("role", "منفذ"),
+                description = b.optString("description"), colorHex = b.optString("colorHex", "#0E7C66"),
+                icon = b.optString("icon", "🤖"), kind = b.optString("kind", "api"),
+                accountId = b.optString("accountId"), provider = b.optString("provider", "openai"),
+                baseUrl = b.optString("baseUrl", "https://api.openai.com/v1"),
+                model = b.optString("model"), systemPrompt = b.optString("systemPrompt"),
+                temperature = b.optDouble("temperature", 0.7), maxTokens = b.optInt("maxTokens", 1200),
+                webhookUrl = b.optString("webhookUrl"), localReply = b.optString("localReply"),
+                commands = b.optString("commands"), tokenHash = b.optString("tokenHash"),
+                enabled = b.optBoolean("enabled", true), autoReply = b.optBoolean("autoReply", true),
+                canTrigger = b.optString("canTrigger"), updateOffset = b.optLong("updateOffset", 0L),
+                createdAt = b.optLong("createdAt", 0L), msgCount = b.optInt("msgCount", 0),
+                totalTokens = b.optLong("totalTokens", 0L), totalLatencyMs = b.optLong("totalLatencyMs", 0L),
+                errorCount = b.optInt("errorCount", 0), lastError = b.optString("lastError")
+            )
+        }
+        val chatRooms = mutableListOf<ChatRoomDef>()
+        val cra = arr("chatRooms")
+        for (i in 0 until cra.length()) {
+            val r = cra.getJSONObject(i)
+            val members = mutableListOf<String>()
+            val mma = r.optJSONArray("memberBotIds") ?: JSONArray()
+            for (j in 0 until mma.length()) members += mma.optString(j)
+            chatRooms += ChatRoomDef(
+                id = r.optString("id", newId()), chatId = r.optLong("chatId", 1001L + i),
+                name = r.optString("name"), topic = r.optString("topic"),
+                memberBotIds = members, mode = r.optString("mode", "منشن فقط"),
+                moderatorBotId = r.optString("moderatorBotId"),
+                pinnedMessageId = r.optString("pinnedMessageId"), createdAt = r.optLong("createdAt", 0L)
+            )
+        }
+        val chatMsgs = mutableListOf<ChatMsg>()
+        val cma = arr("chatMsgs")
+        for (i in 0 until cma.length()) {
+            val m = cma.getJSONObject(i)
+            val btns = mutableListOf<ChatButton>()
+            val bna = m.optJSONArray("buttons") ?: JSONArray()
+            for (j in 0 until bna.length()) {
+                val btn = bna.getJSONObject(j)
+                btns += ChatButton(btn.optString("label"), btn.optString("data"))
+            }
+            chatMsgs += ChatMsg(
+                id = m.optString("id", newId()), roomId = m.optString("roomId"),
+                fromBotId = m.optString("fromBotId"), fromName = m.optString("fromName", "عبد"),
+                text = m.optString("text"), replyToId = m.optString("replyToId"),
+                threadId = m.optString("threadId"), buttons = btns,
+                createdAt = m.optLong("createdAt", 0L), runId = m.optString("runId"),
+                tokens = m.optInt("tokens", 0), latencyMs = m.optLong("latencyMs", 0L),
+                error = m.optString("error")
+            )
+        }
+        val botUpdates = mutableListOf<BotUpdate>()
+        val bua = arr("botUpdates")
+        for (i in 0 until bua.length()) {
+            val u = bua.getJSONObject(i)
+            botUpdates += BotUpdate(
+                updateId = u.optLong("updateId", 0L), botId = u.optString("botId"),
+                roomId = u.optString("roomId"), messageId = u.optString("messageId"),
+                kind = u.optString("kind", "message"), text = u.optString("text"),
+                fromName = u.optString("fromName"), callbackData = u.optString("callbackData"),
+                createdAt = u.optLong("createdAt", 0L)
+            )
+        }
+        val pendingRuns = mutableListOf<PendingRun>()
+        val pra = arr("pendingRuns")
+        for (i in 0 until pra.length()) {
+            val r = pra.getJSONObject(i)
+            pendingRuns += PendingRun(
+                id = r.optString("id", newId()), roomId = r.optString("roomId"),
+                triggerMessageId = r.optString("triggerMessageId"), summary = r.optString("summary"),
+                createdAt = r.optLong("createdAt", 0L)
+            )
+        }
+        val engineLogs = mutableListOf<EngineLog>()
+        val ela = arr("engineLogs")
+        for (i in 0 until ela.length()) {
+            val l = ela.getJSONObject(i)
+            engineLogs += EngineLog(
+                id = l.optString("id", newId()), text = l.optString("text"),
+                isError = l.optBoolean("isError", false), createdAt = l.optLong("createdAt", 0L)
+            )
+        }
         return AppData(
             accounts = accounts, tasks = tasks, rooms = rooms, queue = queue,
             templates = if (templates.isEmpty()) builtinTemplates() else templates,
             results = results, mergeNote = o.optString("mergeNote"), settings = settings,
-            messages = messages, botLog = botLog
+            messages = messages, botLog = botLog, bots = bots, chatRooms = chatRooms,
+            chatMsgs = chatMsgs, botUpdates = botUpdates, pendingRuns = pendingRuns,
+            engineLogs = engineLogs,
+            nextUpdateId = o.optLong("nextUpdateId", (botUpdates.maxOfOrNull { it.updateId } ?: 0L) + 1),
+            nextChatId = o.optLong("nextChatId", (chatRooms.maxOfOrNull { it.chatId } ?: 1000L) + 1)
         )
     }
 }
