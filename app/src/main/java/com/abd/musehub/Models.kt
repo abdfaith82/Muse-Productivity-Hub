@@ -159,7 +159,8 @@ internal data class AppData(
     val typingBots: List<String> = emptyList(),
     val nextUpdateId: Long = 1L,
     val nextChatId: Long = 1001L,
-    val hostedLinks: List<HostedBotLink> = emptyList()
+    val hostedLinks: List<HostedBotLink> = emptyList(),
+    val customReadyTemplates: List<ReadyTemplate> = emptyList()
 )
 
 /** ربط بوت محلي ببوت مستضاف على Cloudflare. توكن البوت المستضاف في SecureStore فقط، لا هنا. */
@@ -168,6 +169,35 @@ internal data class HostedBotLink(
     val hostedBotId: String,
     val username: String,
     val offset: Long = 0L
+)
+
+// ---------- القوالب الجاهزة (v3.5): فرق وبوتات وغرف ورسائل — بلا أسرار أبدًا ----------
+internal data class TemplateBot(
+    val name: String,
+    val username: String,
+    val role: String = "منفذ",
+    val providerLabel: String = "Gemini",
+    val modelHint: String = "",
+    val systemPrompt: String = "",
+    val privacyMode: Boolean = false,
+    val listenMode: String = "mention", // mention/keywords/summary/auto/silent
+    val listenKeywords: String = "",
+    val icon: String = "🤖",
+    val colorHex: String = "#0E7C66"
+)
+
+internal data class ReadyTemplate(
+    val id: String,
+    val title: String,
+    val category: String = "فريق", // فريق/بوت/غرفة/رسالة
+    val description: String = "",
+    val bots: List<TemplateBot> = emptyList(),
+    val roomName: String = "",
+    val roomMode: String = "منشن فقط",
+    val roomTopic: String = "",
+    val testMessage: String = "",
+    val maxTurns: Int = 6,
+    val builtin: Boolean = false
 )
 
 
@@ -570,6 +600,28 @@ internal object Store {
                 })
             }
         })
+        o.put("customReadyTemplates", JSONArray().apply {
+            d.customReadyTemplates.forEach { t ->
+                put(JSONObject().apply {
+                    put("id", t.id); put("title", t.title); put("category", t.category)
+                    put("description", t.description); put("roomName", t.roomName)
+                    put("roomMode", t.roomMode); put("roomTopic", t.roomTopic)
+                    put("testMessage", t.testMessage); put("maxTurns", t.maxTurns)
+                    put("bots", JSONArray().apply {
+                        t.bots.forEach { b ->
+                            put(JSONObject().apply {
+                                put("name", b.name); put("username", b.username)
+                                put("role", b.role); put("providerLabel", b.providerLabel)
+                                put("modelHint", b.modelHint); put("systemPrompt", b.systemPrompt)
+                                put("privacyMode", b.privacyMode); put("listenMode", b.listenMode)
+                                put("listenKeywords", b.listenKeywords); put("icon", b.icon)
+                                put("colorHex", b.colorHex)
+                            })
+                        }
+                    })
+                })
+            }
+        })
         o.put("nextUpdateId", d.nextUpdateId)
         o.put("nextChatId", d.nextChatId)
         o.put("mergeNote", d.mergeNote)
@@ -815,7 +867,37 @@ internal object Store {
                 username = l.optString("username"), offset = l.optLong("offset", 0L)
             )
         }
+        val customReadyTemplates = mutableListOf<ReadyTemplate>()
+        val rta = arr("customReadyTemplates")
+        for (i in 0 until rta.length()) {
+            val t = rta.getJSONObject(i)
+            val tbots = mutableListOf<TemplateBot>()
+            val tba = t.optJSONArray("bots") ?: JSONArray()
+            for (j in 0 until tba.length()) {
+                val b = tba.getJSONObject(j)
+                tbots += TemplateBot(
+                    name = b.optString("name"), username = b.optString("username"),
+                    role = b.optString("role", "منفذ"),
+                    providerLabel = b.optString("providerLabel", "Gemini"),
+                    modelHint = b.optString("modelHint"),
+                    systemPrompt = b.optString("systemPrompt"),
+                    privacyMode = b.optBoolean("privacyMode", false),
+                    listenMode = b.optString("listenMode", "mention"),
+                    listenKeywords = b.optString("listenKeywords"),
+                    icon = b.optString("icon", "🤖"), colorHex = b.optString("colorHex", "#0E7C66")
+                )
+            }
+            customReadyTemplates += ReadyTemplate(
+                id = t.optString("id", newId()), title = t.optString("title"),
+                category = t.optString("category", "فريق"),
+                description = t.optString("description"), bots = tbots,
+                roomName = t.optString("roomName"), roomMode = t.optString("roomMode", "منشن فقط"),
+                roomTopic = t.optString("roomTopic"), testMessage = t.optString("testMessage"),
+                maxTurns = t.optInt("maxTurns", 6).coerceIn(1, 50), builtin = false
+            )
+        }
         return AppData(
+            customReadyTemplates = customReadyTemplates,
             hostedLinks = hostedLinks,
             accounts = accounts, tasks = tasks, rooms = rooms, queue = queue,
             templates = if (templates.isEmpty()) builtinTemplates() else templates,
