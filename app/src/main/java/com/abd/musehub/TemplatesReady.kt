@@ -40,15 +40,6 @@ import org.json.JSONObject
 // فرق بوتات وبوتات مفردة وغرف ورسائل اختبار بضغطة واحدة.
 // القالب لا يحمل مفتاحًا ولا توكنًا أبدًا؛ المفتاح يُلصق داخل التطبيق فقط.
 
-internal fun listenModeAr(mode: String): String = when (mode) {
-    "mention" -> "رد عند المنشن فقط"
-    "keywords" -> "كلمات مفتاحية وأسئلة"
-    "summary" -> "ملخص عند المناداة"
-    "auto" -> "رد تلقائي كامل"
-    "silent" -> "استماع صامت"
-    else -> mode
-}
-
 internal val TEMPLATE_PROVIDERS = listOf("Gemini", "Groq", "OpenRouter", "OpenAI", "DeepSeek", "Anthropic Claude")
 
 internal fun providerPreset(label: String): Triple<String, String, String> =
