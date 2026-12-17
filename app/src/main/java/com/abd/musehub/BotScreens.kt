@@ -348,13 +348,32 @@ private fun BotFormDialog(
                                 val preset = PROVIDER_PRESETS.first { it.first == label }
                                 provider = preset.second
                                 if (preset.third.isNotBlank()) baseUrl = preset.third
+                                if (model.isBlank() || model in DEFAULT_MODELS.values) {
+                                    model = defaultModelForLabel(label).ifBlank { model }
+                                }
                             }
                             Field("قاعدة URL", baseUrl, { baseUrl = it })
                             Field("اسم النموذج كما عند المزود", model, { model = it })
+                            if (model.isBlank()) {
+                                Text(
+                                    "⚠️ اسم النموذج فارغ — لهذا تعذر رد هذا البوت. الصق المفتاح ثم اضغط «جلب النماذج المتاحة» واختر نموذجًا، أو اكتبه يدويًا.",
+                                    fontSize = 13.sp
+                                )
+                            }
                             Field(
                                 if (initial != null && SecureStore.hasSecret(ctx, "botkey:${initial.id}"))
                                     "مفتاح API (اتركه فارغًا للإبقاء على المحفوظ)" else "مفتاح API — داخل التطبيق فقط",
                                 apiKey, { apiKey = it }
+                            )
+                            FetchModelsButton(
+                                provider = provider, baseUrl = baseUrl,
+                                apiKey = {
+                                    apiKey.ifBlank {
+                                        if (initial != null) SecureStore.secret(ctx, "botkey:${initial.id}") else ""
+                                    }
+                                },
+                                currentModel = model, showNotice = showNotice,
+                                onPick = { model = it }
                             )
                             Field("تعليمات الدور System Prompt", systemPrompt, { systemPrompt = it }, singleLine = false, minLines = 3)
                             Row {
@@ -410,7 +429,13 @@ private fun BotFormDialog(
             }
         },
         confirmButton = {
-            Button(onClick = { onSave(buildBot(), apiKey, webhookSecret) }) { Text("حفظ البوت") }
+            Button(onClick = {
+                if (kind == "api" && model.isBlank()) {
+                    showNotice("اسم النموذج فارغ، ولن يرد البوت بدونه. اضغط «جلب النماذج المتاحة لهذا المفتاح» واختر نموذجًا، أو اكتب اسمه كما عند المزود، ثم احفظ.")
+                } else {
+                    onSave(buildBot(), apiKey, webhookSecret)
+                }
+            }) { Text("حفظ البوت") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
     )
@@ -1149,6 +1174,8 @@ internal fun HostedRoomsPanel(
     var selectedRoom by remember { mutableStateOf<HostedRoom?>(null) }
     var bridgeOn by remember { mutableStateOf(true) }
     var bridgeBusy by remember { mutableStateOf<String?>(null) }
+    // روابط مستضافة ميتة (404): تُوقف عن الاستطلاع ويظهر زر إصلاح بدل تكرار التنبيه
+    var brokenLinks by remember { mutableStateOf<Set<String>>(emptySet()) }
     val dataState = androidx.compose.runtime.rememberUpdatedState(data)
     var roomName by remember { mutableStateOf("") }
     var messages by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -1218,6 +1245,7 @@ internal fun HostedRoomsPanel(
             } catch (e: Exception) { emptyList() }
             for (link in cur.hostedLinks) {
                 if (!bridgeOn || EngineControl.generation != generation) break
+                if (link.localBotId in brokenLinks) continue
                 val localBot = cur.botById(link.localBotId) ?: continue
                 if (!localBot.enabled || !localBot.autoReply) continue
                 val botToken = SecureStore.secret(ctx, "hostedbot:${link.localBotId}")
@@ -1294,9 +1322,18 @@ internal fun HostedRoomsPanel(
                         delay(cur.settings.engineCooldownSec * 1000L)
                     }
                 } catch (e: Exception) {
+                    val dead = e is HostedHttpException && e.code == 404
                     withContext(Dispatchers.Main) {
                         bridgeBusy = null
-                        showNotice("جسر «${localBot.name}»: ${e.message}")
+                        if (dead) {
+                            // مرجع قديم ميت: أوقف استطلاعه واعرض إصلاحًا بضغطة بدل تنبيه خام متكرر
+                            if (localBot.id !in brokenLinks) {
+                                brokenLinks = brokenLinks + localBot.id
+                                showNotice("ربط «${localBot.name}» بالمستضاف لم يعد موجودًا على المحرك، فأوقفت استطلاعه. اضغط «إصلاح الربط» بجانبه في قسم جسر النماذج ليعيد إنشاءه وربطه تلقائيًا.")
+                            }
+                        } else {
+                            showNotice("جسر «${localBot.name}»: ${hostedErrorAr(e)}")
+                        }
                     }
                 }
             }
@@ -1405,9 +1442,80 @@ internal fun HostedRoomsPanel(
                 Column(modifier = Modifier.padding(12.dp)) {
                     Text("${bot.icon} ${bot.name}  @${bot.username}", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     Text(
-                        if (link != null) "مرتبط ببوت مستضاف @${link.username} ✅" else "غير مرتبط بعد",
+                        when {
+                            link == null -> "غير مرتبط بعد"
+                            bot.id in brokenLinks -> "⚠️ ربطه المستضاف @${link.username} لم يعد موجودًا على المحرك"
+                            else -> "مرتبط ببوت مستضاف @${link.username} ✅"
+                        },
                         fontSize = 13.sp
                     )
+                    if (link != null && bot.id in brokenLinks) {
+                        OutlinedButton(
+                            enabled = !loading,
+                            onClick = {
+                                loading = true
+                                scope.launch(Dispatchers.IO) {
+                                    try {
+                                        val existing = HostedClient.listBots(url, token())
+                                        val taken = existing.map { it.username.lowercase() }.toSet()
+                                        var uname = bot.username
+                                        var created: Pair<HostedBot, String>? = null
+                                        var lastErr: Exception? = null
+                                        for (attempt in 0..2) {
+                                            try {
+                                                created = HostedClient.createHostedBot(
+                                                    url, token(),
+                                                    HostedBotConfig(
+                                                        name = bot.name, username = uname, role = bot.role,
+                                                        description = bot.description, avatar = bot.icon,
+                                                        color = bot.colorHex, privacyMode = bot.privacyMode
+                                                    )
+                                                )
+                                                break
+                                            } catch (e: Exception) {
+                                                lastErr = e
+                                                if (e is HostedHttpException && e.code == 409) {
+                                                    uname = suggestUsername(uname, taken + uname.lowercase())
+                                                } else throw e
+                                            }
+                                        }
+                                        val (hb, htoken) = created ?: throw (lastErr ?: IllegalStateException("تعذر إعادة إنشاء البوت المستضاف"))
+                                        // تحقق أن البوت وُجد فعلًا قبل إعلان النجاح
+                                        val verified = HostedClient.listBots(url, token()).any { it.id == hb.id }
+                                        if (!verified) throw IllegalStateException("أُنشئ البوت لكن لم يظهر في قائمة المحرك؛ أعد المحاولة.")
+                                        SecureStore.saveSecret(ctx, "hostedbot:${bot.id}", htoken)
+                                        // انقل عضويته: كل غرفة كان فيها القديم يدخلها الجديد
+                                        val roomsNow = HostedClient.listRooms(url, token())
+                                        var moved = 0
+                                        for (r in roomsNow) {
+                                            if (link.hostedBotId in r.memberBotIds || r.id == selectedRoom?.id) {
+                                                HostedClient.setMembers(
+                                                    url, token(), r.id,
+                                                    (r.memberBotIds - link.hostedBotId + hb.id).distinct()
+                                                )
+                                                moved++
+                                            }
+                                        }
+                                        withContext(Dispatchers.Main) {
+                                            loading = false
+                                            brokenLinks = brokenLinks - bot.id
+                                            val d = dataState.value
+                                            update(d.copy(hostedLinks = d.hostedLinks.map {
+                                                if (it.localBotId == bot.id) HostedBotLink(bot.id, hb.id, hb.username) else it
+                                            }))
+                                            showNotice("أُصلح ربط «${bot.name}» ✅ بوت مستضاف جديد @${hb.username} عضو في $moved غرفة. اذكره بمنشن في الغرفة ليرد.")
+                                            refreshRooms()
+                                        }
+                                    } catch (e: Exception) {
+                                        withContext(Dispatchers.Main) {
+                                            loading = false
+                                            showNotice("تعذر إصلاح الربط: ${hostedErrorAr(e)} تحقق من رابط المحرك وتوكنه ثم أعد الضغط.")
+                                        }
+                                    }
+                                }
+                            }
+                        ) { Text("🔧 إصلاح الربط") }
+                    }
                     if (link == null) {
                         OutlinedButton(
                             enabled = !loading,

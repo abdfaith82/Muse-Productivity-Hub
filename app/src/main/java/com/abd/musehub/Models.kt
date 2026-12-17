@@ -317,6 +317,30 @@ internal val PROVIDER_PRESETS = listOf(
     Triple("مخصص متوافق OpenAI", "openai", "")
 )
 
+/** اسم نموذج افتراضي لكل مزود حتى لا يولد بوت API باسم نموذج فارغ أبدًا (v3.6).
+ *  زر «جلب النماذج المتاحة» يصححه من مفتاح عبد نفسه إن تغيرت أسماء المزود. */
+internal val DEFAULT_MODELS = mapOf(
+    "Gemini" to "gemini-2.5-flash",
+    "Groq" to "llama-3.3-70b-versatile",
+    "OpenRouter" to "meta-llama/llama-3.3-70b-instruct:free",
+    "OpenAI" to "gpt-4o-mini",
+    "DeepSeek" to "deepseek-chat",
+    "Qwen" to "qwen-plus",
+    "xAI Grok" to "grok-3-mini",
+    "Anthropic Claude" to "claude-3-5-haiku-latest"
+)
+
+internal fun defaultModelForLabel(label: String): String = DEFAULT_MODELS[label] ?: ""
+
+internal fun defaultModelFor(provider: String, baseUrl: String): String =
+    PROVIDER_PRESETS.firstOrNull { it.third.isNotBlank() && it.third == baseUrl.trim().trimEnd('/') }
+        ?.let { DEFAULT_MODELS[it.first] }
+        ?: when (provider) {
+            "gemini" -> DEFAULT_MODELS.getValue("Gemini")
+            "anthropic" -> DEFAULT_MODELS.getValue("Anthropic Claude")
+            else -> DEFAULT_MODELS.getValue("OpenAI")
+        }
+
 internal fun sha256Raw(text: String): String {
     val bytes = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
     return bytes.joinToString("") { "%02x".format(it) }

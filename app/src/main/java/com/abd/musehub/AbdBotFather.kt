@@ -221,6 +221,9 @@ internal fun AbdBotFatherScreen(
         val bot = BotDef(
             id = newId(), name = newName, username = newUsername,
             kind = kind, description = "", tokenHash = sha256Raw(token),
+            provider = if (kind == "api") "gemini" else "openai",
+            baseUrl = if (kind == "api") "https://generativelanguage.googleapis.com/v1beta" else "https://api.openai.com/v1",
+            model = if (kind == "api") defaultModelForLabel("Gemini") else "",
             privacyMode = true, allowJoinGroups = true
         )
         val d = dataState.value
@@ -232,7 +235,7 @@ internal fun AbdBotFatherScreen(
             "تم إنشاء @${bot.username} (${botKindAr(kind)}) على هاتفك 👑\n" +
                 "توكنه في البطاقة أسفل المحادثة — يظهر مرة واحدة، انسخه الآن. يُحفظ مجزأً فقط ولا يمكن استرجاعه؛ إن ضاع استخدم /revoke.\n" +
                 when (kind) {
-                    "api" -> "الخطوة التالية: افتح «البوتات» لإدخال مفتاح النموذج ومزوده، ثم أضفه لغرفة من بطاقته أسفل الشاشة."
+                    "api" -> "الخطوة التالية: افتح تحريره من بطاقته أسفل الشاشة، اختر المزود والصق مفتاحه واضغط «جلب النماذج المتاحة» لاختيار نموذجه، ثم أضفه لغرفة."
                     "webhook" -> "الخطوة التالية: افتح «البوتات» لضبط رابط Webhook، ثم أضفه لغرفة."
                     else -> "أضفه لغرفة من بطاقته أسفل الشاشة واذكره بمنشن ليرد بقواعده."
                 }

@@ -142,6 +142,23 @@ internal fun httpPostJson(urlStr: String, headers: Map<String, String>, body: JS
     }
 }
 
+internal fun httpGetJson(urlStr: String, headers: Map<String, String>): Pair<Int, String> {
+    val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+        requestMethod = "GET"
+        connectTimeout = 20000
+        readTimeout = 30000
+        headers.forEach { (k, v) -> setRequestProperty(k, v) }
+    }
+    try {
+        val code = conn.responseCode
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val text = stream?.bufferedReader(Charsets.UTF_8)?.readText()?.take(500000) ?: ""
+        return code to text
+    } finally {
+        conn.disconnect()
+    }
+}
+
 internal fun friendlyProviderError(code: Int, body: String): String {
     val snippet = try {
         val j = JSONObject(body)
@@ -161,7 +178,7 @@ internal object ProviderClient {
     fun call(ctx: Context, bot: BotDef, system: String, transcript: String): ProviderReply {
         val key = SecureStore.secret(ctx, "botkey:${bot.id}")
         if (key.isBlank()) throw IllegalStateException("لا مفتاح API محفوظ لهذا البوت. افتح إعداد البوت والصق المفتاح داخل التطبيق فقط.")
-        if (bot.model.isBlank()) throw IllegalStateException("اسم النموذج فارغ في إعداد البوت.")
+        if (bot.model.isBlank()) throw IllegalStateException("اسم النموذج فارغ في إعداد هذا البوت. افتح تحرير البوت واضغط «جلب النماذج المتاحة لهذا المفتاح» واختر نموذجًا ثم احفظ.")
         val started = System.currentTimeMillis()
         val prompt = "محضر الغرفة حتى الآن:\n\n$transcript\n\nرد الآن بصفتك @${bot.username}."
         val (text, tokens) = when (bot.provider) {
@@ -172,6 +189,67 @@ internal object ProviderClient {
         if (text.isBlank()) throw IllegalStateException("المزود رد دون نص. جرّب نموذجًا آخر أو أعد المحاولة.")
         val used = if (tokens > 0) tokens else ((system.length + prompt.length + text.length) / 3).coerceAtLeast(1)
         return ProviderReply(text.trim(), used, System.currentTimeMillis() - started)
+    }
+
+    /**
+     * يجلب النماذج المتاحة فعلًا لمفتاح عبد من مزوده مباشرة (v3.6).
+     * المفتاح يخرج من الهاتف إلى المزود فقط، لا إلى خادم عبد.
+     */
+    fun listModels(provider: String, baseUrl: String, key: String): List<String> {
+        if (key.isBlank()) throw IllegalStateException("الصق مفتاح API أولًا ثم اضغط جلب النماذج.")
+        val (code, text) = try {
+            when (provider) {
+                "gemini" -> {
+                    val base = baseUrl.trim().trimEnd('/').ifBlank { "https://generativelanguage.googleapis.com/v1beta" }
+                    httpGetJson("$base/models?pageSize=200", mapOf("x-goog-api-key" to key))
+                }
+                "anthropic" -> {
+                    val base = baseUrl.trim().trimEnd('/').ifBlank { "https://api.anthropic.com/v1" }
+                    httpGetJson("$base/models?limit=100", mapOf("x-api-key" to key, "anthropic-version" to "2023-06-01"))
+                }
+                else -> {
+                    val base = baseUrl.trim().trimEnd('/')
+                    if (base.isBlank()) throw IllegalStateException("قاعدة URL فارغة. اختر المزود من الأزرار أو اكتب قاعدة URL ثم اجلب النماذج.")
+                    httpGetJson("$base/models", mapOf("Authorization" to "Bearer $key"))
+                }
+            }
+        } catch (e: java.net.UnknownHostException) {
+            throw IllegalStateException("لا اتصال بالإنترنت أو رابط المزود غير صحيح. تحقق من الشبكة ثم أعد الجلب.")
+        } catch (e: java.net.SocketTimeoutException) {
+            throw IllegalStateException("انتهت مهلة الاتصال بالمزود. تحقق من الشبكة ثم أعد الجلب.")
+        } catch (e: java.io.IOException) {
+            throw IllegalStateException("تعذر الوصول إلى المزود (${e.message ?: "خطأ شبكة"}). تحقق من الاتصال ثم أعد الجلب.")
+        }
+        if (code !in 200..299) {
+            throw IllegalStateException(
+                when (code) {
+                    401, 403 -> "المفتاح مرفوض أو لا صلاحية له عند هذا المزود. تحقق أن المفتاح من نفس المزود المختار وأنه منسوخ كاملًا."
+                    404 -> "هذا المزود لا يعرض قائمة نماذج على هذا الرابط. تحقق من قاعدة URL، أو اكتب اسم النموذج يدويًا كما عند المزود."
+                    429 -> "المزود حدّ المعدل مؤقتًا. انتظر قليلًا ثم أعد جلب النماذج."
+                    else -> "المزود رد بخطأ $code عند جلب النماذج. أعد المحاولة أو اكتب اسم النموذج يدويًا."
+                }
+            )
+        }
+        val j = try { JSONObject(text) } catch (e: Exception) {
+            throw IllegalStateException("رد المزود غير مفهوم عند جلب النماذج. اكتب اسم النموذج يدويًا كما عند المزود.")
+        }
+        val models = if (provider == "gemini") {
+            val arr = j.optJSONArray("models") ?: JSONArray()
+            (0 until arr.length()).mapNotNull { i ->
+                val m = arr.optJSONObject(i) ?: return@mapNotNull null
+                val methods = m.optJSONArray("supportedGenerationMethods")
+                val canGenerate = methods == null || (0 until methods.length())
+                    .any { methods.optString(it) == "generateContent" }
+                if (!canGenerate) null
+                else m.optString("name").removePrefix("models/").ifBlank { null }
+            }
+        } else {
+            val arr = j.optJSONArray("data") ?: JSONArray()
+            (0 until arr.length()).mapNotNull { i ->
+                arr.optJSONObject(i)?.optString("id")?.ifBlank { null }
+            }
+        }
+        return models.distinct().sorted()
     }
 
     private fun callOpenAiCompatible(bot: BotDef, key: String, system: String, prompt: String): Pair<String, Int> {

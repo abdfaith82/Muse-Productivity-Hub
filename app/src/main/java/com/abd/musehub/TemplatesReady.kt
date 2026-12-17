@@ -408,7 +408,8 @@ internal fun ReadyTemplatesScreen(
             taken += uname
             DraftBot(
                 name = b.name, username = uname, role = b.role,
-                providerLabel = b.providerLabel, model = b.modelHint, apiKey = "",
+                providerLabel = b.providerLabel,
+                model = b.modelHint.ifBlank { defaultModelForLabel(b.providerLabel) }, apiKey = "",
                 systemPrompt = b.systemPrompt, privacyMode = b.privacyMode,
                 listenMode = b.listenMode, listenKeywords = b.listenKeywords,
                 icon = b.icon, colorHex = b.colorHex
@@ -424,6 +425,11 @@ internal fun ReadyTemplatesScreen(
 
     fun applyTemplate() {
         val t = applying ?: return
+        val blankModel = draftBots.firstOrNull { it.model.isBlank() }
+        if (blankModel != null) {
+            showNotice("بوت «${blankModel.name}» بلا اسم نموذج ولن يرد بدونه. الصق مفتاحه واضغط «جلب النماذج المتاحة» واختر نموذجًا، أو اكتبه يدويًا، ثم أنشئ الفريق.")
+            return
+        }
         val turns = draftTurns.toIntOrNull()?.coerceIn(1, 50) ?: 6
         val taken = data.bots.map { it.username.lowercase() }.toMutableSet()
         val created = mutableListOf<BotDef>()
@@ -484,13 +490,19 @@ internal fun ReadyTemplatesScreen(
         scope.launch(Dispatchers.IO) {
             val links = mutableListOf<HostedBotLink>()
             val errors = mutableListOf<String>()
+            // أسماء مستخدمين موجودة على المحرك أصلًا حتى لا يصطدم الإنشاء ببوت قديم
+            val serverTaken = try {
+                HostedClient.listBots(url, admin).map { it.username.lowercase() }.toMutableSet()
+            } catch (e: Exception) { mutableSetOf() }
             for ((index, bot) in created.withIndex()) {
                 val d = draftsSnapshot.getOrNull(index)
                 try {
+                    val hostedUsername = suggestUsername(bot.username, serverTaken)
+                    serverTaken += hostedUsername.lowercase()
                     val (hb, token) = HostedClient.createHostedBot(
                         url, admin,
                         HostedBotConfig(
-                            name = bot.name, username = bot.username, role = bot.role,
+                            name = bot.name, username = hostedUsername, role = bot.role,
                             description = bot.description, avatar = bot.icon, color = bot.colorHex,
                             privacyMode = d?.privacyMode ?: false,
                             listenMode = d?.listenMode ?: "mention",
@@ -498,6 +510,9 @@ internal fun ReadyTemplatesScreen(
                                 .map { it.trim() }.filter { it.isNotBlank() }
                         )
                     )
+                    // تحقق أن البوت وُجد فعلًا على المحرك قبل اعتبار الربط ناجحًا
+                    val verified = HostedClient.listBots(url, admin).any { it.id == hb.id }
+                    if (!verified) throw IllegalStateException("أُنشئ البوت لكن لم يظهر في قائمة المحرك؛ أعد إنشاء الفريق أو اربطه من جسر النماذج.")
                     SecureStore.saveSecret(ctx, "hostedbot:${bot.id}", token)
                     links += HostedBotLink(bot.id, hb.id, hb.username)
                 } catch (e: Exception) {
@@ -515,6 +530,13 @@ internal fun ReadyTemplatesScreen(
                         url, admin, hr.id,
                         (hr.memberBotIds + links.map { it.hostedBotId }).distinct()
                     )
+                    // تحقق أن العضوية ثبتت فعلًا قبل إعلان النجاح
+                    val after = HostedClient.listRooms(url, admin).firstOrNull { it.id == hr.id }
+                    val missing = links.filter { it.hostedBotId !in (after?.memberBotIds ?: emptyList()) }
+                    if (missing.isNotEmpty()) {
+                        errors += "عضوية الغرفة لم تثبت لـ " + missing.joinToString("، ") { "@" + it.username } +
+                            " — افتح جسر النماذج واضغط إضافة البوتات المرتبطة أعضاء."
+                    }
                     if (sendTest && testSnapshot.isNotBlank()) {
                         HostedClient.send(url, admin, hr.id, testSnapshot)
                     }
@@ -633,9 +655,25 @@ internal fun ReadyTemplatesScreen(
                         Field("الاسم", d.name, { set(d.copy(name = it)) })
                         Field("@username (ينتهي بـ bot)", d.username, { set(d.copy(username = it.trim().removePrefix("@").lowercase())) })
                         Text("المزود المقترح المجاني", fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                        ChipRow(TEMPLATE_PROVIDERS, d.providerLabel) { set(d.copy(providerLabel = it)) }
-                        Field("النموذج (اختياري)", d.model, { set(d.copy(model = it)) })
+                        ChipRow(TEMPLATE_PROVIDERS, d.providerLabel) { label ->
+                            set(d.copy(
+                                providerLabel = label,
+                                model = if (d.model.isBlank() || d.model in DEFAULT_MODELS.values)
+                                    defaultModelForLabel(label).ifBlank { d.model } else d.model
+                            ))
+                        }
+                        Field("اسم النموذج كما عند المزود", d.model, { set(d.copy(model = it)) })
+                        if (d.model.isBlank()) {
+                            Text("⚠️ اسم النموذج فارغ — الصق المفتاح واضغط زر الجلب أسفله واختر نموذجًا.", fontSize = 13.sp)
+                        }
                         Field("مفتاح ${d.providerLabel} — الصقه هنا فقط", d.apiKey, { set(d.copy(apiKey = it)) })
+                        FetchModelsButton(
+                            provider = providerPreset(d.providerLabel).second,
+                            baseUrl = providerPreset(d.providerLabel).third,
+                            apiKey = { d.apiKey },
+                            currentModel = d.model, showNotice = showNotice,
+                            onPick = { set(d.copy(model = it)) }
+                        )
                         Text(
                             "الخصوصية: ${if (d.privacyMode) "مفعّلة (منشن فقط)" else "مطفأة (يقرأ كل الرسائل)"} • الاستماع: ${listenModeAr(d.listenMode)}",
                             fontSize = 13.sp
