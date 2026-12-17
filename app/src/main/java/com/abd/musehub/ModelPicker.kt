@@ -50,7 +50,7 @@ internal fun FetchModelsButton(
         onClick = {
             val key = apiKey().trim()
             if (key.isBlank()) {
-                showNotice("الصق مفتاح API أولًا في حقل المفتاح، ثم اضغط «جلب النماذج المتاحة» ليستعلم من المزود بمفتاحك من هاتفك فقط.")
+                showNotice("لا يوجد مفتاح محفوظ لهذا البوت — الصق المفتاح أولاً في حقل المفتاح، ثم اضغط «جلب النماذج المتاحة».")
                 return@OutlinedButton
             }
             busy = true

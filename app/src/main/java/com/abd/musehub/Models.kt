@@ -338,12 +338,17 @@ internal val PROVIDER_PRESETS = listOf(
 internal val DEFAULT_MODELS = mapOf(
     "Gemini" to "gemini-2.5-flash",
     "Groq" to "llama-3.3-70b-versatile",
-    "OpenRouter" to "meta-llama/llama-3.3-70b-instruct:free",
+    "OpenRouter" to "openrouter/free",
     "OpenAI" to "gpt-4o-mini",
     "DeepSeek" to "deepseek-chat",
     "Qwen" to "qwen-plus",
-    "xAI Grok" to "grok-3-mini",
-    "Anthropic Claude" to "claude-3-5-haiku-latest"
+    "xAI Grok" to "grok-4.3",
+    "Anthropic Claude" to "claude-haiku-4-5"
+)
+
+/** افتراضيات قديمة لم تعد صالحة — تُستبدل بالافتراضي الحالي عند اختيار المزود (v3.8). */
+internal val STALE_DEFAULT_MODELS = setOf(
+    "meta-llama/llama-3.3-70b-instruct:free", "grok-3-mini", "claude-3-5-haiku-latest"
 )
 
 internal fun defaultModelForLabel(label: String): String = DEFAULT_MODELS[label] ?: ""

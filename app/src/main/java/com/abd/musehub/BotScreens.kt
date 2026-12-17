@@ -272,7 +272,7 @@ private fun BotFormDialog(
     var accountId by remember { mutableStateOf(initial?.accountId ?: "") }
     var provider by remember { mutableStateOf(initial?.provider ?: "openai") }
     var baseUrl by remember { mutableStateOf(initial?.baseUrl ?: "https://api.openai.com/v1") }
-    var model by remember { mutableStateOf(initial?.model ?: "") }
+    var model by remember { mutableStateOf(initial?.model?.takeIf { it.isNotBlank() && it !in STALE_DEFAULT_MODELS } ?: if (initial?.kind == "api") defaultModelFor(initial.provider, initial.baseUrl) else "") }
     var systemPrompt by remember { mutableStateOf(initial?.systemPrompt ?: "") }
     var temperature by remember { mutableStateOf((initial?.temperature ?: 0.7).toString()) }
     var maxTokens by remember { mutableStateOf((initial?.maxTokens ?: 1200).toString()) }
@@ -348,7 +348,7 @@ private fun BotFormDialog(
                                 val preset = PROVIDER_PRESETS.first { it.first == label }
                                 provider = preset.second
                                 if (preset.third.isNotBlank()) baseUrl = preset.third
-                                if (model.isBlank() || model in DEFAULT_MODELS.values) {
+                                if (model.isBlank() || model in DEFAULT_MODELS.values || model in STALE_DEFAULT_MODELS) {
                                     model = defaultModelForLabel(label).ifBlank { model }
                                 }
                             }
@@ -356,7 +356,7 @@ private fun BotFormDialog(
                             Field("اسم النموذج كما عند المزود", model, { model = it })
                             if (model.isBlank()) {
                                 Text(
-                                    "⚠️ اسم النموذج فارغ — لهذا تعذر رد هذا البوت. الصق المفتاح ثم اضغط «جلب النماذج المتاحة» واختر نموذجًا، أو اكتبه يدويًا.",
+                                    "⚠️ اسم النموذج فارغ — لهذا تعذر رد هذا البوت. اضغط «جلب النماذج المتاحة» (يستخدم مفتاحك المحفوظ إن كان حقل المفتاح فارغًا) واختر نموذجًا، أو اكتبه يدويًا.",
                                     fontSize = 13.sp
                                 )
                             }

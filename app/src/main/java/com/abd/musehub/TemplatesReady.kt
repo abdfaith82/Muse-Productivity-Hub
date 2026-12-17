@@ -409,7 +409,7 @@ internal fun ReadyTemplatesScreen(
             DraftBot(
                 name = b.name, username = uname, role = b.role,
                 providerLabel = b.providerLabel,
-                model = b.modelHint.ifBlank { defaultModelForLabel(b.providerLabel) }, apiKey = "",
+                model = b.modelHint.takeIf { it.isNotBlank() && it !in STALE_DEFAULT_MODELS } ?: defaultModelForLabel(b.providerLabel), apiKey = "",
                 systemPrompt = b.systemPrompt, privacyMode = b.privacyMode,
                 listenMode = b.listenMode, listenKeywords = b.listenKeywords,
                 icon = b.icon, colorHex = b.colorHex
@@ -658,7 +658,7 @@ internal fun ReadyTemplatesScreen(
                         ChipRow(TEMPLATE_PROVIDERS, d.providerLabel) { label ->
                             set(d.copy(
                                 providerLabel = label,
-                                model = if (d.model.isBlank() || d.model in DEFAULT_MODELS.values)
+                                model = if (d.model.isBlank() || d.model in DEFAULT_MODELS.values || d.model in STALE_DEFAULT_MODELS)
                                     defaultModelForLabel(label).ifBlank { d.model } else d.model
                             ))
                         }
@@ -670,7 +670,15 @@ internal fun ReadyTemplatesScreen(
                         FetchModelsButton(
                             provider = providerPreset(d.providerLabel).second,
                             baseUrl = providerPreset(d.providerLabel).third,
-                            apiKey = { d.apiKey },
+                            apiKey = {
+                                d.apiKey.ifBlank {
+                                    // مفتاح محفوظ لبوت قائم من نفس المزود (v3.8)
+                                    val preset = providerPreset(d.providerLabel)
+                                    data.bots.firstOrNull {
+                                        it.kind == "api" && it.baseUrl.trim().trimEnd('/') == preset.third
+                                    }?.let { SecureStore.secret(ctx, "botkey:${it.id}") } ?: ""
+                                }
+                            },
                             currentModel = d.model, showNotice = showNotice,
                             onPick = { set(d.copy(model = it)) }
                         )

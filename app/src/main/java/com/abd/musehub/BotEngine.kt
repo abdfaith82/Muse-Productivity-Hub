@@ -152,7 +152,7 @@ internal fun httpGetJson(urlStr: String, headers: Map<String, String>): Pair<Int
     try {
         val code = conn.responseCode
         val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-        val text = stream?.bufferedReader(Charsets.UTF_8)?.readText()?.take(500000) ?: ""
+        val text = stream?.bufferedReader(Charsets.UTF_8)?.readText()?.take(4000000) ?: ""
         return code to text
     } finally {
         conn.disconnect()
@@ -196,7 +196,7 @@ internal object ProviderClient {
      * المفتاح يخرج من الهاتف إلى المزود فقط، لا إلى خادم عبد.
      */
     fun listModels(provider: String, baseUrl: String, key: String): List<String> {
-        if (key.isBlank()) throw IllegalStateException("الصق مفتاح API أولًا ثم اضغط جلب النماذج.")
+        if (key.isBlank()) throw IllegalStateException("لا يوجد مفتاح محفوظ لهذا البوت — الصق المفتاح أولاً ثم اضغط جلب النماذج.")
         val (code, text) = try {
             when (provider) {
                 "gemini" -> {
@@ -221,17 +221,26 @@ internal object ProviderClient {
             throw IllegalStateException("تعذر الوصول إلى المزود (${e.message ?: "خطأ شبكة"}). تحقق من الاتصال ثم أعد الجلب.")
         }
         if (code !in 200..299) {
-            throw IllegalStateException(
-                when (code) {
-                    401, 403 -> "المفتاح مرفوض أو لا صلاحية له عند هذا المزود. تحقق أن المفتاح من نفس المزود المختار وأنه منسوخ كاملًا."
-                    404 -> "هذا المزود لا يعرض قائمة نماذج على هذا الرابط. تحقق من قاعدة URL، أو اكتب اسم النموذج يدويًا كما عند المزود."
-                    429 -> "المزود حدّ المعدل مؤقتًا. انتظر قليلًا ثم أعد جلب النماذج."
-                    else -> "المزود رد بخطأ $code عند جلب النماذج. أعد المحاولة أو اكتب اسم النموذج يدويًا."
-                }
-            )
+            // رسالة المزود الحقيقية ورمزه، لا خطأ عام (v3.8)
+            val hint = when (code) {
+                401, 403 -> " تحقق أن المفتاح من نفس المزود المختار وأنه منسوخ كاملًا."
+                404 -> " تحقق من قاعدة URL، أو اكتب اسم النموذج يدويًا كما عند المزود."
+                429 -> " انتظر قليلًا ثم أعد جلب النماذج."
+                else -> " أعد المحاولة أو اكتب اسم النموذج يدويًا كما عند المزود."
+            }
+            throw IllegalStateException(friendlyProviderError(code, text) + hint)
         }
         val j = try { JSONObject(text) } catch (e: Exception) {
-            throw IllegalStateException("رد المزود غير مفهوم عند جلب النماذج. اكتب اسم النموذج يدويًا كما عند المزود.")
+            // احتياط: رد ضخم/مقطوع — استخرج معرفات النماذج مباشرة (v3.8)
+            val ids = Regex("\"id\"\\s*:\\s*\"([^\"]+)\"").findAll(text)
+                .map { it.groupValues[1] }.distinct().sorted().toList()
+            if (ids.isNotEmpty()) return ids
+            throw IllegalStateException("رد المزود غير مفهوم عند جلب النماذج (${text.take(160)}). اكتب اسم النموذج يدويًا كما عند المزود.")
+        }
+        // بعض المزودين يردون 200 مع كائن error
+        j.optJSONObject("error")?.let { err ->
+            val msg = err.optString("message").ifBlank { err.toString().take(200) }
+            throw IllegalStateException("المزود رد بخطأ عند جلب النماذج: $msg — اكتب اسم النموذج يدويًا كما عند المزود.")
         }
         val models = if (provider == "gemini") {
             val arr = j.optJSONArray("models") ?: JSONArray()
