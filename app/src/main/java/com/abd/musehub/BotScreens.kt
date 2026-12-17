@@ -715,19 +715,15 @@ private fun ChatRoomDetail(
         }
     }
 
-    fun sendAsAbd(text: String) {
+    fun sendAsAbd(text: String, bypassDryRun: Boolean = false) {
         val clean0 = text.trim()
         val triggersBots = clean0.startsWith("/all ") ||
             data.mentionedBots(room, clean0).any { it.kind in listOf("api", "webhook", "local") } ||
             (room.mode != "منشن فقط" && !clean0.startsWith("/"))
-        if (data.settings.dryRunEnabled && triggersBots && clean0.isNotBlank()) {
+        if (!bypassDryRun && data.settings.dryRunEnabled && triggersBots && clean0.isNotBlank()) {
             pendingDryText = clean0
             return
         }
-        doSendAsAbd(text)
-    }
-
-    fun doSendAsAbd(text: String) {
         val clean = text.trim()
         if (clean.isBlank()) return
         when {
@@ -1014,7 +1010,7 @@ private fun ChatRoomDetail(
                     enabled = editedDry.isNotBlank(),
                     onClick = {
                         pendingDryText = null
-                        doSendAsAbd(editedDry)
+                        sendAsAbd(editedDry, bypassDryRun = true)
                     }
                 ) { Text("تنفيذ") }
             },
