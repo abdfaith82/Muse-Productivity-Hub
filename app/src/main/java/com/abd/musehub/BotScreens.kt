@@ -449,9 +449,18 @@ internal fun ChatRoomsScreen(
     update: (AppData) -> Unit,
     openAccount: (Account) -> Unit,
     showNotice: (String) -> Unit,
-    goHosted: () -> Unit = {}
+    goHosted: () -> Unit = {},
+    go: (Screen) -> Unit = {},
+    initialRoomId: String? = null,
+    consumeInitialRoom: () -> Unit = {}
 ) {
-    var selectedRoomId by remember { mutableStateOf<String?>(null) }
+    var selectedRoomId by remember { mutableStateOf<String?>(initialRoomId) }
+    LaunchedEffect(initialRoomId) {
+        if (initialRoomId != null) {
+            selectedRoomId = initialRoomId
+            consumeInitialRoom()
+        }
+    }
     var creating by remember { mutableStateOf(false) }
     var templateName by remember { mutableStateOf("") }
     val room = data.chatRoomById(selectedRoomId ?: "")
@@ -472,6 +481,12 @@ internal fun ChatRoomsScreen(
                 fontSize = 14.sp
             )
             Gap(8)
+            VoiceCommanderButton(
+                data = data, update = update, go = go,
+                openAccount = openAccount,
+                openRoom = { id -> selectedRoomId = id },
+                showNotice = showNotice
+            )
             Button(onClick = { creating = true }, modifier = Modifier.fillMaxWidth()) {
                 Text("＋ إنشاء غرفة شات")
             }
@@ -672,6 +687,7 @@ private fun ChatRoomDetail(
     var replyTo by remember { mutableStateOf<ChatMsg?>(null) }
     var captureFor by remember { mutableStateOf<BotDef?>(null) }
     var captureText by remember { mutableStateOf("") }
+    var pendingDryText by remember { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
     val msgs = data.chatMsgs.filter { it.roomId == room.id }
         .filter { search.isBlank() || it.text.contains(search, true) || it.fromName.contains(search, true) }
@@ -700,6 +716,18 @@ private fun ChatRoomDetail(
     }
 
     fun sendAsAbd(text: String) {
+        val clean0 = text.trim()
+        val triggersBots = clean0.startsWith("/all ") ||
+            data.mentionedBots(room, clean0).any { it.kind in listOf("api", "webhook", "local") } ||
+            (room.mode != "منشن فقط" && !clean0.startsWith("/"))
+        if (data.settings.dryRunEnabled && triggersBots && clean0.isNotBlank()) {
+            pendingDryText = clean0
+            return
+        }
+        doSendAsAbd(text)
+    }
+
+    fun doSendAsAbd(text: String) {
         val clean = text.trim()
         if (clean.isBlank()) return
         when {
@@ -954,6 +982,43 @@ private fun ChatRoomDetail(
                 }))
                 editing = false
             }
+        )
+    }
+    pendingDryText?.let { dryText ->
+        var editedDry by remember(dryText) { mutableStateOf(dryText) }
+        val mentioned = data.mentionedBots(room, editedDry)
+        AlertDialog(
+            onDismissRequest = { pendingDryText = null },
+            title = { Text("🧪 تجربة جافة قبل التشغيل") },
+            text = {
+                Column {
+                    DryRunPlanCard(
+                        command = VoiceCommand(
+                            type = "mention",
+                            understood = "تشغيل سلسلة بوتات في غرفة «${room.name}»",
+                            steps = listOf(
+                                "إرسال رسالتك كما هي في حقل المهمة.",
+                                "البوتات المناداة: " + if (mentioned.isEmpty()) "كل بوتات الغرفة بحسب النمط (${room.mode})"
+                                else mentioned.joinToString("، ") { "@${it.username} (${it.model.ifBlank { "بلا نموذج ⚠️" }})" },
+                                "الردود تتسلسل بالمنشن حتى حد الأدوار، وزر الإيقاف الفوري في الغرفة."
+                            ),
+                            task = editedDry, roomId = room.id
+                        ),
+                        data = data, task = editedDry, onTaskChange = { editedDry = it }
+                    )
+                    Text("أطفئ التجربة الجافة من فحص الجاهزية أو الإعدادات إن أردت تنفيذًا مباشرًا.", fontSize = 11.sp)
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = editedDry.isNotBlank(),
+                    onClick = {
+                        pendingDryText = null
+                        doSendAsAbd(editedDry)
+                    }
+                ) { Text("تنفيذ") }
+            },
+            dismissButton = { TextButton(onClick = { pendingDryText = null }) { Text("إلغاء") } }
         )
     }
     captureFor?.let { muse ->

@@ -151,7 +151,10 @@ internal data class Settings(
     val hostedUrl: String = "",
     val hostedMode: String = "محلي",
     val localApiPort: Int = 8787,
-    val localApiLan: Boolean = false
+    val localApiLan: Boolean = false,
+    // v3.9: تجربة جافة قبل التنفيذ + بوت سريع اختياري لفهم الأوامر الصوتية
+    val dryRunEnabled: Boolean = true,
+    val voiceFastBotId: String = ""
 )
 
 internal data class AppData(
@@ -700,6 +703,8 @@ internal object Store {
             put("hostedMode", d.settings.hostedMode)
             put("localApiPort", d.settings.localApiPort)
             put("localApiLan", d.settings.localApiLan)
+            put("dryRunEnabled", d.settings.dryRunEnabled)
+            put("voiceFastBotId", d.settings.voiceFastBotId)
             if (includePin) put("pinHash", d.settings.pinHash)
         })
         return o
@@ -829,7 +834,9 @@ internal object Store {
             hostedUrl = so.optString("hostedUrl"),
             hostedMode = so.optString("hostedMode", "محلي"),
             localApiPort = so.optInt("localApiPort", 8787).coerceIn(1024, 65535),
-            localApiLan = so.optBoolean("localApiLan", false)
+            localApiLan = so.optBoolean("localApiLan", false),
+            dryRunEnabled = so.optBoolean("dryRunEnabled", true),
+            voiceFastBotId = so.optString("voiceFastBotId")
         )
 
         val bots = mutableListOf<BotDef>()

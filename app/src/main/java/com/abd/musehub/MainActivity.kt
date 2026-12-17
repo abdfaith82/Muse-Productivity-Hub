@@ -86,7 +86,7 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.launch
 
-internal enum class Screen { DASHBOARD, BOT, ACCOUNTS, TASKS, ROOMS, MORE, RELAY, TELEGRAM, TEMPLATES, RESULTS, MEDIA, SETTINGS, BROWSER, CHATROOMS, BOTS, ENGINE, HOSTED, TGBRIDGE, BOTFATHER, READYTEMPLATES }
+internal enum class Screen { DASHBOARD, BOT, ACCOUNTS, TASKS, ROOMS, MORE, RELAY, TELEGRAM, TEMPLATES, RESULTS, MEDIA, SETTINGS, BROWSER, CHATROOMS, BOTS, ENGINE, HOSTED, TGBRIDGE, BOTFATHER, READYTEMPLATES, READINESS }
 
 internal fun multiProfileSupported(): Boolean = try {
     WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
@@ -163,6 +163,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
     var showGuide by remember { mutableStateOf(false) }
     var showImportProxies by remember { mutableStateOf(false) }
     var showAddAccount by remember { mutableStateOf(false) }
+    var pendingChatRoomId by remember { mutableStateOf<String?>(null) }
 
     fun navigate(to: Screen) {
         if (to == screen) return
@@ -174,7 +175,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
         Screen.BROWSER -> Screen.ACCOUNTS
         Screen.ENGINE, Screen.HOSTED, Screen.TGBRIDGE, Screen.BOT, Screen.ROOMS, Screen.RELAY,
         Screen.TELEGRAM, Screen.TASKS, Screen.TEMPLATES, Screen.RESULTS,
-        Screen.MEDIA, Screen.SETTINGS, Screen.BOTS, Screen.READYTEMPLATES -> Screen.BOTFATHER
+        Screen.MEDIA, Screen.SETTINGS, Screen.BOTS, Screen.READYTEMPLATES, Screen.READINESS -> Screen.BOTFATHER
         Screen.BOTFATHER -> Screen.DASHBOARD
         else -> Screen.DASHBOARD
     }
@@ -345,7 +346,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                 items.forEach { (s, label) ->
                                     NavigationBarItem(
                                         selected = screen == s ||
-                                            (s == Screen.MORE && screen in listOf(Screen.BOT, Screen.ROOMS, Screen.TASKS, Screen.RELAY, Screen.TELEGRAM, Screen.TEMPLATES, Screen.RESULTS, Screen.MEDIA, Screen.SETTINGS, Screen.ENGINE, Screen.HOSTED, Screen.TGBRIDGE, Screen.BOTS, Screen.READYTEMPLATES)),
+                                            (s == Screen.MORE && screen in listOf(Screen.BOT, Screen.ROOMS, Screen.TASKS, Screen.RELAY, Screen.TELEGRAM, Screen.TEMPLATES, Screen.RESULTS, Screen.MEDIA, Screen.SETTINGS, Screen.ENGINE, Screen.HOSTED, Screen.TGBRIDGE, Screen.BOTS, Screen.READYTEMPLATES, Screen.READINESS)),
                                         onClick = { navigate(s) },
                                         icon = { Text(label.take(1), fontWeight = FontWeight.Bold) },
                                         label = { Text(label, fontSize = 12.sp) }
@@ -360,14 +361,19 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                     data = data,
                                     update = { update(it) },
                                     go = { navigate(it) },
-                                    openAccount = { openAccount(it) }
+                                    openAccount = { openAccount(it) },
+                                    openRoom = { id -> pendingChatRoomId = id; navigate(Screen.CHATROOMS) },
+                                    showNotice = { notice = it }
                                 )
                                 Screen.CHATROOMS -> ChatRoomsScreen(
                                     data = data,
                                     update = { update(it) },
                                     openAccount = { openAccount(it) },
                                     showNotice = { notice = it },
-                                    goHosted = { navigate(Screen.HOSTED) }
+                                    goHosted = { navigate(Screen.HOSTED) },
+                                    go = { navigate(it) },
+                                    initialRoomId = pendingChatRoomId,
+                                    consumeInitialRoom = { pendingChatRoomId = null }
                                 )
                                 Screen.BOTFATHER -> AbdBotFatherScreen(
                                     data = data,
@@ -383,6 +389,12 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                     update = { update(it) },
                                     showNotice = { notice = it },
                                     goRooms = { navigate(Screen.CHATROOMS) }
+                                )
+                                Screen.READINESS -> ReadinessScreen(
+                                    data = data,
+                                    update = { update(it) },
+                                    go = { navigate(it) },
+                                    showNotice = { notice = it }
                                 )
                                 Screen.BOTS -> BotsScreen(
                                     data = data,
@@ -535,6 +547,7 @@ private fun MoreScreen(go: (Screen) -> Unit) {
         val entries = listOf(
             Screen.BOTFATHER to ("BotFather عبد 👑" to "نظامك المستقل: أنشئ بوتاتك وأصدر توكناتها وأدرها بأوامر /newbot و/mybots دون أي حساب خارجي"),
             Screen.READYTEMPLATES to ("القوالب الجاهزة 🧩" to "فرق بوتات وبوتات وغرف ورسائل اختبار بضغطة واحدة، وقوالبك الخاصة بلا أسرار"),
+            Screen.READINESS to ("جاهزية المنظومة ✅" to "فحص فعلي للحسابات والمفاتيح والنماذج والمحرك والجسر والميكروفون، مع زر إصلاح لكل نقص"),
             Screen.BOTS to ("بوتات النماذج" to "ضبط مزودي النماذج ومفاتيح API وWebhook لكل بوت"),
             Screen.ENGINE to ("لوحة محرك البوتات" to "حماية حلقات، Bot API محلي، سجل المحرك وإيقاف الكل"),
             Screen.HOSTED to ("المحرك المستضاف" to "نفس المحرك على Cloudflare: غرف لا تنام وBot API عبر الإنترنت"),
@@ -565,7 +578,7 @@ private fun MoreScreen(go: (Screen) -> Unit) {
 // ---------- لوحة القيادة ----------
 
 @Composable
-private fun DashboardScreen(data: AppData, update: (AppData) -> Unit, go: (Screen) -> Unit, openAccount: (Account) -> Unit) {
+private fun DashboardScreen(data: AppData, update: (AppData) -> Unit, go: (Screen) -> Unit, openAccount: (Account) -> Unit, openRoom: (String) -> Unit = {}, showNotice: (String) -> Unit = {}) {
     var query by remember { mutableStateOf("") }
     val today = todayStr()
     val todayTasks = data.tasks.filter { it.due == today && it.status != "منجزة" }
@@ -577,7 +590,7 @@ private fun DashboardScreen(data: AppData, update: (AppData) -> Unit, go: (Scree
     LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         item {
             Text("منظومة الإنتاجية", fontSize = 26.sp, fontWeight = FontWeight.Bold)
-            Text("Muse Productivity Hub v3.4 — BotFather عبد 👑 نظام بوتات مستقل ملكك، والإرسال داخل حسابات Muse بيدك دائمًا", fontSize = 14.sp)
+            Text("Muse Productivity Hub v3.9 — قائد صوتي وتجربة جافة وفحص جاهزية، والإرسال داخل حسابات Muse بيدك دائمًا", fontSize = 14.sp)
             Gap(12)
             Row(modifier = Modifier.fillMaxWidth()) {
                 StatCard("حسابات", data.accounts.size.toString(), Modifier.weight(1f))
@@ -615,6 +628,14 @@ private fun DashboardScreen(data: AppData, update: (AppData) -> Unit, go: (Scree
                     )
                 }
             }
+            VoiceCommanderButton(
+                data = data, update = update, go = go,
+                openAccount = openAccount, openRoom = openRoom, showNotice = showNotice
+            )
+            OutlinedButton(
+                onClick = { go(Screen.READINESS) },
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+            ) { Text("✅ جاهزية المنظومة — افحص ما ينقصك وأصلحه") }
             Button(
                 onClick = { go(Screen.BOTFATHER) },
                 modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)

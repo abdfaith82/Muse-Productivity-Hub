@@ -232,6 +232,7 @@ internal fun SideDrawerContent(
                     Screen.CHATROOMS to "💬 الغرف",
                     Screen.BOTFATHER to "👑 BotFather عبد",
                     Screen.READYTEMPLATES to "🧩 القوالب الجاهزة",
+                    Screen.READINESS to "✅ جاهزية المنظومة",
                     Screen.ACCOUNTS to "👤 الحسابات",
                     Screen.MORE to "☰ المزيد"
                 )

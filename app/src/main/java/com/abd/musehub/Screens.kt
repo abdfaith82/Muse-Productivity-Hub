@@ -1064,6 +1064,20 @@ internal fun SettingsScreen(data: AppData, update: (AppData) -> Unit, replaceAll
                 )
             }
 
+            Gap(10)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("🧪 التجربة الجافة قبل التنفيذ", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Text("بطاقة خطة قبل أي سلسلة بوتات أو أمر صوتي مؤثر، ولا تنفيذ إلا بموافقتك.", fontSize = 13.sp)
+                }
+                Switch(
+                    checked = data.settings.dryRunEnabled,
+                    onCheckedChange = { on ->
+                        update(data.copy(settings = data.settings.copy(dryRunEnabled = on)))
+                    }
+                )
+            }
+
             Gap(14)
             Text("قفل PIN", fontWeight = FontWeight.Bold, fontSize = 16.sp)
             Text(
