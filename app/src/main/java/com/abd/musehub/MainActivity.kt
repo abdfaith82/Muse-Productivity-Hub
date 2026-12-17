@@ -10,6 +10,7 @@ import android.os.Environment
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.CookieManager
+import android.webkit.HttpAuthHandler
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -42,7 +43,13 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.Switch
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
@@ -58,7 +65,9 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,6 +84,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import kotlinx.coroutines.launch
 
 internal enum class Screen { DASHBOARD, BOT, ACCOUNTS, TASKS, ROOMS, MORE, RELAY, TELEGRAM, TEMPLATES, RESULTS, MEDIA, SETTINGS, BROWSER, CHATROOMS, BOTS, ENGINE, HOSTED, TGBRIDGE, BOTFATHER, READYTEMPLATES }
 
@@ -147,6 +157,12 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
     // مكدس تنقل لزر الرجوع: كل انتقال يدفع الشاشة الحالية، والرجوع يفرّغ المكدس أولًا
     var backStack by remember { mutableStateOf<List<Screen>>(emptyList()) }
     var lastRootBackAt by remember { mutableStateOf(0L) }
+    // القائمة الجانبية (v3.7) وحواراها
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
+    var showGuide by remember { mutableStateOf(false) }
+    var showImportProxies by remember { mutableStateOf(false) }
+    var showAddAccount by remember { mutableStateOf(false) }
 
     fun navigate(to: Screen) {
         if (to == screen) return
@@ -164,6 +180,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
     }
 
     fun handleBack() {
+        if (drawerState.isOpen) { scope.launch { drawerState.close() }; return }
         if (notice != null) { notice = null; return }
         if (screen == Screen.DASHBOARD) {
             val now = System.currentTimeMillis()
@@ -240,6 +257,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
             if (it.id == account.id) it.copy(lastOpened = System.currentTimeMillis()) else it
         }))
         browserAccountId = account.id
+        scope.launch { drawerState.close() }
         navigate(Screen.BROWSER)
     }
 
@@ -252,22 +270,69 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                         pinHash = data.settings.pinHash,
                         onUnlock = { unlocked = true }
                     )
-                } else if (screen == Screen.BROWSER) {
+                } else {
+                    ModalNavigationDrawer(
+                        drawerState = drawerState,
+                        gesturesEnabled = true,
+                        drawerContent = {
+                            SideDrawerContent(
+                                data = data,
+                                current = screen,
+                                activeSessions = activeSessions,
+                                browserAccountId = browserAccountId,
+                                onNavigate = { to ->
+                                    scope.launch { drawerState.close() }
+                                    navigate(to)
+                                },
+                                onOpenAccount = { openAccount(it) },
+                                onAddAccount = {
+                                    scope.launch { drawerState.close() }
+                                    showAddAccount = true
+                                },
+                                onGuide = {
+                                    scope.launch { drawerState.close() }
+                                    showGuide = true
+                                },
+                                onImportProxies = {
+                                    scope.launch { drawerState.close() }
+                                    showImportProxies = true
+                                }
+                            )
+                        }
+                    ) {
+                    if (screen == Screen.BROWSER) {
                     val account = data.accounts.firstOrNull { it.id == browserAccountId }
                     if (account == null) {
                         screen = Screen.ACCOUNTS
                     } else {
+                        key(account.id) {
                         BrowserScreen(
                             account = account,
                             onBack = { handleBack() },
+                            onOpenDrawer = { scope.launch { drawerState.open() } },
                             onStopSession = {
                                 activeSessions = activeSessions - account.id
                                 handleBack()
                             }
                         )
+                        }
                     }
-                } else {
+                    } else {
                     Scaffold(
+                        topBar = {
+                            Row(
+                                modifier = Modifier.fillMaxWidth()
+                                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedButton(onClick = { scope.launch { drawerState.open() } }) {
+                                    Text("☰ القائمة", fontSize = 14.sp)
+                                }
+                                HGap(8)
+                                Text("منظومة الإنتاجية", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                            }
+                        },
                         bottomBar = {
                             NavigationBar {
                                 val items = listOf(
@@ -365,7 +430,8 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                     activeSessions = activeSessions,
                                     onStopSession = { activeSessions = activeSessions - it },
                                     openAccount = { openAccount(it) },
-                                    showNotice = { notice = it }
+                                    showNotice = { notice = it },
+                                    onImportProxies = { showImportProxies = true }
                                 )
                                 Screen.TASKS -> TasksScreen(data = data, update = { update(it) })
                                 Screen.ROOMS -> RoomsScreen(
@@ -386,6 +452,34 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                             }
                         }
                     }
+                    }
+                    }
+                }
+                if (showGuide) {
+                    GuideDialog(onDismiss = { showGuide = false })
+                }
+                if (showImportProxies) {
+                    ImportProxiesDialog(
+                        data = data,
+                        update = { update(it) },
+                        showNotice = { notice = it },
+                        onDismiss = { showImportProxies = false }
+                    )
+                }
+                if (showAddAccount) {
+                    AccountFormDialog(
+                        initial = null,
+                        proxies = data.proxies,
+                        onDismiss = { showAddAccount = false },
+                        onSave = { saved, proxyPass ->
+                            if (proxyPass.isNotBlank()) {
+                                SecureStore.saveSecret(ctx, "proxy:${saved.id}", proxyPass)
+                            }
+                            update(data.copy(accounts = data.accounts + saved))
+                            showAddAccount = false
+                            notice = "أُضيف حساب ${saved.name}. افتحه من القائمة الجانبية وسجّل الدخول بنفسك داخل جلسته المعزولة."
+                        }
+                    )
                 }
                 if (notice != null) {
                     AlertDialog(
@@ -653,7 +747,8 @@ private fun AccountsScreen(
     activeSessions: Set<String>,
     onStopSession: (String) -> Unit,
     openAccount: (Account) -> Unit,
-    showNotice: (String) -> Unit
+    showNotice: (String) -> Unit,
+    onImportProxies: () -> Unit = {}
 ) {
     val ctx = LocalContext.current
     var editing by remember { mutableStateOf<Account?>(null) }
@@ -691,6 +786,11 @@ private fun AccountsScreen(
                 onClick = { editing = null; showForm = true },
                 modifier = Modifier.fillMaxWidth()
             ) { Text("＋ إضافة حساب") }
+            Gap(6)
+            OutlinedButton(
+                onClick = onImportProxies,
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("🌐 استيراد بروكسيات دفعة واحدة TXT") }
             Gap(8)
         }
         if (data.accounts.isEmpty()) {
@@ -710,6 +810,7 @@ private fun AccountsScreen(
                                 fontSize = 13.sp
                             )
                             Text("آخر فتح: ${fmtDate(a.lastOpened)}" + if (a.id in activeSessions) " • جلسة نشطة" else "", fontSize = 13.sp)
+                            Text(accountProxyStatus(a), fontSize = 13.sp)
                         }
                     }
                     if (a.notes.isNotBlank()) Text(a.notes, fontSize = 14.sp, modifier = Modifier.padding(top = 6.dp))
@@ -729,8 +830,10 @@ private fun AccountsScreen(
     if (showForm) {
         AccountFormDialog(
             initial = editing,
+            proxies = data.proxies,
             onDismiss = { showForm = false },
-            onSave = { saved ->
+            onSave = { saved, proxyPass ->
+                SecureStore.saveSecret(ctx, "proxy:${saved.id}", proxyPass)
                 val list = if (editing == null) data.accounts + saved
                 else data.accounts.map { if (it.id == saved.id) saved else it }
                 update(data.copy(accounts = list))
@@ -760,6 +863,7 @@ private fun AccountsScreen(
                     msg = "حُذف الحساب من القائمة. جلسته كانت نشطة، فلم تُمسح بياناتها؛ أعد تشغيل التطبيق لمسحها لاحقًا إن لزم."
                 }
                 onStopSession(target.id)
+                SecureStore.saveSecret(ctx, "proxy:${target.id}", "")
                 update(data.copy(
                     accounts = data.accounts.filter { it.id != target.id },
                     queue = data.queue.filter { it.accountId != target.id }
@@ -774,9 +878,11 @@ private fun AccountsScreen(
 @Composable
 private fun AccountFormDialog(
     initial: Account?,
+    proxies: List<ProxyEntry> = emptyList(),
     onDismiss: () -> Unit,
-    onSave: (Account) -> Unit
+    onSave: (Account, String) -> Unit
 ) {
+    val ctx = LocalContext.current
     var name by remember { mutableStateOf(initial?.name ?: "") }
     var email by remember { mutableStateOf(initial?.emailLabel ?: "") }
     var role by remember { mutableStateOf(initial?.role ?: "منفذ") }
@@ -784,6 +890,16 @@ private fun AccountFormDialog(
     var color by remember { mutableStateOf(initial?.colorHex ?: ACCOUNT_COLORS[0]) }
     var notes by remember { mutableStateOf(initial?.notes ?: "") }
     var status by remember { mutableStateOf(initial?.status ?: "جاهز") }
+    var proxyEnabled by remember { mutableStateOf(initial?.proxyEnabled ?: false) }
+    var proxyType by remember { mutableStateOf(initial?.proxyType ?: "http") }
+    var proxyHost by remember { mutableStateOf(initial?.proxyHost ?: "") }
+    var proxyPort by remember { mutableStateOf(if ((initial?.proxyPort ?: 0) > 0) initial!!.proxyPort.toString() else "") }
+    var proxyUser by remember { mutableStateOf(initial?.proxyUser ?: "") }
+    var proxyPass by remember {
+        mutableStateOf(if (initial != null) SecureStore.secret(ctx, "proxy:${initial.id}") else "")
+    }
+    val portNum = proxyPort.toIntOrNull() ?: 0
+    val proxyValid = !proxyEnabled || (proxyHost.isNotBlank() && portNum in 1..65535)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -819,20 +935,83 @@ private fun AccountFormDialog(
                     Text("الحالة", fontWeight = FontWeight.Bold)
                     ChipRow(ACCOUNT_STATUSES, status) { status = it }
                     Field("ملاحظات", notes, { notes = it }, singleLine = false, minLines = 2)
-                    Text("لا تُدخل كلمة مرور هنا أبدًا — تسجيل الدخول يتم داخل muse.ai فقط.", fontSize = 13.sp)
+                    Gap(6)
+                    HorizontalDivider()
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("استخدم بروكسي لهذا الحساب", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            Text(
+                                if (proxyEnabled) "يفتح الحساب عبر البروكسي، وإن فشل لن يفتح مباشرة بصمت"
+                                else "اتصال مباشر بعنوان IP جهازك",
+                                fontSize = 12.sp
+                            )
+                        }
+                        Switch(checked = proxyEnabled, onCheckedChange = { proxyEnabled = it })
+                    }
+                    if (proxyEnabled) {
+                        if (proxies.isNotEmpty()) {
+                            Text("اختر من بروكسياتك المحفوظة", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            ChipRow(
+                                proxies.map { "${it.host}:${it.port}" },
+                                "$proxyHost:$proxyPort"
+                            ) { label ->
+                                val entry = proxies.firstOrNull { "${it.host}:${it.port}" == label }
+                                if (entry != null) {
+                                    proxyType = entry.type
+                                    proxyHost = entry.host
+                                    proxyPort = entry.port.toString()
+                                    proxyUser = entry.user
+                                    proxyPass = SecureStore.secret(ctx, "proxyentry:${entry.id}")
+                                }
+                            }
+                        }
+                        Text("نوع البروكسي", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        ChipRow(listOf("http", "socks5"), proxyType) { proxyType = it }
+                        Field("مضيف البروكسي *", proxyHost, { proxyHost = it.trim() })
+                        Field("المنفذ *", proxyPort, { proxyPort = it.filter { c -> c.isDigit() }.take(5) })
+                        Field("اسم مستخدم البروكسي (اختياري)", proxyUser, { proxyUser = it })
+                        OutlinedTextField(
+                            value = proxyPass,
+                            onValueChange = { proxyPass = it },
+                            label = { Text("كلمة مرور البروكسي (اختيارية، مشفرة في هاتفك)") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                        )
+                        if (!proxyValid) {
+                            Text(
+                                "أدخل مضيفًا ومنفذًا صحيحًا (1–65535) أو أطفئ البروكسي.",
+                                color = MaterialTheme.colorScheme.error, fontSize = 13.sp
+                            )
+                        }
+                        if (!proxyOverrideSupported()) {
+                            Text(
+                                "تنبيه: جهازك لا يدعم ضبط بروكسي WebView حاليًا — حدّث Android System WebView، وإلا سيظهر تنبيه عند فتح الحساب ولن يفتح مباشرة بصمت.",
+                                color = MaterialTheme.colorScheme.error, fontSize = 13.sp
+                            )
+                        }
+                    }
+                    Text("لا تُدخل كلمة مرور Muse هنا أبدًا — تسجيل الدخول يتم داخل muse.ai فقط.", fontSize = 13.sp)
                 }
             }
         },
         confirmButton = {
             Button(
-                enabled = name.isNotBlank(),
+                enabled = name.isNotBlank() && proxyValid,
                 onClick = {
                     onSave(
                         (initial ?: Account(id = newId(), name = name.trim())).copy(
                             name = name.trim(), emailLabel = email.trim(), role = role,
                             group = group.trim().ifBlank { "عام" }, colorHex = color,
-                            notes = notes.trim(), status = status
-                        )
+                            notes = notes.trim(), status = status,
+                            proxyEnabled = proxyEnabled, proxyType = proxyType,
+                            proxyHost = proxyHost.trim(), proxyPort = portNum,
+                            proxyUser = proxyUser.trim()
+                        ),
+                        if (proxyEnabled) proxyPass else ""
                     )
                 }
             ) { Text("حفظ") }
@@ -844,7 +1023,12 @@ private fun AccountFormDialog(
 // ---------- المتصفح المعزول ----------
 
 @Composable
-private fun BrowserScreen(account: Account, onBack: () -> Unit, onStopSession: () -> Unit) {
+private fun BrowserScreen(
+    account: Account,
+    onBack: () -> Unit,
+    onOpenDrawer: () -> Unit = {},
+    onStopSession: () -> Unit
+) {
     val ctx = LocalContext.current
     val supported = remember { multiProfileSupported() }
     var pageTitle by remember { mutableStateOf("muse.ai") }
@@ -852,6 +1036,12 @@ private fun BrowserScreen(account: Account, onBack: () -> Unit, onStopSession: (
     var loading by remember { mutableStateOf(true) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var fileCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+    // ضبط الاتصال قبل أي تحميل: بروكسي الحساب أو إزالته للمباشر، بلا تسرب صامت
+    var proxyPhase by remember { mutableStateOf("applying") } // applying/ready/failed
+    var proxyError by remember { mutableStateOf("") }
+    var directOverride by remember { mutableStateOf(false) }
+    var proxyRetry by remember { mutableStateOf(0) }
+    var authTried by remember { mutableStateOf(false) }
 
     BackHandler {
         val wv = webViewRef
@@ -868,26 +1058,51 @@ private fun BrowserScreen(account: Account, onBack: () -> Unit, onStopSession: (
         }
     }
 
+    androidx.compose.runtime.LaunchedEffect(account.id, directOverride, proxyRetry) {
+        proxyPhase = "applying"
+        val effective = if (directOverride) account.copy(proxyEnabled = false) else account
+        applyAccountProxy(effective) { ok, msg ->
+            if (ok) {
+                proxyPhase = "ready"
+                webViewRef?.loadUrl("https://muse.ai")
+            } else {
+                proxyPhase = "failed"
+                proxyError = msg
+                loading = false
+            }
+        }
+    }
+
+    val statusLine = when {
+        proxyPhase == "applying" -> "جارٍ ضبط الاتصال…"
+        proxyPhase == "failed" -> "⚠️ البروكسي لم يُطبق — لم يُفتح الحساب مباشرة"
+        directOverride -> "IP — اتصال مباشر (باختيارك بعد تعذر البروكسي)"
+        account.proxyEnabled -> "🌐 بروكسي ${account.proxyHost}:${account.proxyPort} — عبر البروكسي"
+        else -> "IP — اتصال مباشر"
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant).padding(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            OutlinedButton(onClick = onOpenDrawer) { Text("☰", fontSize = 15.sp) }
+            HGap(6)
             ColorDot(account.colorHex, 20); HGap()
             Column(modifier = Modifier.weight(1f)) {
                 Text(account.name, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Text(statusLine, fontSize = 12.sp)
                 Text(
                     if (supported) "جلسة معزولة • $pageTitle" else "بلا عزل بروفايل على هذا الجهاز • $pageTitle",
                     fontSize = 12.sp
                 )
             }
-            OutlinedButton(onClick = { webViewRef?.reload() }) { Text("تحديث", fontSize = 13.sp) }
-            HGap(6)
             OutlinedButton(onClick = onStopSession) { Text("إيقاف", fontSize = 13.sp) }
             HGap(6)
             Button(onClick = onBack) { Text("رجوع", fontSize = 13.sp) }
         }
-        if (loading) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        if (loading && proxyPhase != "failed") LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         if (loadError != null) {
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
@@ -895,7 +1110,7 @@ private fun BrowserScreen(account: Account, onBack: () -> Unit, onStopSession: (
             ) {
                 Column(modifier = Modifier.padding(12.dp)) {
                     Text("تعذر تحميل الصفحة: $loadError", fontSize = 14.sp)
-                    Text("تحقق من اتصالك ثم اضغط تحديث. إن ظهرت صفحة انتظار أو تحقق، أكملها بنفسك داخل الموقع.", fontSize = 13.sp)
+                    Text("تحقق من اتصالك ثم اضغط زر التحديث العائم ↻. إن ظهرت صفحة انتظار أو تحقق، أكملها بنفسك داخل الموقع.", fontSize = 13.sp)
                 }
             }
         }
@@ -951,6 +1166,24 @@ private fun BrowserScreen(account: Account, onBack: () -> Unit, onStopSession: (
                             loadError = error?.description?.toString() ?: "خطأ شبكة"
                         }
                     }
+
+                    override fun onReceivedHttpAuthRequest(
+                        view: WebView?,
+                        handler: HttpAuthHandler?,
+                        host: String?,
+                        realm: String?
+                    ) {
+                        // مصادقة البروكسي ببيانات عبد المحفوظة مشفرة — مرة واحدة فقط
+                        val pass = SecureStore.secret(ctx, "proxy:${account.id}")
+                        if (account.proxyEnabled && !directOverride && !authTried &&
+                            account.proxyUser.isNotBlank() && pass.isNotBlank()
+                        ) {
+                            authTried = true
+                            handler?.proceed(account.proxyUser, pass)
+                        } else {
+                            handler?.cancel()
+                        }
+                    }
                 }
                 webView.webChromeClient = object : WebChromeClient() {
                     override fun onShowFileChooser(
@@ -987,8 +1220,39 @@ private fun BrowserScreen(account: Account, onBack: () -> Unit, onStopSession: (
                     }
                 }
                 webViewRef = webView
-                webView.loadUrl("https://muse.ai")
+                // التحميل يبدأ بعد نجاح ضبط البروكسي/المباشر في LaunchedEffect — لا تسرب
+                if (proxyPhase == "ready") webView.loadUrl("https://muse.ai")
                 webView
+            }
+        )
+    }
+    FloatingActionButton(
+        onClick = {
+            if (proxyPhase == "ready") webViewRef?.reload()
+            else if (proxyPhase == "failed") proxyRetry++
+        },
+        modifier = Modifier.align(Alignment.BottomEnd).padding(18.dp)
+    ) { Text("↻", fontSize = 22.sp) }
+    }
+
+    if (proxyPhase == "failed") {
+        AlertDialog(
+            onDismissRequest = { onBack() },
+            title = { Text("تعذر تطبيق بروكسي ${account.name}") },
+            text = {
+                Text(
+                    "$proxyError\n\nلم يُفتح الحساب مباشرة حتى لا يتسرب اتصالك دون علمك. " +
+                        "أصلح البروكسي من تحرير الحساب، أو أعد المحاولة، أو افتح مباشرة باختيارك الصريح."
+                )
+            },
+            confirmButton = {
+                Button(onClick = { proxyRetry++ }) { Text("إعادة المحاولة") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = { directOverride = true }) { Text("فتح مباشرة باختياري") }
+                    TextButton(onClick = onBack) { Text("رجوع") }
+                }
             }
         )
     }
@@ -1003,6 +1267,7 @@ private fun BrowserScreen(account: Account, onBack: () -> Unit, onStopSession: (
                 destroy()
             }
             webViewRef = null
+            clearProxyOverrideQuietly()
         }
     }
 }

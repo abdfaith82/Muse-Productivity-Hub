@@ -17,7 +17,22 @@ internal data class Account(
     val colorHex: String = "#0E7C66",
     val notes: String = "",
     val status: String = "جاهز",
-    val lastOpened: Long = 0L
+    val lastOpened: Long = 0L,
+    // بروكسي خاص بالحساب (v3.7): كلمة المرور في SecureStore فقط، لا هنا ولا في النسخ الاحتياطي
+    val proxyEnabled: Boolean = false,
+    val proxyType: String = "http", // http / socks5
+    val proxyHost: String = "",
+    val proxyPort: Int = 0,
+    val proxyUser: String = ""
+)
+
+/** بروكسي محفوظ في قائمة عبد لاختياره عند تحرير حساب. كلمة المرور مشفرة في SecureStore. */
+internal data class ProxyEntry(
+    val id: String,
+    val type: String = "http",
+    val host: String,
+    val port: Int,
+    val user: String = ""
 )
 
 internal data class TaskItem(
@@ -160,7 +175,8 @@ internal data class AppData(
     val nextUpdateId: Long = 1L,
     val nextChatId: Long = 1001L,
     val hostedLinks: List<HostedBotLink> = emptyList(),
-    val customReadyTemplates: List<ReadyTemplate> = emptyList()
+    val customReadyTemplates: List<ReadyTemplate> = emptyList(),
+    val proxies: List<ProxyEntry> = emptyList()
 )
 
 /** ربط بوت محلي ببوت مستضاف على Cloudflare. توكن البوت المستضاف في SecureStore فقط، لا هنا. */
@@ -469,6 +485,11 @@ internal object Store {
                     put("id", a.id); put("name", a.name); put("emailLabel", a.emailLabel)
                     put("role", a.role); put("group", a.group); put("colorHex", a.colorHex)
                     put("notes", a.notes); put("status", a.status); put("lastOpened", a.lastOpened)
+                    if (includePin) {
+                        put("proxyEnabled", a.proxyEnabled); put("proxyType", a.proxyType)
+                        put("proxyHost", a.proxyHost); put("proxyPort", a.proxyPort)
+                        put("proxyUser", a.proxyUser)
+                    }
                 })
             }
         })
@@ -646,6 +667,16 @@ internal object Store {
                 })
             }
         })
+        if (includePin) {
+            o.put("proxies", JSONArray().apply {
+                d.proxies.forEach { e ->
+                    put(JSONObject().apply {
+                        put("id", e.id); put("type", e.type); put("host", e.host)
+                        put("port", e.port); put("user", e.user)
+                    })
+                }
+            })
+        }
         o.put("nextUpdateId", d.nextUpdateId)
         o.put("nextChatId", d.nextChatId)
         o.put("mergeNote", d.mergeNote)
@@ -680,7 +711,12 @@ internal object Store {
                 emailLabel = a.optString("emailLabel"), role = a.optString("role", "منفذ"),
                 group = a.optString("group", "عام"), colorHex = a.optString("colorHex", "#0E7C66"),
                 notes = a.optString("notes"), status = a.optString("status", "جاهز"),
-                lastOpened = a.optLong("lastOpened", 0L)
+                lastOpened = a.optLong("lastOpened", 0L),
+                proxyEnabled = a.optBoolean("proxyEnabled", false),
+                proxyType = a.optString("proxyType", "http"),
+                proxyHost = a.optString("proxyHost"),
+                proxyPort = a.optInt("proxyPort", 0),
+                proxyUser = a.optString("proxyUser")
             )
         }
         val tasks = mutableListOf<TaskItem>()
@@ -920,7 +956,18 @@ internal object Store {
                 maxTurns = t.optInt("maxTurns", 6).coerceIn(1, 50), builtin = false
             )
         }
+        val proxies = mutableListOf<ProxyEntry>()
+        val pxa = arr("proxies")
+        for (i in 0 until pxa.length()) {
+            val e = pxa.getJSONObject(i)
+            proxies += ProxyEntry(
+                id = e.optString("id", newId()), type = e.optString("type", "http"),
+                host = e.optString("host"), port = e.optInt("port", 0),
+                user = e.optString("user")
+            )
+        }
         return AppData(
+            proxies = proxies,
             customReadyTemplates = customReadyTemplates,
             hostedLinks = hostedLinks,
             accounts = accounts, tasks = tasks, rooms = rooms, queue = queue,
