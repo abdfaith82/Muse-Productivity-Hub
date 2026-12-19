@@ -18,7 +18,7 @@ export interface Env {
   ADMIN_TOKEN?: string;
 }
 
-const VERSION = "3.15";
+const VERSION = "3.16";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -1678,6 +1678,12 @@ export class ChatRoom {
       reply_to TEXT, buttons TEXT, created INTEGER)`);
     addColumnIfMissing(this.sql, "messages", "from_username", "TEXT");
     addColumnIfMissing(this.sql, "messages", "source", "TEXT DEFAULT ''");
+    // v3.16: تفاعلات وتعديل وحذف ناعم وتثبيت — أعمدة اختيارية بتوافق خلفي
+    addColumnIfMissing(this.sql, "messages", "reactions", "TEXT DEFAULT ''");
+    addColumnIfMissing(this.sql, "messages", "edited", "INTEGER DEFAULT 0");
+    addColumnIfMissing(this.sql, "messages", "deleted", "INTEGER DEFAULT 0");
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS room_meta(
+      key TEXT PRIMARY KEY, value TEXT)`);
   }
   private insertMessage(b: any, strictReply = false): any {
     const replyTo = String(b.reply_to || "");
@@ -1753,6 +1759,61 @@ export class ChatRoom {
         const msg = this.insertMessage(b, Boolean(b.strict_reply));
         this.broadcast({ type: "message", message: msg });
         return json({ ok: true, message: msg });
+      }
+      if (url.pathname === "/pin" && req.method === "GET") {
+        const rows = this.sql.exec(
+          "SELECT value FROM room_meta WHERE key='pinned_message_id'"
+        ).toArray() as any[];
+        return json({ ok: true, pinned_message_id: rows.length ? String(rows[0].value || "") : "" });
+      }
+      if (url.pathname === "/pin" && req.method === "POST") {
+        const b = await readBody(req);
+        const mid = String(b.message_id || "");
+        if (mid) {
+          const exists = this.sql.exec("SELECT id FROM messages WHERE id=?", mid).toArray();
+          if (!exists.length) return err("الرسالة غير موجودة في الغرفة", 404);
+        }
+        this.sql.exec(
+          "INSERT INTO room_meta(key,value) VALUES('pinned_message_id',?) " +
+          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", mid
+        );
+        this.broadcast({ type: "pin", pinned_message_id: mid });
+        return json({ ok: true, pinned_message_id: mid });
+      }
+      const msgAction = url.pathname.match(/^\/messages\/([^/]+)\/(react|edit|delete)$/);
+      if (msgAction && req.method === "POST") {
+        const mid = decodeURIComponent(msgAction[1]);
+        const action = msgAction[2];
+        const rows = this.sql.exec("SELECT * FROM messages WHERE id=?", mid).toArray() as any[];
+        if (!rows.length) return err("الرسالة غير موجودة في الغرفة", 404);
+        const b = await readBody(req);
+        if (action === "react") {
+          const emoji = String(b.emoji || "").slice(0, 8);
+          if (!emoji) return err("emoji مطلوب");
+          const map = new Map<string, number>();
+          for (const part of String(rows[0].reactions || "").split(",")) {
+            const i = part.lastIndexOf(":");
+            if (i > 0) map.set(part.slice(0, i), Number(part.slice(i + 1)) || 0);
+          }
+          const next = (map.get(emoji) || 0) + (b.remove ? -1 : 1);
+          if (next <= 0) map.delete(emoji); else map.set(emoji, next);
+          const reactions = [...map.entries()].map(([e, c]) => `${e}:${c}`).join(",");
+          this.sql.exec("UPDATE messages SET reactions=? WHERE id=?", reactions, mid);
+          this.broadcast({ type: "react", message_id: mid, reactions });
+          return json({ ok: true, message_id: mid, reactions });
+        }
+        if (action === "edit") {
+          const text = validateText(b.text);
+          const edited = Date.now();
+          this.sql.exec("UPDATE messages SET text=?, edited=? WHERE id=?", text, edited, mid);
+          this.broadcast({ type: "edit", message_id: mid, text, edited });
+          return json({ ok: true, message_id: mid, text, edited });
+        }
+        this.sql.exec(
+          "UPDATE messages SET deleted=1, text='' WHERE id=?", mid
+        );
+        this.broadcast({ type: "delete", message_id: mid });
+        return json({ ok: true, message_id: mid, deleted: true });
       }
       if (url.pathname === "/broadcast" && req.method === "POST") {
         // حدث عابر فقط (كتابة/إجابة زر): يبث للمقابس ولا يُخزن.
@@ -2367,6 +2428,31 @@ async function handleAdminApi(req: Request, env: Env, url: URL): Promise<Respons
       from_username: "",
     }));
     return json(data, status);
+  }
+  // v3.16: تفاعل/تعديل/حذف رسالة وتثبيت في غرفة مستضافة
+  const msgAdmin = path.match(/^\/api\/rooms\/([^/]+)\/messages\/([^/]+)\/(react|edit|delete)$/);
+  if (msgAdmin && req.method === "POST") {
+    const roomId = decodeURIComponent(msgAdmin[1]);
+    const { data: roomData } = await registryCall(
+      env, `/internal/room?id=${encodeURIComponent(roomId)}`
+    );
+    if (!roomData.ok) return err("الغرفة غير موجودة — افتح قائمة الغرف وحدّثها ثم أعد المحاولة", 404);
+    return roomStub(env, roomData.room.id).fetch(
+      `https://room/messages/${encodeURIComponent(decodeURIComponent(msgAdmin[2]))}/${msgAdmin[3]}`,
+      postJson(await readBody(req))
+    );
+  }
+  const pinAdmin = path.match(/^\/api\/rooms\/([^/]+)\/pin$/);
+  if (pinAdmin && (req.method === "POST" || req.method === "GET")) {
+    const roomId = decodeURIComponent(pinAdmin[1]);
+    const { data: roomData } = await registryCall(
+      env, `/internal/room?id=${encodeURIComponent(roomId)}`
+    );
+    if (!roomData.ok) return err("الغرفة غير موجودة — افتح قائمة الغرف وحدّثها ثم أعد المحاولة", 404);
+    return roomStub(env, roomData.room.id).fetch(
+      "https://room/pin",
+      req.method === "POST" ? postJson(await readBody(req)) : undefined
+    );
   }
   const roomMatch = path.match(/^\/api\/rooms\/([^/]+)\/(messages|ws)$/);
   if (roomMatch) {

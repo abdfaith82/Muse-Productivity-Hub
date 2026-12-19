@@ -466,12 +466,15 @@ internal fun ChatRoomsScreen(
     }
     var creating by remember { mutableStateOf(false) }
     var templateName by remember { mutableStateOf("") }
+    var showArchived by remember { mutableStateOf(false) }
+    var showLinkWizard by remember { mutableStateOf(false) }
     val room = data.chatRoomById(selectedRoomId ?: "")
     BackHandler(enabled = room != null) { selectedRoomId = null }
     if (room != null) {
         ChatRoomDetail(
             data = data, room = room, update = update,
             openAccount = openAccount, showNotice = showNotice,
+            go = go,
             onBack = { selectedRoomId = null }
         )
         return
@@ -494,6 +497,16 @@ internal fun ChatRoomsScreen(
                 Text("＋ إنشاء غرفة شات")
             }
             Gap(6)
+            // v3.16: ربط بضغطة واحدة من قائمة الغرف
+            val ctxW = LocalContext.current
+            if (data.settings.hostedUrl.isNotBlank() && SecureStore.hasSecret(ctxW, "hosted-admin")) {
+                OutlinedButton(
+                    onClick = { showLinkWizard = true },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("🔗 اربط بوتًا الآن — معالج بضغطة واحدة") }
+                Gap(6)
+            }
+            Gap(6)
             Text("قوالب غرف جاهزة (تختار البوتات عند الإنشاء):", fontSize = 13.sp, fontWeight = FontWeight.Bold)
             SmallButtons(
                 "🛠 فريق تطوير" to { templateName = "فريق تطوير"; creating = true },
@@ -506,9 +519,23 @@ internal fun ChatRoomsScreen(
                 EmptyHint("لا غرف محلية بعد. أنشئ بوتين على الأقل من تبويب البوتات، ثم اصنع أول غرفة واذكر بوتًا بمنشن @username.")
             }
             Gap(6)
-            SectionTitle("الغرف المحلية 📱")
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(modifier = Modifier.weight(1f)) {
+                    SectionTitle(if (showArchived) "الغرف المؤرشفة 🗄" else "الغرف المحلية 📱")
+                }
+                TextButton(onClick = { showArchived = !showArchived }) {
+                    Text(if (showArchived) "النشطة" else "المؤرشفة (${data.chatRooms.count { it.archived }})")
+                }
+            }
         }
-        items(data.chatRooms) { r ->
+        items(
+            data.chatRooms.filter { it.archived == showArchived }
+                .sortedWith(compareByDescending<ChatRoomDef> { it.pinnedRoom }
+                    .thenByDescending { r0 ->
+                        data.chatMsgs.lastOrNull { it.roomId == r0.id }?.createdAt ?: r0.createdAt
+                    }),
+            key = { it.id }
+        ) { r ->
             val last = data.chatMsgs.lastOrNull { it.roomId == r.id }
             val typing = data.typingBots.any {
                 it.split('|').getOrNull(1) == r.id &&
@@ -519,7 +546,16 @@ internal fun ChatRoomsScreen(
                     .clickable { selectedRoomId = r.id }
             ) {
                 Column(modifier = Modifier.padding(14.dp)) {
-                    Text("💬 ${r.name}  •  محلية", fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                    val unread = data.chatMsgs.count {
+                        it.roomId == r.id && it.fromBotId.isNotBlank() && it.createdAt > r.lastReadAt
+                    }
+                    Text(
+                        (if (r.pinnedRoom) "📌 " else "💬 ") + r.name + "  •  محلية" +
+                            (if (r.muted) "  🔇" else "") +
+                            (if (unread > 0) "  •  $unread غير مقروءة 🔴" else "") +
+                            (if (r.draft.isNotBlank()) "  •  ✏️ مسودة" else ""),
+                        fontWeight = FontWeight.Bold, fontSize = 17.sp
+                    )
                     Text(
                         "${r.mode} • ${r.memberBotIds.size} بوت • chat_id=${r.chatId}" +
                             if (typing) " • يكتب الآن…" else "",
@@ -537,6 +573,24 @@ internal fun ChatRoomsScreen(
                             fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp)
                         )
                     }
+                    // v3.16: تثبيت/كتم/أرشفة غرفة
+                    SmallButtons(
+                        (if (r.pinnedRoom) "📌 إلغاء التثبيت" else "📌 تثبيت") to {
+                            update(data.copy(chatRooms = data.chatRooms.map {
+                                if (it.id == r.id) it.copy(pinnedRoom = !it.pinnedRoom) else it
+                            }))
+                        },
+                        (if (r.muted) "🔔 إلغاء الكتم" else "🔇 كتم") to {
+                            update(data.copy(chatRooms = data.chatRooms.map {
+                                if (it.id == r.id) it.copy(muted = !it.muted) else it
+                            }))
+                        },
+                        (if (r.archived) "📤 إخراج من الأرشيف" else "🗄 أرشفة") to {
+                            update(data.copy(chatRooms = data.chatRooms.map {
+                                if (it.id == r.id) it.copy(archived = !it.archived) else it
+                            }))
+                        }
+                    )
                 }
             }
         }
@@ -561,6 +615,18 @@ internal fun ChatRoomsScreen(
         }
         Gap(24)
     }
+    }
+    if (showLinkWizard) {
+        val ctxW2 = LocalContext.current
+        LinkWizardDialog(
+            data = data, update = update,
+            url = data.settings.hostedUrl,
+            adminToken = { SecureStore.secret(ctxW2, "hosted-admin") },
+            hostedRoom = null,
+            showNotice = showNotice,
+            onDismiss = { showLinkWizard = false },
+            onDone = { }
+        )
     }
     if (creating) {
         ChatRoomFormDialog(
@@ -680,12 +746,21 @@ private fun ChatRoomDetail(
     update: (AppData) -> Unit,
     openAccount: (Account) -> Unit,
     showNotice: (String) -> Unit,
+    go: (Screen) -> Unit = {},
     onBack: () -> Unit
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    var input by remember { mutableStateOf("") }
+    // v3.16: مسودة محفوظة لكل غرفة تُستعاد عند العودة
+    var input by remember(room.id) { mutableStateOf(room.draft) }
     var search by remember { mutableStateOf("") }
+    var searchFilter by remember { mutableStateOf("الكل") }
+    var showTools by remember { mutableStateOf(false) }
+    var showPollCreate by remember { mutableStateOf(false) }
+    var editingMsg by remember { mutableStateOf<ChatMsg?>(null) }
+    var editText by remember { mutableStateOf("") }
+    var visibleCount by remember(room.id) { mutableStateOf(100) }
+    var myReactions by remember(room.id) { mutableStateOf<Set<String>>(emptySet()) }
     var editing by remember { mutableStateOf(false) }
     var replyTo by remember { mutableStateOf<ChatMsg?>(null) }
     var captureFor by remember { mutableStateOf<BotDef?>(null) }
@@ -698,8 +773,17 @@ private fun ChatRoomDetail(
     var showSearch by remember { mutableStateOf(false) }
     var showRoomMenu by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
-    val msgs = data.chatMsgs.filter { it.roomId == room.id }
+    val allMsgs = data.chatMsgs.filter { it.roomId == room.id }
+    val msgs = allMsgs
         .filter { search.isBlank() || it.text.contains(search, true) || it.fromName.contains(search, true) }
+        .filter {
+            when (searchFilter) {
+                "ملفات" -> it.attachmentName.isNotBlank()
+                "روابط" -> it.text.contains("http://") || it.text.contains("https://")
+                "استطلاعات" -> it.pollId.isNotBlank()
+                else -> true
+            }
+        }
     val typingNames = data.typingBots
         .filter {
             it.split('|').getOrNull(1) == room.id &&
@@ -710,6 +794,25 @@ private fun ChatRoomDetail(
 
     LaunchedEffect(msgs.size) {
         if (msgs.isNotEmpty()) listState.animateScrollToItem(msgs.lastIndex)
+    }
+    // v3.16: فتح الغرفة يصفّر غير المقروء، والمسودة تُحفظ أثناء الكتابة
+    LaunchedEffect(room.id) {
+        val now = System.currentTimeMillis()
+        if (room.lastReadAt < now) {
+            update(data.copy(chatRooms = data.chatRooms.map {
+                if (it.id == room.id) it.copy(lastReadAt = now) else it
+            }))
+        }
+    }
+    LaunchedEffect(input) {
+        delay(600)
+        val cur = Store.load(ctx)
+        val curRoom = cur.chatRoomById(room.id)
+        if (curRoom != null && curRoom.draft != input) {
+            update(cur.copy(chatRooms = cur.chatRooms.map {
+                if (it.id == room.id) it.copy(draft = input) else it
+            }))
+        }
     }
 
     fun runEngine(triggerId: String, summary: String) {
@@ -737,6 +840,11 @@ private fun ChatRoomDetail(
         val clean = text.trim()
         if (clean.isBlank()) return
         when {
+            clean == "/poll" -> {
+                showPollCreate = true
+                input = ""
+                return
+            }
             clean == "/stop" -> {
                 EngineControl.stopAll()
                 showNotice("أُوقف كل تشغيل تلقائي فورًا.")
@@ -744,7 +852,7 @@ private fun ChatRoomDetail(
                 return
             }
             clean == "/help" -> {
-                showNotice("أوامر الغرفة: /all نص = مناداة كل البوتات، /status، /pin آخر رسالة، /export محضر، /stop إيقاف فوري. أو اذكر بوتًا @username.")
+                showNotice("أوامر الغرفة: /all نص، /poll استطلاع، /status، /pin تثبيت، /export محضر، /stop إيقاف فوري. أو اذكر بوتًا @username.")
                 input = ""
                 return
             }
@@ -890,8 +998,13 @@ private fun ChatRoomDetail(
                     Field("🔍 بحث في الغرفة", search, { search = it })
                 }
                 HGap(6)
-                IconActionButton("✖", onClick = { showSearch = false; search = "" })
+                IconActionButton("✖", onClick = { showSearch = false; search = ""; searchFilter = "الكل" })
             }
+            SmallButtons(
+                *listOf("الكل", "ملفات", "روابط", "استطلاعات").map { f ->
+                    (if (searchFilter == f) "✅ $f" else f) to { searchFilter = f }
+                }.toTypedArray()
+            )
         }
         LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (msgs.isEmpty()) {
@@ -899,7 +1012,15 @@ private fun ChatRoomDetail(
                     EmptyHint("ابدأ برسالة واذكر بوتًا مثل @username، أو /all لينادي الجميع. في أنماط البث وخط الإنتاج والمناظرة ترد النماذج التلقائية على رسالتك مباشرة.")
                 }
             }
-            items(msgs) { msg ->
+            if (msgs.size > visibleCount) {
+                item {
+                    OutlinedButton(
+                        onClick = { visibleCount += 100 },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("⬆️ عرض رسائل أقدم (${msgs.size - visibleCount} متبقية)") }
+                }
+            }
+            items(msgs.takeLast(visibleCount), key = { it.id }) { msg ->
                 val bot = data.botById(msg.fromBotId)
                 val mine = msg.fromBotId.isBlank()
                 Row(
@@ -938,7 +1059,30 @@ private fun ChatRoomDetail(
                                     )
                                 }
                             }
-                            Text(msg.text, fontSize = 14.sp)
+                            if (msg.deleted) {
+                                Text("🗑 حُذفت هذه الرسالة", fontSize = 13.sp)
+                            } else {
+                                Text(msg.text, fontSize = 14.sp)
+                            }
+                            if (msg.pollId.isNotBlank()) {
+                                data.polls.firstOrNull { it.id == msg.pollId }?.let { poll ->
+                                    PollCard(poll) { choice ->
+                                        val votes = poll.votes.toMutableList()
+                                        while (votes.size < poll.options.size) votes += 0
+                                        if (poll.myVote in votes.indices) {
+                                            votes[poll.myVote] = (votes[poll.myVote] - 1).coerceAtLeast(0)
+                                        }
+                                        if (choice in votes.indices) votes[choice] += 1
+                                        update(data.copy(polls = data.polls.map {
+                                            if (it.id == poll.id) it.copy(votes = votes, myVote = choice) else it
+                                        }))
+                                    }
+                                }
+                            }
+                            // v3.16: معاينة وسائط المرفق داخل الفقاعة
+                            msg.attachmentId.split(',').map { it.trim() }
+                                .mapNotNull { id -> data.attachments.firstOrNull { it.id == id } }
+                                .forEach { att -> AttachmentPreview(att) }
                             if (msg.buttons.isNotEmpty()) {
                                 Gap(4)
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1010,7 +1154,36 @@ private fun ChatRoomDetail(
                                 TextButton(onClick = { copyText(ctx, "message", msg.text) }) {
                                     Text("نسخ", fontSize = 12.sp)
                                 }
+                                TextButton(onClick = { shareText(ctx, "رسالة غرفة ${room.name}", msg.text) }) {
+                                    Text("مشاركة", fontSize = 12.sp)
+                                }
+                                if (mine && !msg.deleted) {
+                                    TextButton(onClick = { editingMsg = msg; editText = msg.text }) {
+                                        Text("تعديل", fontSize = 12.sp)
+                                    }
+                                    TextButton(onClick = {
+                                        update(data.copy(chatMsgs = data.chatMsgs.map {
+                                            if (it.id == msg.id) it.copy(deleted = true, text = "") else it
+                                        }))
+                                    }) { Text("حذف", fontSize = 12.sp) }
+                                }
                             }
+                            if (msg.editedAt > 0) Text("✏️ عُدّلت", fontSize = 10.sp)
+                            ReactionRow(
+                                reactions = msg.reactions,
+                                myReactions = myReactions.filter { it.startsWith(msg.id + "|") }
+                                    .map { it.substringAfter('|') }.toSet(),
+                                onToggle = { emoji ->
+                                    val key = msg.id + "|" + emoji
+                                    val add = key !in myReactions
+                                    myReactions = if (add) myReactions + key else myReactions - key
+                                    update(data.copy(chatMsgs = data.chatMsgs.map {
+                                        if (it.id == msg.id) it.copy(
+                                            reactions = toggleReaction(it.reactions, emoji, add)
+                                        ) else it
+                                    }))
+                                }
+                            )
                         }
                     }
                 }
@@ -1025,7 +1198,14 @@ private fun ChatRoomDetail(
                 TextButton(onClick = { replyTo = null }) { Text("إلغاء") }
             }
         }
-        // شريط كتابة واحد مدمج (v3.13): إرفاق وتسجيل وحقل وإرسال
+        // v3.16: إكمال منشن وأوامر أثناء الكتابة
+        SuggestBar(
+            input = input,
+            usernames = room.memberBotIds.mapNotNull { data.botById(it)?.username },
+            commands = ROOM_COMMANDS,
+            onPick = { input = it }
+        )
+        // شريط كتابة واحد مدمج (v3.13): أدوات وإرفاق وتسجيل وحقل وإرسال
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth()
@@ -1033,6 +1213,7 @@ private fun ChatRoomDetail(
                 .background(MaterialTheme.colorScheme.surfaceVariant)
                 .padding(horizontal = 6.dp, vertical = 2.dp)
         ) {
+            IconActionButton("🧰", onClick = { showTools = true })
             AttachFilesButton(compact = true) { uris ->
                 scope.launch(Dispatchers.IO) {
                     val imported = mutableListOf<RoomAttachment>()
@@ -1212,6 +1393,66 @@ private fun ChatRoomDetail(
                 sendAsAbd("/export")
             },
             onDismiss = { showAttList = false }
+        )
+    }
+    // v3.16: لوحة أدوات الغرفة — كل الأدوات الضرورية دون تغطية الرسائل
+    if (showTools) {
+        val attCount = data.attachments.count { it.roomKey == room.id || it.roomKey == "pending" }
+        ActionsSheetDialog(
+            title = "🧰 أدوات غرفة ${room.name}",
+            actions = listOf(
+                Triple("📎", "ملفات الغرفة ($attCount) — إرفاق ودراسة") { showAttList = true },
+                Triple("📊", "استطلاع رأي") { showPollCreate = true },
+                Triple("📣", "بث للجميع /all") { input = "/all " },
+                Triple("🔍", "بحث وفلاتر") { showSearch = true },
+                Triple("🧩", "قوالب جاهزة وفريق") { go(Screen.READYTEMPLATES) },
+                Triple("🎙", "قائد صوتي") { go(Screen.DASHBOARD) },
+                Triple("✅", "فحص جاهزية المنظومة") { go(Screen.READINESS) },
+                Triple("📤", "تصدير المحضر") { sendAsAbd("/export") },
+                Triple("✏️", "تحرير الغرفة") { editing = true },
+                Triple("⏹", "إيقاف فوري لكل تشغيل") {
+                    EngineControl.stopAll()
+                    showNotice("أُوقف كل تشغيل تلقائي فورًا.")
+                }
+            ),
+            onDismiss = { showTools = false }
+        )
+    }
+    if (showPollCreate) {
+        PollCreateDialog(
+            onDismiss = { showPollCreate = false },
+            onCreate = { question, options ->
+                val poll = RoomPoll(
+                    id = newId(), roomKey = room.id, question = question,
+                    options = options, votes = List(options.size) { 0 }
+                )
+                val (d2, _) = data.copy(polls = data.polls + poll).postChatMessage(
+                    room, null, "📊 استطلاع: $question", pollId = poll.id
+                )
+                update(d2)
+                showPollCreate = false
+            }
+        )
+    }
+    editingMsg?.let { msg ->
+        AlertDialog(
+            onDismissRequest = { editingMsg = null },
+            title = { Text("✏️ تعديل رسالتك") },
+            text = { Field("نص الرسالة", editText, { editText = it }, singleLine = false, minLines = 3) },
+            confirmButton = {
+                Button(
+                    enabled = editText.isNotBlank(),
+                    onClick = {
+                        update(data.copy(chatMsgs = data.chatMsgs.map {
+                            if (it.id == msg.id) it.copy(
+                                text = editText.trim(), editedAt = System.currentTimeMillis()
+                            ) else it
+                        }))
+                        editingMsg = null
+                    }
+                ) { Text("حفظ التعديل") }
+            },
+            dismissButton = { TextButton(onClick = { editingMsg = null }) { Text("إلغاء") } }
         )
     }
     captureFor?.let { muse ->
@@ -1436,7 +1677,20 @@ internal fun HostedRoomsPanel(
     var brokenLinks by remember { mutableStateOf<Set<String>>(emptySet()) }
     val dataState = androidx.compose.runtime.rememberUpdatedState(data)
     var roomName by remember { mutableStateOf("") }
-    var messages by remember { mutableStateOf<List<String>>(emptyList()) }
+    // v3.16: رسائل مستضافة غنية بدل أسطر نصية
+    var messages by remember { mutableStateOf<List<HostedMsg>>(emptyList()) }
+    var pinnedId by remember { mutableStateOf("") }
+    var hostedSearch by remember { mutableStateOf("") }
+    var hostedFilter by remember { mutableStateOf("الكل") }
+    var showHostedSearch by remember { mutableStateOf(false) }
+    var showHostedTools by remember { mutableStateOf(false) }
+    var showHostedWizard by remember { mutableStateOf(false) }
+    var showHostedPoll by remember { mutableStateOf(false) }
+    var hostedReplyTo by remember { mutableStateOf<HostedMsg?>(null) }
+    var hostedEditing by remember { mutableStateOf<HostedMsg?>(null) }
+    var hostedEditText by remember { mutableStateOf("") }
+    var hostedVisible by remember { mutableStateOf(100) }
+    var hostedMyReactions by remember { mutableStateOf<Set<String>>(emptySet()) }
     var input by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
     var loadError by remember { mutableStateOf<String?>(null) }
@@ -1473,10 +1727,14 @@ internal fun HostedRoomsPanel(
         val room = selectedRoom ?: return
         scope.launch(Dispatchers.IO) {
             try {
-                val list = HostedClient.messages(url, token(), room.id)
-                withContext(Dispatchers.Main) { messages = list }
+                val list = HostedClient.messagesRich(url, token(), room.id)
+                val pin = try { HostedClient.pinnedMessage(url, token(), room.id) }
+                    catch (e: Exception) { "" }
+                withContext(Dispatchers.Main) { messages = list; pinnedId = pin }
             } catch (e: Exception) {
-                withContext(Dispatchers.Main) { showNotice("تعذر جلب الرسائل: ${e.message}") }
+                withContext(Dispatchers.Main) {
+                    showNotice("تعذر جلب الرسائل: " + diagnoseLinkError(e))
+                }
             }
         }
     }
@@ -1639,6 +1897,26 @@ internal fun HostedRoomsPanel(
     }
 
     LaunchedEffect(url) { if (autoLoad) refreshRooms() }
+    // v3.16: مسودة كل غرفة مستضافة محفوظة محليًا
+    LaunchedEffect(selectedRoom?.id) {
+        val rid = selectedRoom?.id
+        input = if (rid == null) "" else
+            dataState.value.hostedDrafts.firstOrNull { it.roomKey == rid }?.text ?: ""
+        hostedVisible = 100
+        hostedReplyTo = null
+    }
+    LaunchedEffect(input, selectedRoom?.id) {
+        val rid = selectedRoom?.id ?: return@LaunchedEffect
+        delay(600)
+        val cur = dataState.value
+        val existing = cur.hostedDrafts.firstOrNull { it.roomKey == rid }?.text ?: ""
+        if (existing != input) {
+            update(cur.copy(hostedDrafts =
+                cur.hostedDrafts.filter { it.roomKey != rid } +
+                    if (input.isBlank()) emptyList() else listOf(RoomDraft(rid, input))
+            ))
+        }
+    }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1698,8 +1976,12 @@ internal fun HostedRoomsPanel(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("☁️ ${room.name}", fontWeight = FontWeight.Bold, fontSize = 17.sp, maxLines = 1)
-                    Text("غرفة مستضافة • ${messages.size} رسالة", fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.primary, maxLines = 1)
+                    Text(
+                        "غرفة مستضافة • ${messages.size} رسالة" +
+                            if (bridgeBusy != null) " • 🤖 $bridgeBusy يكتب الآن…" else "",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.primary, maxLines = 1
+                    )
                 }
                 IconActionButton("⋮", onClick = { showHostedMenu = true })
             }
@@ -1710,7 +1992,11 @@ internal fun HostedRoomsPanel(
                 ActionsSheetDialog(
                     title = "☁️ ${room.name}",
                     actions = listOf(
+                        Triple("🔗", "اربط بوتًا الآن — معالج بضغطة") { showHostedWizard = true },
+                        Triple("🧰", "لوحة أدوات الغرفة") { showHostedTools = true },
                         Triple("📎", "ملفات الغرفة ($attCount)") { showHostedAttList = true },
+                        Triple("🔍", "بحث وفلاتر") { showHostedSearch = true },
+                        Triple("📊", "استطلاع رأي") { showHostedPoll = true },
                         Triple("🔄", "تحديث الرسائل") { refreshMessages() },
                         Triple("📤", "تصدير محضر الدراسة") { showHostedAttList = true },
                         Triple("⏹", "إيقاف فوري لكل تشغيل") {
@@ -1721,14 +2007,174 @@ internal fun HostedRoomsPanel(
                     onDismiss = { showHostedMenu = false }
                 )
             }
-            if (messages.isEmpty()) EmptyHint("لا رسائل بعد في هذه الغرفة المستضافة.")
-            messages.forEach { line ->
-                Card(modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
-                    Text(line, fontSize = 14.sp, modifier = Modifier.padding(12.dp))
+            val pinnedMsg = messages.firstOrNull { it.id == pinnedId }
+            if (pinnedMsg != null) {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer
+                    ),
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                ) {
+                    Text(
+                        "📌 ${pinnedMsg.fromName}: ${pinnedMsg.text.take(180)}",
+                        fontSize = 13.sp, modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+            if (showHostedSearch) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        Field("🔍 بحث في الغرفة", hostedSearch, { hostedSearch = it })
+                    }
+                    HGap(6)
+                    IconActionButton("✖", onClick = {
+                        showHostedSearch = false; hostedSearch = ""; hostedFilter = "الكل"
+                    })
+                }
+                SmallButtons(
+                    *listOf("الكل", "ملفات", "روابط", "استطلاعات").map { f ->
+                        (if (hostedFilter == f) "✅ $f" else f) to { hostedFilter = f }
+                    }.toTypedArray()
+                )
+            }
+            val shownMsgs = messages
+                .filter {
+                    hostedSearch.isBlank() || it.text.contains(hostedSearch, true) ||
+                        it.fromName.contains(hostedSearch, true)
+                }
+                .filter {
+                    when (hostedFilter) {
+                        "ملفات" -> it.text.contains("[مرفق #")
+                        "روابط" -> it.text.contains("http://") || it.text.contains("https://")
+                        "استطلاعات" -> it.text.contains("📊 استطلاع")
+                        else -> true
+                    }
+                }
+            if (shownMsgs.isEmpty()) EmptyHint("لا رسائل بعد في هذه الغرفة المستضافة.")
+            if (shownMsgs.size > hostedVisible) {
+                OutlinedButton(
+                    onClick = { hostedVisible += 100 },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("⬆️ عرض رسائل أقدم (${shownMsgs.size - hostedVisible} متبقية)") }
+            }
+            shownMsgs.takeLast(hostedVisible).forEach { msg ->
+                val mine = msg.fromBotId.isBlank()
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                    horizontalArrangement = if (mine) Arrangement.End else Arrangement.Start
+                ) {
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (mine) MaterialTheme.colorScheme.primaryContainer
+                            else MaterialTheme.colorScheme.secondaryContainer
+                        ),
+                        modifier = Modifier.fillMaxWidth(0.9f)
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text(
+                                msg.fromName +
+                                    if (msg.fromUsername.isNotBlank()) " @${msg.fromUsername}" else "",
+                                fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            if (msg.replyTo.isNotBlank()) {
+                                val parent = messages.firstOrNull { it.id == msg.replyTo }
+                                if (parent != null) {
+                                    Text(
+                                        "↩ رد على ${parent.fromName}: ${parent.text.take(80)}",
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            }
+                            if (msg.deleted) Text("🗑 حُذفت هذه الرسالة", fontSize = 13.sp)
+                            else Text(msg.text, fontSize = 14.sp)
+                            // معاينة مرفقات الدراسة المرفقة بهذه الرسالة
+                            Regex("\\[مرفق #([^\\] ]+)").findAll(msg.text)
+                                .map { it.groupValues[1] }
+                                .mapNotNull { id -> data.attachments.firstOrNull { it.id == id } }
+                                .forEach { att -> AttachmentPreview(att) }
+                            Row {
+                                Text(
+                                    fmtDate(msg.created) + if (msg.edited > 0) " • ✏️ عُدّلت" else "",
+                                    fontSize = 11.sp, modifier = Modifier.weight(1f)
+                                )
+                                TextButton(onClick = { hostedReplyTo = msg }) {
+                                    Text("رد", fontSize = 12.sp)
+                                }
+                                TextButton(onClick = {
+                                    runAsync({
+                                        HostedClient.pinMessage(url, token(), room.id, msg.id)
+                                        "ثُبتت الرسالة 📌"
+                                    }, after = { refreshMessages() })
+                                }) { Text("تثبيت", fontSize = 12.sp) }
+                                TextButton(onClick = { copyText(ctx, "message", msg.text) }) {
+                                    Text("نسخ", fontSize = 12.sp)
+                                }
+                                TextButton(onClick = { shareText(ctx, "رسالة ${room.name}", msg.text) }) {
+                                    Text("مشاركة", fontSize = 12.sp)
+                                }
+                                if (mine && !msg.deleted) {
+                                    TextButton(onClick = {
+                                        hostedEditing = msg; hostedEditText = msg.text
+                                    }) { Text("تعديل", fontSize = 12.sp) }
+                                    TextButton(onClick = {
+                                        runAsync({
+                                            HostedClient.deleteMessage(url, token(), room.id, msg.id)
+                                            "حُذفت الرسالة 🗑"
+                                        }, after = { refreshMessages() })
+                                    }) { Text("حذف", fontSize = 12.sp) }
+                                }
+                            }
+                            ReactionRow(
+                                reactions = msg.reactions,
+                                myReactions = hostedMyReactions
+                                    .filter { it.startsWith(msg.id + "|") }
+                                    .map { it.substringAfter('|') }.toSet(),
+                                onToggle = { emoji ->
+                                    val key = msg.id + "|" + emoji
+                                    val add = key !in hostedMyReactions
+                                    hostedMyReactions =
+                                        if (add) hostedMyReactions + key else hostedMyReactions - key
+                                    messages = messages.map {
+                                        if (it.id == msg.id) it.copy(
+                                            reactions = toggleReaction(it.reactions, emoji, add)
+                                        ) else it
+                                    }
+                                    scope.launch(Dispatchers.IO) {
+                                        try {
+                                            HostedClient.reactMessage(
+                                                url, token(), room.id, msg.id, emoji, !add
+                                            )
+                                        } catch (e: Exception) {
+                                            withContext(Dispatchers.Main) {
+                                                showNotice(diagnoseLinkError(e))
+                                                refreshMessages()
+                                            }
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    }
                 }
             }
             Gap(6)
-            // شريط كتابة واحد مدمج (v3.13): إرفاق وتسجيل وحقل وإرسال
+            if (hostedReplyTo != null) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "↩ ترد على ${hostedReplyTo?.fromName}: ${hostedReplyTo?.text?.take(60)}",
+                        fontSize = 12.sp, modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = { hostedReplyTo = null }) { Text("إلغاء") }
+                }
+            }
+            SuggestBar(
+                input = input,
+                usernames = data.hostedLinks.map { it.username },
+                commands = ROOM_COMMANDS,
+                onPick = { input = it }
+            )
+            // شريط كتابة واحد مدمج: أدوات وإرفاق وتسجيل وحقل وإرسال
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
@@ -1736,6 +2182,7 @@ internal fun HostedRoomsPanel(
                     .background(MaterialTheme.colorScheme.surfaceVariant)
                     .padding(horizontal = 6.dp, vertical = 2.dp)
             ) {
+                IconActionButton("🧰", onClick = { showHostedTools = true })
                 AttachFilesButton(compact = true) { uris ->
                     scope.launch(Dispatchers.IO) {
                         val imported = mutableListOf<RoomAttachment>()
@@ -1795,15 +2242,115 @@ internal fun HostedRoomsPanel(
                 Button(
                     enabled = input.isNotBlank() && !loading,
                     onClick = {
-                        val text = input
-                        input = ""
-                        runAsync(
-                            { HostedClient.send(url, token(), room.id, text) },
-                            after = { refreshMessages() }
-                        )
+                        val raw = input.trim()
+                        if (raw == "/poll") {
+                            input = ""; showHostedPoll = true
+                        } else if (raw == "/stop") {
+                            input = ""; EngineControl.stopAll(); bridgeOn = false
+                            showNotice("أُوقف الجسر وكل تشغيل فورًا.")
+                        } else {
+                            val text = if (raw.startsWith("/all ")) {
+                                data.hostedLinks.joinToString(" ") { "@${it.username}" } +
+                                    "\n" + raw.removePrefix("/all ").trim()
+                            } else raw
+                            val replyId = hostedReplyTo?.id ?: ""
+                            input = ""; hostedReplyTo = null
+                            runAsync(
+                                {
+                                    HostedClient.sendReply(url, token(), room.id, text, replyId)
+                                    "أُرسلت إلى الغرفة المستضافة ✅"
+                                },
+                                after = { refreshMessages() }
+                            )
+                        }
                     }
                 ) { Text("➤", fontSize = 17.sp) }
             }
+        }
+        // v3.16: لوحة أدوات ومعالج ربط واستطلاع وتعديل للغرفة المستضافة
+        if (showHostedTools) {
+            val room = selectedRoom
+            val attCount = if (room == null) 0 else data.attachments.count {
+                it.roomKey == "hosted:" + room.id || it.roomKey == "pending"
+            }
+            ActionsSheetDialog(
+                title = "🧰 أدوات الغرفة المستضافة",
+                actions = listOf(
+                    Triple("🔗", "اربط بوتًا الآن — معالج بضغطة") { showHostedWizard = true },
+                    Triple("📎", "ملفات الغرفة ($attCount) — إرفاق ودراسة") { showHostedAttList = true },
+                    Triple("📊", "استطلاع رأي") { showHostedPoll = true },
+                    Triple("📣", "بث للجميع /all") { input = "/all " },
+                    Triple("🔍", "بحث وفلاتر") { showHostedSearch = true },
+                    Triple("🔄", "تحديث الرسائل") { refreshMessages() },
+                    Triple("📤", "تصدير محضر الدراسة") { showHostedAttList = true },
+                    Triple("⏹", "إيقاف فوري للجسر والمحرك") {
+                        EngineControl.stopAll(); bridgeOn = false; bridgeBusy = null
+                        showNotice("أُوقف الجسر وكل تشغيل فورًا.")
+                    }
+                ),
+                onDismiss = { showHostedTools = false }
+            )
+        }
+        if (showHostedWizard) {
+            LinkWizardDialog(
+                data = data, update = update, url = url, adminToken = token,
+                hostedRoom = selectedRoom, showNotice = showNotice,
+                onDismiss = { showHostedWizard = false },
+                onDone = { refreshRooms(); refreshMessages() }
+            )
+        }
+        if (showHostedPoll) {
+            PollCreateDialog(
+                onDismiss = { showHostedPoll = false },
+                onCreate = { question, options ->
+                    val room = selectedRoom
+                    showHostedPoll = false
+                    if (room == null) {
+                        showNotice("افتح غرفة مستضافة أولًا ثم أنشئ الاستطلاع.")
+                    } else {
+                        val text = "📊 استطلاع: $question\n" +
+                            options.mapIndexed { i, o -> "${i + 1}. $o" }.joinToString("\n") +
+                            "\nصوّت بالتفاعل على هذه الرسالة أو اكتب رقم خيارك."
+                        runAsync(
+                            {
+                                HostedClient.send(url, token(), room.id, text)
+                                "نُشر الاستطلاع 📊"
+                            },
+                            after = { refreshMessages() }
+                        )
+                    }
+                }
+            )
+        }
+        hostedEditing?.let { msg ->
+            val room = selectedRoom
+            AlertDialog(
+                onDismissRequest = { hostedEditing = null },
+                title = { Text("✏️ تعديل رسالتك") },
+                text = {
+                    Field("نص الرسالة", hostedEditText, { hostedEditText = it },
+                        singleLine = false, minLines = 3)
+                },
+                confirmButton = {
+                    Button(
+                        enabled = hostedEditText.isNotBlank() && room != null,
+                        onClick = {
+                            val newText = hostedEditText.trim()
+                            hostedEditing = null
+                            if (room != null) runAsync(
+                                {
+                                    HostedClient.editMessage(url, token(), room.id, msg.id, newText)
+                                    "عُدّلت الرسالة ✏️"
+                                },
+                                after = { refreshMessages() }
+                            )
+                        }
+                    ) { Text("حفظ التعديل") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { hostedEditing = null }) { Text("إلغاء") }
+                }
+            )
         }
         if (pendingHostedAtts.isNotEmpty()) {
             val atts = pendingHostedAtts
@@ -1891,7 +2438,7 @@ internal fun HostedRoomsPanel(
                             append("\n")
                         }
                         append("## المحادثة\n\n")
-                        messages.forEach { append(it).append("\n\n") }
+                        messages.forEach { append("**${it.fromName}**: ${it.text}").append("\n\n") }
                     }
                     shareText(ctx, "محضر دراسة ${room?.name ?: ""}", md)
                 },

@@ -63,7 +63,8 @@ internal fun AppData.postChatMessage(
     error: String = "",
     system: Boolean = false,
     attachmentId: String = "",
-    attachmentName: String = ""
+    attachmentName: String = "",
+    pollId: String = ""
 ): Pair<AppData, ChatMsg> {
     val msg = ChatMsg(
         id = newId(), roomId = room.id,
@@ -71,7 +72,7 @@ internal fun AppData.postChatMessage(
         fromName = if (system) "المحرك" else (fromBot?.name ?: "عبد"),
         text = text, replyToId = replyToId, threadId = threadId, buttons = buttons,
         runId = runId, tokens = tokens, latencyMs = latencyMs, error = error,
-        attachmentId = attachmentId, attachmentName = attachmentName
+        attachmentId = attachmentId, attachmentName = attachmentName, pollId = pollId
     )
     var nextUpdate = nextUpdateId
     val updates = mutableListOf<BotUpdate>()
@@ -904,6 +905,20 @@ internal object EngineRunner {
 // ---------- عميل المحرك المستضاف (Cloudflare) ----------
 
 internal data class HostedRoom(val id: String, val name: String, val memberBotIds: List<String> = emptyList())
+
+/** رسالة مستضافة غنية (v3.16): ساعة ورد وتفاعلات وتعديل وحذف. */
+internal data class HostedMsg(
+    val id: String,
+    val fromBotId: String = "",
+    val fromName: String = "عبد",
+    val fromUsername: String = "",
+    val text: String = "",
+    val replyTo: String = "",
+    val created: Long = 0L,
+    val reactions: String = "",
+    val edited: Long = 0L,
+    val deleted: Boolean = false
+)
 internal data class HostedUpdate(val updateId: Long, val roomId: String, val fromName: String, val text: String)
 
 /** بوت مستضاف كما يعيده GET /api/bots — بلا أي توكن؛ التوكن يظهر مرة واحدة فقط عند الإنشاء/التدوير. */
@@ -1121,6 +1136,60 @@ internal object HostedClient {
             put("text", text); put("from_name", "عبد")
         })
         return "أُرسلت إلى الغرفة المستضافة ✅"
+    }
+
+    // ---------- v3.16: رسائل غنية وتفاعلات وتعديل وحذف وتثبيت ----------
+    fun messagesRich(base: String, adminToken: String, roomId: String): List<HostedMsg> {
+        val arr = request(base, "/api/rooms/$roomId/messages?limit=500", adminToken)
+            .optJSONArray("messages") ?: JSONArray()
+        return (0 until arr.length()).map {
+            val m = arr.getJSONObject(it)
+            HostedMsg(
+                id = m.optString("id"),
+                fromBotId = m.optString("from_bot_id"),
+                fromName = m.optString("from_name", "عبد"),
+                fromUsername = m.optString("from_username"),
+                text = m.optString("text"),
+                replyTo = m.optString("reply_to"),
+                created = m.optLong("created", 0L),
+                reactions = m.optString("reactions"),
+                edited = m.optLong("edited", 0L),
+                deleted = m.optInt("deleted", 0) == 1
+            )
+        }
+    }
+
+    fun sendReply(base: String, adminToken: String, roomId: String, text: String, replyToId: String) {
+        request(base, "/api/rooms/$roomId/messages", adminToken, JSONObject().apply {
+            put("text", text); put("from_name", "عبد")
+            if (replyToId.isNotBlank()) put("reply_to_message_id", replyToId)
+        })
+    }
+
+    fun reactMessage(base: String, adminToken: String, roomId: String, msgId: String, emoji: String, remove: Boolean): String {
+        val j = request(base, "/api/rooms/$roomId/messages/$msgId/react", adminToken, JSONObject().apply {
+            put("emoji", emoji); put("remove", remove)
+        })
+        return j.optString("reactions")
+    }
+
+    fun editMessage(base: String, adminToken: String, roomId: String, msgId: String, text: String) {
+        request(base, "/api/rooms/$roomId/messages/$msgId/edit", adminToken, JSONObject().apply {
+            put("text", text)
+        })
+    }
+
+    fun deleteMessage(base: String, adminToken: String, roomId: String, msgId: String) {
+        request(base, "/api/rooms/$roomId/messages/$msgId/delete", adminToken, JSONObject())
+    }
+
+    fun pinnedMessage(base: String, adminToken: String, roomId: String): String =
+        request(base, "/api/rooms/$roomId/pin", adminToken).optString("pinned_message_id")
+
+    fun pinMessage(base: String, adminToken: String, roomId: String, msgId: String) {
+        request(base, "/api/rooms/$roomId/pin", adminToken, JSONObject().apply {
+            put("message_id", msgId)
+        })
     }
 
     // ---------- إدارة البوتات المستضافة (BotFather آمن) ----------

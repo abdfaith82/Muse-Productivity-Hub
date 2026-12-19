@@ -182,7 +182,9 @@ internal data class AppData(
     val hostedLinks: List<HostedBotLink> = emptyList(),
     val customReadyTemplates: List<ReadyTemplate> = emptyList(),
     val proxies: List<ProxyEntry> = emptyList(),
-    val attachments: List<RoomAttachment> = emptyList() // v3.11: لا تدخل النسخ الاحتياطي
+    val attachments: List<RoomAttachment> = emptyList(), // v3.11: لا تدخل النسخ الاحتياطي
+    val polls: List<RoomPoll> = emptyList(), // v3.16
+    val hostedDrafts: List<RoomDraft> = emptyList() // v3.16: مسودات الغرف المستضافة
 )
 
 /** مرفق غرفة لدراسة الفريق (v3.11): الأصل في filesDir، والنص المستخرج محلي. */
@@ -289,7 +291,13 @@ internal data class ChatRoomDef(
     val mode: String = "منشن فقط", // منشن فقط/بث ثم دمج/خط إنتاج/مناظرة/مشرف يلخص
     val moderatorBotId: String = "",
     val pinnedMessageId: String = "",
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    // v3.16: تفضيلات غرفة عالمية
+    val pinnedRoom: Boolean = false,
+    val muted: Boolean = false,
+    val archived: Boolean = false,
+    val draft: String = "",
+    val lastReadAt: Long = 0L
 )
 
 internal data class ChatButton(val label: String, val data: String)
@@ -309,8 +317,27 @@ internal data class ChatMsg(
     val latencyMs: Long = 0L,
     val error: String = "",
     val attachmentId: String = "", // v3.11
-    val attachmentName: String = ""
+    val attachmentName: String = "",
+    // v3.16: تفاعلات "👍:2,❤️:1" وتعديل وحذف ناعم واستطلاع
+    val reactions: String = "",
+    val editedAt: Long = 0L,
+    val deleted: Boolean = false,
+    val pollId: String = ""
 )
+
+/** استطلاع رأي داخل غرفة (v3.16): تصويت عبد محلي، والنسب فورية. */
+internal data class RoomPoll(
+    val id: String,
+    val roomKey: String,
+    val question: String,
+    val options: List<String> = emptyList(),
+    val votes: List<Int> = emptyList(), // لكل خيار عدد أصوات
+    val myVote: Int = -1,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+/** مسودة/حالة غرفة مستضافة محفوظة محليًا (v3.16). */
+internal data class RoomDraft(val roomKey: String, val text: String = "")
 
 internal data class BotUpdate(
     val updateId: Long,
@@ -652,6 +679,8 @@ internal object Store {
                     put("topic", r.topic); put("memberBotIds", JSONArray(r.memberBotIds))
                     put("mode", r.mode); put("moderatorBotId", r.moderatorBotId)
                     put("pinnedMessageId", r.pinnedMessageId); put("createdAt", r.createdAt)
+                    put("pinnedRoom", r.pinnedRoom); put("muted", r.muted); put("archived", r.archived)
+                    put("draft", r.draft); put("lastReadAt", r.lastReadAt)
                 })
             }
         })
@@ -663,10 +692,26 @@ internal object Store {
                     put("threadId", m.threadId); put("createdAt", m.createdAt); put("runId", m.runId)
                     put("tokens", m.tokens); put("latencyMs", m.latencyMs); put("error", m.error)
                     put("attachmentId", m.attachmentId); put("attachmentName", m.attachmentName)
+                    put("reactions", m.reactions); put("editedAt", m.editedAt)
+                    put("deleted", m.deleted); put("pollId", m.pollId)
                     put("buttons", JSONArray().apply {
                         m.buttons.forEach { btn -> put(JSONObject().apply { put("label", btn.label); put("data", btn.data) }) }
                     })
                 })
+            }
+        })
+        o.put("polls", JSONArray().apply {
+            d.polls.forEach { p ->
+                put(JSONObject().apply {
+                    put("id", p.id); put("roomKey", p.roomKey); put("question", p.question)
+                    put("options", JSONArray(p.options)); put("votes", JSONArray(p.votes))
+                    put("myVote", p.myVote); put("createdAt", p.createdAt)
+                })
+            }
+        })
+        o.put("hostedDrafts", JSONArray().apply {
+            d.hostedDrafts.forEach { dr ->
+                put(JSONObject().apply { put("roomKey", dr.roomKey); put("text", dr.text) })
             }
         })
         o.put("botUpdates", JSONArray().apply {
@@ -943,7 +988,10 @@ internal object Store {
                 name = r.optString("name"), topic = r.optString("topic"),
                 memberBotIds = members, mode = r.optString("mode", "منشن فقط"),
                 moderatorBotId = r.optString("moderatorBotId"),
-                pinnedMessageId = r.optString("pinnedMessageId"), createdAt = r.optLong("createdAt", 0L)
+                pinnedMessageId = r.optString("pinnedMessageId"), createdAt = r.optLong("createdAt", 0L),
+                pinnedRoom = r.optBoolean("pinnedRoom", false), muted = r.optBoolean("muted", false),
+                archived = r.optBoolean("archived", false), draft = r.optString("draft"),
+                lastReadAt = r.optLong("lastReadAt", 0L)
             )
         }
         val chatMsgs = mutableListOf<ChatMsg>()
@@ -965,7 +1013,9 @@ internal object Store {
                 tokens = m.optInt("tokens", 0), latencyMs = m.optLong("latencyMs", 0L),
                 error = m.optString("error"),
                 attachmentId = m.optString("attachmentId"),
-                attachmentName = m.optString("attachmentName")
+                attachmentName = m.optString("attachmentName"),
+                reactions = m.optString("reactions"), editedAt = m.optLong("editedAt", 0L),
+                deleted = m.optBoolean("deleted", false), pollId = m.optString("pollId")
             )
         }
         val botUpdates = mutableListOf<BotUpdate>()
@@ -1062,7 +1112,28 @@ internal object Store {
                 height = a.optInt("height", 0), detail = a.optString("detail")
             )
         }
+        val polls = mutableListOf<RoomPoll>()
+        val pa = arr("polls")
+        for (i in 0 until pa.length()) {
+            val p = pa.getJSONObject(i)
+            val opts = mutableListOf<String>(); val oa = p.optJSONArray("options") ?: JSONArray()
+            for (j in 0 until oa.length()) opts += oa.optString(j)
+            val vts = mutableListOf<Int>(); val va = p.optJSONArray("votes") ?: JSONArray()
+            for (j in 0 until va.length()) vts += va.optInt(j)
+            polls += RoomPoll(
+                id = p.optString("id", newId()), roomKey = p.optString("roomKey"),
+                question = p.optString("question"), options = opts, votes = vts,
+                myVote = p.optInt("myVote", -1), createdAt = p.optLong("createdAt", 0L)
+            )
+        }
+        val hostedDrafts = mutableListOf<RoomDraft>()
+        val da = arr("hostedDrafts")
+        for (i in 0 until da.length()) {
+            val dr = da.getJSONObject(i)
+            hostedDrafts += RoomDraft(dr.optString("roomKey"), dr.optString("text"))
+        }
         return AppData(
+            polls = polls, hostedDrafts = hostedDrafts,
             attachments = attachments,
             proxies = proxies,
             customReadyTemplates = customReadyTemplates,
