@@ -532,8 +532,9 @@ private fun readZipEntries(bytes: ByteArray): Triple<List<ArchiveEntry>, List<St
                     break
                 }
                 val ext = name.substringAfterLast('.', "").lowercase()
-                val isText = ext in TEXT_EXTS || name.substringAfterLast('/').lowercase()
-                    in setOf("dockerfile", "makefile", "readme", "license", ".gitignore")
+                val baseName = name.substringAfterLast('/').lowercase()
+                val isText = ext in TEXT_EXTS ||
+                    baseName in setOf("dockerfile", "makefile", "readme", "license", ".gitignore")
                 when {
                     isExcludedPath(name) -> { excluded += name; entries += ArchiveEntry(name, data.size.toLong(), null) }
                     isText && data.size <= 512 * 1024 ->
