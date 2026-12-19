@@ -203,19 +203,33 @@ internal object ProviderClient {
         }
     }
 
+    /** هل نموذج هذا البوت يسمع الصوت على الأرجح؟ (v3.12) */
+    fun canHearAudio(bot: BotDef): Boolean {
+        val m = bot.model.lowercase()
+        return when (bot.provider) {
+            "gemini" -> true
+            "anthropic" -> false
+            else -> listOf("audio", "omni", "gpt-4o", "gemini").any { m.contains(it) }
+        }
+    }
+
     fun call(
         ctx: Context, bot: BotDef, system: String, transcript: String,
-        keyOverride: String = "", image: Pair<String, String>? = null
+        keyOverride: String = "", image: Pair<String, String>? = null,
+        media: List<MediaPart> = emptyList()
     ): ProviderReply {
+        val allMedia = media.ifEmpty {
+            if (image != null) listOf(MediaPart(image.first, image.second)) else emptyList()
+        }
         val key = keyOverride.ifBlank { SecureStore.secret(ctx, "botkey:${bot.id}") }
         if (key.isBlank()) throw IllegalStateException("لا مفتاح API محفوظ لهذا البوت. افتح إعداد البوت والصق المفتاح داخل التطبيق فقط.")
         if (bot.model.isBlank()) throw IllegalStateException("اسم النموذج فارغ في إعداد هذا البوت. افتح تحرير البوت واضغط «جلب النماذج المتاحة لهذا المفتاح» واختر نموذجًا ثم احفظ.")
         val started = System.currentTimeMillis()
         val prompt = "محضر الغرفة حتى الآن:\n\n$transcript\n\nرد الآن بصفتك @${bot.username}."
         fun once(b: BotDef, p: String): RawReply = when (b.provider) {
-            "gemini" -> callGemini(b, key, system, p, image)
-            "anthropic" -> callAnthropic(b, key, system, p, image)
-            else -> callOpenAiCompatible(b, key, system, p, image)
+            "gemini" -> callGemini(b, key, system, p, allMedia)
+            "anthropic" -> callAnthropic(b, key, system, p, allMedia)
+            else -> callOpenAiCompatible(b, key, system, p, allMedia)
         }
         var raw = once(bot, prompt)
         if (raw.text.isBlank()) {
@@ -318,7 +332,7 @@ internal object ProviderClient {
 
     private fun callOpenAiCompatible(
         bot: BotDef, key: String, system: String, prompt: String,
-        image: Pair<String, String>? = null
+        media: List<MediaPart> = emptyList()
     ): RawReply {
         val base = bot.baseUrl.trim().trimEnd('/')
         if (base.isBlank()) throw IllegalStateException("قاعدة URL فارغة في إعداد البوت.")
@@ -332,17 +346,29 @@ internal object ProviderClient {
                     put(JSONObject().apply { put("role", "system"); put("content", system) })
                     put(JSONObject().apply {
                         put("role", "user")
-                        if (image == null) {
+                        if (media.isEmpty()) {
                             put("content", prompt)
                         } else {
                             put("content", JSONArray().apply {
                                 put(JSONObject().apply { put("type", "text"); put("text", prompt) })
-                                put(JSONObject().apply {
-                                    put("type", "image_url")
-                                    put("image_url", JSONObject().apply {
-                                        put("url", "data:${image.first};base64,${image.second}")
-                                    })
-                                })
+                                media.forEach { part ->
+                                    if (part.isAudio) {
+                                        val fmt = if (part.mime.contains("wav")) "wav" else "mp3"
+                                        put(JSONObject().apply {
+                                            put("type", "input_audio")
+                                            put("input_audio", JSONObject().apply {
+                                                put("data", part.base64); put("format", fmt)
+                                            })
+                                        })
+                                    } else {
+                                        put(JSONObject().apply {
+                                            put("type", "image_url")
+                                            put("image_url", JSONObject().apply {
+                                                put("url", "data:${part.mime};base64,${part.base64}")
+                                            })
+                                        })
+                                    }
+                                }
                             })
                         }
                     })
@@ -397,7 +423,7 @@ internal object ProviderClient {
 
     private fun callGemini(
         bot: BotDef, key: String, system: String, prompt: String,
-        image: Pair<String, String>? = null
+        media: List<MediaPart> = emptyList()
     ): RawReply {
         val base = bot.baseUrl.trim().trimEnd('/').ifBlank { "https://generativelanguage.googleapis.com/v1beta" }
         val body = JSONObject().apply {
@@ -408,11 +434,13 @@ internal object ProviderClient {
                 put("role", "user")
                 put("parts", JSONArray().apply {
                     put(JSONObject().apply { put("text", prompt) })
-                    if (image != null) put(JSONObject().apply {
-                        put("inlineData", JSONObject().apply {
-                            put("mimeType", image.first); put("data", image.second)
+                    media.forEach { part ->
+                        put(JSONObject().apply {
+                            put("inlineData", JSONObject().apply {
+                                put("mimeType", part.mime); put("data", part.base64)
+                            })
                         })
-                    })
+                    }
                 })
             }))
             put("generationConfig", JSONObject().apply {
@@ -484,8 +512,9 @@ internal object ProviderClient {
 
     private fun callAnthropic(
         bot: BotDef, key: String, system: String, prompt: String,
-        image: Pair<String, String>? = null
+        media: List<MediaPart> = emptyList()
     ): RawReply {
+        val images = media.filter { !it.isAudio }
         val base = bot.baseUrl.trim().trimEnd('/').ifBlank { "https://api.anthropic.com/v1" }
         val body = JSONObject().apply {
             put("model", bot.model)
@@ -494,18 +523,20 @@ internal object ProviderClient {
             put("system", system)
             put("messages", JSONArray().put(JSONObject().apply {
                 put("role", "user")
-                if (image == null) {
+                if (images.isEmpty()) {
                     put("content", prompt)
                 } else {
                     put("content", JSONArray().apply {
                         put(JSONObject().apply { put("type", "text"); put("text", prompt) })
-                        put(JSONObject().apply {
-                            put("type", "image")
-                            put("source", JSONObject().apply {
-                                put("type", "base64"); put("media_type", image.first)
-                                put("data", image.second)
+                        images.forEach { part ->
+                            put(JSONObject().apply {
+                                put("type", "image")
+                                put("source", JSONObject().apply {
+                                    put("type", "base64"); put("media_type", part.mime)
+                                    put("data", part.base64)
+                                })
                             })
-                        })
+                        }
                     })
                 }
             }))
@@ -712,11 +743,13 @@ internal object EngineRunner {
 
         var turns = 0
         var usedTokens = 0
-        // مرفق رسالة التشغيل (v3.11): الحزمة الكاملة للبوت الأول، والفهرس لبقية الفريق
-        val triggerAtt = trigger.attachmentId.takeIf { it.isNotBlank() }
-            ?.let { id -> data.attachments.firstOrNull { it.id == id } }
+        // مرفقات رسالة التشغيل (v3.11، متعددة ووسائط v3.12):
+        // الحزمة الكاملة للبوت الأول، والفهرس/الوصف لبقية الفريق
+        val triggerAtts = trigger.attachmentId.split(',')
+            .map { it.trim() }.filter { it.isNotBlank() }
+            .mapNotNull { id -> data.attachments.firstOrNull { it.id == id } }
         var packetGiven = false
-        var imageGiven = false
+        var mediaGiven = false
         while (queue.isNotEmpty() && turns < maxTurns && usedTokens < tokenBudget) {
             if (EngineControl.generation != generation) {
                 data = save(ctx, Store.load(ctx).logEngine("أُوقف تشغيل غرفة «${room.name}» بزر الإيقاف الفوري."))
@@ -732,21 +765,30 @@ internal object EngineRunner {
                 (it.substringAfterLast('|').toLongOrNull() ?: 0L) > System.currentTimeMillis()
             } + typingKey))
             var transcript = roomTranscript(data, freshRoom)
-            var image: Pair<String, String>? = null
-            if (triggerAtt != null) {
+            var media: List<MediaPart> = emptyList()
+            if (triggerAtts.isNotEmpty()) {
                 transcript += "\n\n" + if (!packetGiven) {
                     packetGiven = true
-                    attachmentPacket(triggerAtt)
+                    val perCap = (ATTACH_PACKET_CAP / triggerAtts.size).coerceAtLeast(3000)
+                    triggerAtts.joinToString("\n\n") { attachmentPacket(it, perCap) }
                 } else {
-                    attachmentOutlineNote(triggerAtt)
+                    triggerAtts.joinToString("\n\n") { attachmentOutlineNote(it) }
                 }
-                if (triggerAtt.kind == "image" && !imageGiven && freshBot.kind == "api") {
-                    if (ProviderClient.canSeeImages(freshBot)) {
-                        image = AttachmentStore.visionImage(ctx, triggerAtt)
-                        if (image != null) imageGiven = true
-                    } else {
-                        transcript += "\n⚠️ الصورة المرفقة لم تصلك بصريًا لأن نموذجك (${freshBot.model}) لا يرى الصور على الأرجح؛ قل ذلك صراحة واعتمد على وصف عبد أو خلاصة من رآها."
+                if (!mediaGiven && freshBot.kind == "api") {
+                    val parts = triggerAtts.flatMap { AttachmentStore.mediaParts(ctx, it) }
+                    val images = parts.filter { !it.isAudio }
+                    val audios = parts.filter { it.isAudio }
+                    val kept = mutableListOf<MediaPart>()
+                    if (images.isNotEmpty()) {
+                        if (ProviderClient.canSeeImages(freshBot)) kept += images.take(10)
+                        else transcript += "\n⚠️ الصور/إطارات الفيديو المرفقة لم تصلك بصريًا لأن نموذجك (${freshBot.model}) لا يرى الصور على الأرجح؛ قل ذلك صراحة واعتمد على وصف عبد أو خلاصة من رآها."
                     }
+                    if (audios.isNotEmpty()) {
+                        if (ProviderClient.canHearAudio(freshBot)) kept += audios.take(3)
+                        else transcript += "\n⚠️ الصوت المرفق لم يصلك لأن نموذجك (${freshBot.model}) لا يسمع الصوت على الأرجح؛ قل ذلك صراحة واطلب نموذجًا يسمع أو نصًا مفرغًا، ولا تخترع محتوى الصوت."
+                    }
+                    media = kept
+                    if (media.isNotEmpty()) mediaGiven = true
                 }
             }
             val reply: ProviderReply = try {
@@ -755,7 +797,7 @@ internal object EngineRunner {
                     "local" -> ProviderReply(localBotReply(freshBot, trig, data, freshRoom), 0, 5L)
                     else -> ProviderClient.call(
                         ctx, freshBot, botSystemPrompt(freshBot, freshRoom, data), transcript,
-                        image = image
+                        media = media
                     )
                 }
             } catch (e: Exception) {

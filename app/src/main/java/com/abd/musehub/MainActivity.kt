@@ -111,27 +111,44 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun extractShare(intent: Intent?): String {
-        if (intent?.action != Intent.ACTION_SEND) return ""
+        if (intent?.action != Intent.ACTION_SEND &&
+            intent?.action != Intent.ACTION_SEND_MULTIPLE) return ""
         val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
         val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim().orEmpty()
         @Suppress("DEPRECATION")
-        val stream = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
-        if (stream != null) {
-            // ملف مشارك (v3.11): يُستورد مرفقًا واردًا جاهزًا للدراسة من أي غرفة
-            return try {
-                val att = AttachmentStore.importUri(this, stream, "pending", "")
+        val streams: List<Uri> = when (intent.action) {
+            Intent.ACTION_SEND_MULTIPLE ->
+                intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM) ?: emptyList()
+            else -> listOfNotNull(intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))
+        }
+        if (streams.isNotEmpty()) {
+            // ملفات مشاركة (v3.11، متعددة v3.12): تُستورد مرفقات واردة جاهزة للدراسة
+            val imported = mutableListOf<RoomAttachment>()
+            var error = ""
+            for (stream in streams.take(ATTACH_MAX_FILES)) {
+                try {
+                    imported += AttachmentStore.importUri(this, stream, "pending", "")
+                } catch (e: Exception) {
+                    error = e.message ?: ""
+                }
+            }
+            if (imported.isNotEmpty()) {
                 val data = Store.load(this)
                 Store.save(this, data.copy(attachments =
-                    (data.attachments.filter { it.id != att.id } + att).takeLast(200)))
-                listOf(
+                    (data.attachments.filter { old -> imported.none { it.id == old.id } } + imported)
+                        .takeLast(200)))
+                val names = imported.joinToString("، ") {
+                    "«${it.fileName}» (${attachKindAr(it.kind)}، ${fmtSize(it.sizeBytes)})"
+                }
+                return listOf(
                     subject,
-                    "📎 وصل ملف مشارك «${att.fileName}» (${attachKindAr(att.kind)}، ${fmtSize(att.sizeBytes)}) " +
-                        "جاهز لدراسة الفريق: افتح غرفة واضغط «📎 ملفات الغرفة» ثم «إعادة دراسة»."
+                    "📎 وصلت ملفات مشاركة: $names جاهزة لدراسة الفريق: " +
+                        "افتح غرفة واضغط «📎 ملفات الغرفة» ثم «إعادة دراسة».",
+                    error
                 ).filter { it.isNotBlank() }.joinToString("\n\n")
-            } catch (e: Exception) {
-                listOf(subject, text, e.message ?: "")
-                    .filter { it.isNotBlank() }.joinToString("\n\n")
             }
+            return listOf(subject, text, error)
+                .filter { it.isNotBlank() }.joinToString("\n\n")
         }
         return listOf(subject, text).filter { it.isNotBlank() }.joinToString("\n\n")
     }

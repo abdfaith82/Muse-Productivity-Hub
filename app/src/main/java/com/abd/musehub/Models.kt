@@ -191,11 +191,15 @@ internal data class RoomAttachment(
     val fileName: String,
     val mime: String = "",
     val sizeBytes: Long = 0L,
-    val kind: String = "text", // text/pdf/image/docx
+    val kind: String = "text", // text/pdf/image/video/audio/archive/apk/docx/xlsx/pptx/odt/other
     val extractedText: String = "",
     val outline: String = "",
     val chunkCount: Int = 0,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val durationMs: Long = 0L, // v3.12: فيديو/صوت
+    val width: Int = 0,
+    val height: Int = 0,
+    val detail: String = "" // وصف محلي: إطارات/شجرة أرشيف/وصف APK
 )
 
 /** ربط بوت محلي ببوت مستضاف على Cloudflare. توكن البوت المستضاف في SecureStore فقط، لا هنا. */
@@ -705,7 +709,8 @@ internal object Store {
                         put("fileName", a.fileName); put("mime", a.mime); put("sizeBytes", a.sizeBytes)
                         put("kind", a.kind); put("extractedText", a.extractedText)
                         put("outline", a.outline); put("chunkCount", a.chunkCount)
-                        put("createdAt", a.createdAt)
+                        put("createdAt", a.createdAt); put("durationMs", a.durationMs)
+                        put("width", a.width); put("height", a.height); put("detail", a.detail)
                     })
                 }
             })
@@ -1024,7 +1029,9 @@ internal object Store {
                 mime = a.optString("mime"), sizeBytes = a.optLong("sizeBytes", 0L),
                 kind = a.optString("kind", "text"),
                 extractedText = a.optString("extractedText"), outline = a.optString("outline"),
-                chunkCount = a.optInt("chunkCount", 0), createdAt = a.optLong("createdAt", 0L)
+                chunkCount = a.optInt("chunkCount", 0), createdAt = a.optLong("createdAt", 0L),
+                durationMs = a.optLong("durationMs", 0L), width = a.optInt("width", 0),
+                height = a.optInt("height", 0), detail = a.optString("detail")
             )
         }
         return AppData(
