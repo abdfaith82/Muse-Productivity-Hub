@@ -20,6 +20,17 @@ internal object EngineControl {
     }
 }
 
+/** ينظف مفتاح API من كل المسافات والأسطر (v3.14): سطر جديد داخل مفتاح منسوخ
+ *  كان يكسر ترويسة Bearer بخطأ Unexpected char 0x0a. لا يُعرض المفتاح أبدًا. */
+internal fun cleanApiKey(raw: String): String = raw.filter { !it.isWhitespace() && it.code in 33..126 }
+
+/** مشكلة شكل المفتاح بعد التنظيف، أو فارغ إن كان صالح الشكل. */
+internal fun apiKeyShapeProblem(cleaned: String): String = when {
+    cleaned.isBlank() -> "لا مفتاح API محفوظ لهذا البوت. افتح إعداد البوت والصق المفتاح داخل التطبيق فقط."
+    cleaned.length < 8 -> "مفتاح API المحفوظ مشوه أو ناقص (قصير جدًا بعد تنظيف المسافات والأسطر). افتح تحرير البوت والصق المفتاح كاملًا من جديد داخل التطبيق فقط."
+    else -> ""
+}
+
 internal fun generateBotToken(): String {
     val bytes = ByteArray(24)
     SecureRandom().nextBytes(bytes)
@@ -119,6 +130,7 @@ $custom
 أنت بوت @${bot.username} داخل غرفة شات خاصة اسمها «${room.name}»${if (room.topic.isNotBlank()) " وموضوعها: ${room.topic}" else ""}.
 أعضاء الغرفة: $members، وعبد هو القائد.
 رد باسمك داخل الغرفة على آخر رسالة موجهة إليك أو على سياق النقاش. إذا احتجت عضوًا آخر فاذكره بمنشن @username في ردك ليتابع. لا تدّعِ أنك نفذت إجراءً خارجيًا لم يحدث. رد بالعربية ما لم يُطلب غير ذلك.
+قاعدة المرفقات (v3.14): إذا طلب عبد وصف ملف أو فيديو أو صورة أو صوت، صِف فعليًا أولًا مما وصلك (إطارات/صوت/تحليل محلي من التطبيق/خلاصة زميل رآه) ولا تكتفِ بخطة دراسة إلا إن طلب خطة. وإن لم تصلك الوسائط بصريًا أو سمعيًا فلا تعتذر ولا ترفض: أجب من «التحليل المحلي من التطبيق» وخلاصة من رأى/سمع في المحضر، واذكر باختصار أن اعتمادك عليهما.
 """.trim()
 }
 
@@ -221,8 +233,8 @@ internal object ProviderClient {
         val allMedia = media.ifEmpty {
             if (image != null) listOf(MediaPart(image.first, image.second)) else emptyList()
         }
-        val key = keyOverride.ifBlank { SecureStore.secret(ctx, "botkey:${bot.id}") }
-        if (key.isBlank()) throw IllegalStateException("لا مفتاح API محفوظ لهذا البوت. افتح إعداد البوت والصق المفتاح داخل التطبيق فقط.")
+        val key = cleanApiKey(keyOverride.ifBlank { SecureStore.secret(ctx, "botkey:${bot.id}") })
+        apiKeyShapeProblem(key).ifBlank { null }?.let { throw IllegalStateException(it) }
         // v3.13: نموذج فارغ أو قديم يُستبدل بالافتراضي الصحيح لمزوده بدل الخطأ
         val effectiveBot = if (bot.model.isBlank() || bot.model in STALE_DEFAULT_MODELS) {
             bot.copy(model = defaultModelFor(bot.provider, bot.baseUrl))
@@ -267,8 +279,10 @@ internal object ProviderClient {
      * يجلب النماذج المتاحة فعلًا لمفتاح عبد من مزوده مباشرة (v3.6).
      * المفتاح يخرج من الهاتف إلى المزود فقط، لا إلى خادم عبد.
      */
-    fun listModels(provider: String, baseUrl: String, key: String): List<String> {
+    fun listModels(provider: String, baseUrl: String, rawKey: String): List<String> {
+        val key = cleanApiKey(rawKey)
         if (key.isBlank()) throw IllegalStateException("لا يوجد مفتاح محفوظ لهذا البوت — الصق المفتاح أولاً ثم اضغط جلب النماذج.")
+        apiKeyShapeProblem(key).ifBlank { null }?.let { throw IllegalStateException(it) }
         val (code, text) = try {
             when (provider) {
                 "gemini" -> {
@@ -729,6 +743,13 @@ internal object EngineRunner {
             }
         }
 
+        // المنادى بمنشن يبدأ أولًا حتى تصله الحزمة والوسائط قبل بقية البث (v3.14)
+        val mentionedIds = data.mentionedBots(room, trigger.text).map { it.id }.toSet()
+        if (mentionedIds.isNotEmpty() && queue.size > 1) {
+            val sorted = queue.sortedByDescending { if (it.first.id in mentionedIds) 1 else 0 }
+            queue.clear(); queue.addAll(sorted)
+        }
+
         // بوتات Muse المناداة: تنبيه وانتظار يدوي، لا إرسال تلقائي داخل جلستها
         val museMentioned = data.mentionedBots(room, trigger.text).filter { it.kind == "muse" && it.enabled }
         museMentioned.forEach { muse ->
@@ -752,7 +773,6 @@ internal object EngineRunner {
             .map { it.trim() }.filter { it.isNotBlank() }
             .mapNotNull { id -> data.attachments.firstOrNull { it.id == id } }
         var packetGiven = false
-        var mediaGiven = false
         while (queue.isNotEmpty() && turns < maxTurns && usedTokens < tokenBudget) {
             if (EngineControl.generation != generation) {
                 data = save(ctx, Store.load(ctx).logEngine("أُوقف تشغيل غرفة «${room.name}» بزر الإيقاف الفوري."))
@@ -777,21 +797,27 @@ internal object EngineRunner {
                 } else {
                     triggerAtts.joinToString("\n\n") { attachmentOutlineNote(it) }
                 }
-                if (!mediaGiven && freshBot.kind == "api") {
+                if (freshBot.kind == "api") {
+                    // الوسائط لكل بوت قادر على رؤيتها/سماعها، لا الأول فقط (v3.14)
                     val parts = triggerAtts.flatMap { AttachmentStore.mediaParts(ctx, it) }
                     val images = parts.filter { !it.isAudio }
                     val audios = parts.filter { it.isAudio }
                     val kept = mutableListOf<MediaPart>()
                     if (images.isNotEmpty()) {
                         if (ProviderClient.canSeeImages(freshBot)) kept += images.take(10)
-                        else transcript += "\n⚠️ الصور/إطارات الفيديو المرفقة لم تصلك بصريًا لأن نموذجك (${freshBot.model}) لا يرى الصور على الأرجح؛ قل ذلك صراحة واعتمد على وصف عبد أو خلاصة من رآها."
+                        else transcript += "\n⚠️ الإطارات لم تصلك بصريًا لأن نموذجك (${freshBot.model}) نصي على الأرجح؛ لا تعتذر ولا ترفض — أجب من «التحليل المحلي من التطبيق» في الحزمة/الفهرس وخلاصة من رآها في المحضر."
                     }
                     if (audios.isNotEmpty()) {
                         if (ProviderClient.canHearAudio(freshBot)) kept += audios.take(3)
-                        else transcript += "\n⚠️ الصوت المرفق لم يصلك لأن نموذجك (${freshBot.model}) لا يسمع الصوت على الأرجح؛ قل ذلك صراحة واطلب نموذجًا يسمع أو نصًا مفرغًا، ولا تخترع محتوى الصوت."
+                        else transcript += "\n⚠️ الصوت لم يصلك سمعيًا لأن نموذجك (${freshBot.model}) لا يسمع على الأرجح؛ لا تعتذر — أجب من قياسات الصوت في «التحليل المحلي من التطبيق» وخلاصة من سمعه، ولا تخترع كلامًا غير مقاس."
                     }
                     media = kept
-                    if (media.isNotEmpty()) mediaGiven = true
+                    val sentImages = media.count { !it.isAudio }
+                    val sentAudios = media.count { it.isAudio }
+                    transcript += "\n📦 ما أُرسل إليك فعلًا في هذا النداء: $sentImages إطار/صورة و$sentAudios مقطع صوت" +
+                        if (media.isEmpty()) " — مرجعك التحليل المحلي النصي وخلاصات الفريق." else " مرفقة مع هذه الرسالة؛ صِف ما تراه/تسمعه فعليًا."
+                    data = save(ctx, data.logEngine(
+                        "مرفقات «${freshRoom.name}» إلى @${freshBot.username}: أُرسل $sentImages إطار/صورة و$sentAudios صوت فعليًا."))
                 }
             }
             val reply: ProviderReply = try {
@@ -981,7 +1007,8 @@ internal object HostedClient {
             requestMethod = method ?: if (body == null) "GET" else "POST"
             connectTimeout = 20000
             readTimeout = 30000
-            if (adminToken.isNotBlank()) setRequestProperty("Authorization", "Bearer $adminToken")
+            val cleanToken = cleanApiKey(adminToken)
+            if (cleanToken.isNotBlank()) setRequestProperty("Authorization", "Bearer $cleanToken")
             if (body != null) {
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")

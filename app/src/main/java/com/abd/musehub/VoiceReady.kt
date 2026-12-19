@@ -626,6 +626,11 @@ internal fun ReadinessScreen(
 
     val apiBots = data.bots.filter { it.kind == "api" }
     val botsMissingKey = apiBots.filter { !SecureStore.hasSecret(ctx, "botkey:${it.id}") }
+    // مفاتيح فيها مسافات/أسطر تكسر ترويسة Bearer (v3.14) — تُنظف بضغطة، دون عرضها
+    val botsDirtyKey = apiBots.filter { bot ->
+        val raw = SecureStore.secret(ctx, "botkey:${bot.id}")
+        raw.isNotBlank() && raw != cleanApiKey(raw)
+    }
     val botsMissingModel = apiBots.filter { it.model.isBlank() }
     val botsUntested = apiBots.filter { it.model.isNotBlank() && it.modelTestedAt == 0L }
     val localItems = listOf(
@@ -641,12 +646,13 @@ internal fun ReadinessScreen(
             "مفاتيح النماذج",
             when {
                 apiBots.isEmpty() -> "warn"
-                botsMissingKey.isEmpty() -> "ok"
+                botsMissingKey.isEmpty() && botsDirtyKey.isEmpty() -> "ok"
                 else -> "bad"
             },
             when {
                 apiBots.isEmpty() -> "لا بوتات نموذج API بعد — أنشئ فريقك من القوالب الجاهزة."
-                botsMissingKey.isEmpty() -> "كل بوتات API (${apiBots.size}) مفاتيحها محفوظة مشفرة في الهاتف."
+                botsDirtyKey.isNotEmpty() -> "مفتاح فيه مسافات أو أسطر زائدة عند: ${botsDirtyKey.joinToString("، ") { "@" + it.username }} — هذا يكسر الاتصال بالمزود. اضغط «تنظيف المفاتيح» فيُصلح فورًا دون عرض أي مفتاح."
+                botsMissingKey.isEmpty() -> "كل بوتات API (${apiBots.size}) مفاتيحها محفوظة مشفرة ونظيفة الشكل في الهاتف."
                 else -> "بلا مفتاح محفوظ: ${botsMissingKey.joinToString("، ") { "@" + it.username }} — الصق المفتاح داخل تحرير البوت فقط."
             },
             if (apiBots.isEmpty()) "القوالب الجاهزة" else if (botsMissingKey.isNotEmpty()) "تحرير البوتات" else "",
@@ -778,6 +784,15 @@ internal fun ReadinessScreen(
                         OutlinedButton(onClick = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) }) {
                             Text("منح إذن الميكروفون")
                         }
+                    }
+                    if (item.title == "مفاتيح النماذج" && botsDirtyKey.isNotEmpty()) {
+                        OutlinedButton(onClick = {
+                            botsDirtyKey.forEach { bot ->
+                                SecureStore.saveSecret(ctx, "botkey:${bot.id}",
+                                    cleanApiKey(SecureStore.secret(ctx, "botkey:${bot.id}")))
+                            }
+                            showNotice("نُظفت المفاتيح من المسافات والأسطر الزائدة ✅ جرّب مناداة البوت من جديد.")
+                        }) { Text("🧹 تنظيف المفاتيح الآن") }
                     }
                     if (item.title == "أسماء النماذج" && botsMissingModel.isNotEmpty()) {
                         // إصلاح بضغطة (v3.13): ملء الافتراضي الصحيح لكل بوت فارغ النموذج

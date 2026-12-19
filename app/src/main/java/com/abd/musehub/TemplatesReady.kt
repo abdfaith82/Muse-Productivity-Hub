@@ -449,7 +449,7 @@ internal fun ReadyTemplatesScreen(
                 privacyMode = d.privacyMode, allowJoinGroups = true
             )
             created += bot
-            if (d.apiKey.isNotBlank()) SecureStore.saveSecret(ctx, "botkey:${bot.id}", d.apiKey.trim())
+            if (d.apiKey.isNotBlank()) SecureStore.saveSecret(ctx, "botkey:${bot.id}", cleanApiKey(d.apiKey))
         }
         var next = data.copy(
             bots = data.bots + created,

@@ -74,7 +74,7 @@ internal fun BotsScreen(
             saved = saved.copy(tokenHash = sha256Raw(token))
             shownToken = saved.username to token
         }
-        if (apiKey.isNotBlank()) SecureStore.saveSecret(ctx, "botkey:${saved.id}", apiKey)
+        if (apiKey.isNotBlank()) SecureStore.saveSecret(ctx, "botkey:${saved.id}", cleanApiKey(apiKey))
         if (webhookSecret.isNotBlank()) SecureStore.saveSecret(ctx, "webhook:${saved.id}", webhookSecret)
         val bots = if (data.bots.any { it.id == saved.id }) {
             data.bots.map { if (it.id == saved.id) saved else it }
@@ -1575,18 +1575,24 @@ internal fun HostedRoomsPanel(
                                 val kept = mutableListOf<MediaPart>()
                                 if (images.isNotEmpty()) {
                                     if (ProviderClient.canSeeImages(localBot)) kept += images.take(10)
-                                    else transcript += "\n⚠️ الصور/إطارات الفيديو المرفقة لم تصلك بصريًا لأن نموذجك (${localBot.model}) لا يرى الصور على الأرجح؛ قل ذلك صراحة."
+                                    else transcript += "\n⚠️ الإطارات لم تصلك بصريًا لأن نموذجك (${localBot.model}) نصي على الأرجح؛ لا تعتذر ولا ترفض — أجب من «التحليل المحلي من التطبيق» في الحزمة وخلاصة من رآها في المحضر."
                                 }
                                 if (audios.isNotEmpty()) {
                                     if (ProviderClient.canHearAudio(localBot)) kept += audios.take(3)
-                                    else transcript += "\n⚠️ الصوت المرفق لم يصلك لأن نموذجك (${localBot.model}) لا يسمع الصوت على الأرجح؛ قل ذلك صراحة ولا تخترع محتواه."
+                                    else transcript += "\n⚠️ الصوت لم يصلك سمعيًا لأن نموذجك (${localBot.model}) لا يسمع على الأرجح؛ لا تعتذر — أجب من قياسات الصوت في «التحليل المحلي من التطبيق» وخلاصة من سمعه."
                                 }
                                 bridgeMedia = kept
+                                val sentImages = kept.count { !it.isAudio }
+                                val sentAudios = kept.count { it.isAudio }
+                                transcript += "\n📦 ما أُرسل إليك فعلًا في هذا النداء: $sentImages إطار/صورة و$sentAudios مقطع صوت" +
+                                    if (kept.isEmpty()) " — مرجعك التحليل المحلي النصي وخلاصات الفريق."
+                                    else " مرفقة مع هذه الرسالة؛ صِف ما تراه/تسمعه فعليًا."
                             }
                         }
                         val system = (localBot.systemPrompt.ifBlank {
                             "أنت ${localBot.name} ودورك ${localBot.role} في فريق عمل. التزم بدورك، وكن عمليًا ومختصرًا."
-                        }) + "\nأنت بوت @${link.username} في غرفة مستضافة. رد باسمك على آخر رسالة، وإذا احتجت عضوًا آخر فاذكره بمنشن @username ليتابع. رد بالعربية ما لم يُطلب غير ذلك."
+                        }) + "\nأنت بوت @${link.username} في غرفة مستضافة. رد باسمك على آخر رسالة، وإذا احتجت عضوًا آخر فاذكره بمنشن @username ليتابع. رد بالعربية ما لم يُطلب غير ذلك." +
+                            "\nقاعدة المرفقات (v3.14): إذا طلب عبد وصف ملف أو فيديو أو صورة أو صوت، صِف فعليًا أولًا مما وصلك (إطارات/صوت/تحليل محلي من التطبيق/خلاصة زميل) ولا تكتفِ بخطة دراسة إلا إن طلب خطة. وإن لم تصلك الوسائط فلا تعتذر: أجب من التحليل المحلي وخلاصة من رأى/سمع."
                         val reply = withContext(Dispatchers.IO) {
                             when (localBot.kind) {
                                 "webhook" -> WebhookClient.call(
