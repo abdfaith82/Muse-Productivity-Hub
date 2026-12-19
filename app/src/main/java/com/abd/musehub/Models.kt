@@ -1113,9 +1113,9 @@ internal object Store {
             )
         }
         val polls = mutableListOf<RoomPoll>()
-        val pa = arr("polls")
-        for (i in 0 until pa.length()) {
-            val p = pa.getJSONObject(i)
+        val pollArr = arr("polls")
+        for (i in 0 until pollArr.length()) {
+            val p = pollArr.getJSONObject(i)
             val opts = mutableListOf<String>(); val oa = p.optJSONArray("options") ?: JSONArray()
             for (j in 0 until oa.length()) opts += oa.optString(j)
             val vts = mutableListOf<Int>(); val va = p.optJSONArray("votes") ?: JSONArray()
