@@ -1209,11 +1209,6 @@ private fun BrowserScreen(
                 }
                 webView.setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null)
                 webView.setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                if (androidx.webkit.WebViewFeature.isFeatureSupported(
-                        androidx.webkit.WebViewFeature.OFFSCREEN_PRERASTER)
-                ) {
-                    androidx.webkit.WebViewCompat.setOffscreenPreRaster(webView, true)
-                }
                 CookieManager.getInstance().setAcceptCookie(true)
                 CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
                 webView.webViewClient = object : WebViewClient() {

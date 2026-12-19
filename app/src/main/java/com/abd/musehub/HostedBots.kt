@@ -901,7 +901,7 @@ internal fun HostedBotsPanel(
                         ),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Box(modifier = Modifier.padding(12.dp)) { MaskedSecretText(secret) }
+                        Column(modifier = Modifier.padding(12.dp)) { MaskedSecretText(secret) }
                     }
                     if (secretNote.isNotBlank()) {
                         Gap(8)
