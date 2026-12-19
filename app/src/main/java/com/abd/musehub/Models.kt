@@ -154,7 +154,9 @@ internal data class Settings(
     val localApiLan: Boolean = false,
     // v3.9: تجربة جافة قبل التنفيذ + بوت سريع اختياري لفهم الأوامر الصوتية
     val dryRunEnabled: Boolean = true,
-    val voiceFastBotId: String = ""
+    val voiceFastBotId: String = "",
+    // v3.15: وضع أداء يخفف الرسوم والحركات لتصفح أخف
+    val performanceMode: Boolean = false
 )
 
 internal data class AppData(
@@ -374,7 +376,9 @@ internal val DEFAULT_MODELS = mapOf(
 
 /** افتراضيات قديمة لم تعد صالحة — تُستبدل بالافتراضي الحالي عند اختيار المزود (v3.8). */
 internal val STALE_DEFAULT_MODELS = setOf(
-    "meta-llama/llama-3.3-70b-instruct:free", "grok-3-mini", "claude-3-5-haiku-latest"
+    "meta-llama/llama-3.3-70b-instruct:free", "grok-3-mini", "claude-3-5-haiku-latest",
+    // v3.15: أسماء وهمية لا وجود لها عند المزود (سببت أخطاء 503/404 متكررة)
+    "gemini-4-hydrogen", "gemini-4", "gemini-3-pro", "gpt-6", "claude-5"
 )
 
 internal fun defaultModelForLabel(label: String): String = DEFAULT_MODELS[label] ?: ""
@@ -502,11 +506,21 @@ internal object Store {
 
     fun lastModified(ctx: Context): Long = file(ctx).lastModified()
 
+    // v3.15: الحفظ على خيط خلفي واحد — لا تجميد لواجهة التصفح عند كل تحديث
+    private val saveExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+    @Volatile private var pendingSave: AppData? = null
+
     fun save(ctx: Context, data: AppData) {
-        try {
-            file(ctx).writeText(toJson(data).toString(), Charsets.UTF_8)
-        } catch (e: Exception) {
-            // الحفظ المحلي فشل؛ تبقى البيانات في الذاكرة لهذه الجلسة
+        val appCtx = ctx.applicationContext
+        pendingSave = data
+        saveExecutor.execute {
+            val snapshot = pendingSave ?: return@execute
+            pendingSave = null
+            try {
+                file(appCtx).writeText(toJson(snapshot).toString(), Charsets.UTF_8)
+            } catch (e: Exception) {
+                // الحفظ المحلي فشل؛ تبقى البيانات في الذاكرة لهذه الجلسة
+            }
         }
     }
 
@@ -755,6 +769,7 @@ internal object Store {
             put("localApiLan", d.settings.localApiLan)
             put("dryRunEnabled", d.settings.dryRunEnabled)
             put("voiceFastBotId", d.settings.voiceFastBotId)
+            put("performanceMode", d.settings.performanceMode)
             if (includePin) put("pinHash", d.settings.pinHash)
         })
         return o
@@ -886,7 +901,8 @@ internal object Store {
             localApiPort = so.optInt("localApiPort", 8787).coerceIn(1024, 65535),
             localApiLan = so.optBoolean("localApiLan", false),
             dryRunEnabled = so.optBoolean("dryRunEnabled", true),
-            voiceFastBotId = so.optString("voiceFastBotId")
+            voiceFastBotId = so.optString("voiceFastBotId"),
+            performanceMode = so.optBoolean("performanceMode", false)
         )
 
         val bots = mutableListOf<BotDef>()

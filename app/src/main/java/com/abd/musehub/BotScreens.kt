@@ -223,7 +223,7 @@ internal fun BotsScreen(
                 Column {
                     Text("يظهر مرة واحدة؛ نحفظ تجزئته فقط. استخدمه في Bot API المحلي أو برنامج خارجي، ولا تشاركه.")
                     Gap(8)
-                    Text(token, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    MaskedSecretText(token)
                 }
             },
             confirmButton = {

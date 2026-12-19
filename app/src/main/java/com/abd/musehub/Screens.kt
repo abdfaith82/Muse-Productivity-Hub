@@ -1078,6 +1078,20 @@ internal fun SettingsScreen(data: AppData, update: (AppData) -> Unit, replaceAll
                 )
             }
 
+            Gap(10)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("⚡ وضع الأداء", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Text("تصفح أخف: يوقف سحب القائمة الجانبية فوق الصفحات ويخفف الحركات والفحص الخلفي. جرّبه إن كانت الحركة ثقيلة.", fontSize = 13.sp)
+                }
+                Switch(
+                    checked = data.settings.performanceMode,
+                    onCheckedChange = { on ->
+                        update(data.copy(settings = data.settings.copy(performanceMode = on)))
+                    }
+                )
+            }
+
             Gap(14)
             Text("قفل PIN", fontWeight = FontWeight.Bold, fontSize = 16.sp)
             Text(

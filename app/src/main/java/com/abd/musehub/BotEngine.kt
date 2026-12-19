@@ -139,6 +139,14 @@ $custom
 internal data class ProviderReply(val text: String, val tokens: Int, val latencyMs: Long)
 
 internal fun httpPostJson(urlStr: String, headers: Map<String, String>, body: JSONObject, timeoutSec: Int = 90): Pair<Int, String> {
+    // v3.15: إعادة محاولة تلقائية واحدة عند ازدحام المزود 503 بعد انتظار قصير
+    val first = httpPostJsonOnce(urlStr, headers, body, timeoutSec)
+    if (first.first != 503) return first
+    try { Thread.sleep(2500) } catch (e: InterruptedException) { Thread.currentThread().interrupt() }
+    return httpPostJsonOnce(urlStr, headers, body, timeoutSec)
+}
+
+private fun httpPostJsonOnce(urlStr: String, headers: Map<String, String>, body: JSONObject, timeoutSec: Int = 90): Pair<Int, String> {
     val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
         requestMethod = "POST"
         connectTimeout = 20000
@@ -185,6 +193,7 @@ internal fun friendlyProviderError(code: Int, body: String): String {
     return when (code) {
         401, 403 -> "المفتاح مرفوض أو لا صلاحية له ($code). تحقق من مفتاح API داخل إعداد البوت. $snippet"
         404 -> "النموذج أو رابط المزود غير موجود (404). تحقق من اسم النموذج وقاعدة URL. $snippet"
+        503 -> "المزود مزدحم مؤقتًا (503) — أعدنا المحاولة مرة تلقائيًا. انتظر دقيقة ثم أعد الإرسال أو بدّل النموذج. $snippet"
         429 -> "تجاوزت حد المزود أو نفدت الحصة (429). انتظر أو بدّل النموذج/المفتاح. $snippet"
         else -> "المزود رد بخطأ $code: $snippet"
     }

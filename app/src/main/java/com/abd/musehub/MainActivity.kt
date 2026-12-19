@@ -220,7 +220,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
     androidx.compose.runtime.LaunchedEffect(Unit) {
         // مزامنة مع خدمة تيليجرام الخلفية إن كتبت بيانات جديدة
         while (true) {
-            kotlinx.coroutines.delay(3000)
+            kotlinx.coroutines.delay(if (data.settings.performanceMode) 8000 else 3000)
             val stamp = Store.lastModified(ctx)
             if (stamp > lastFileStamp) {
                 lastFileStamp = stamp
@@ -295,7 +295,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                 } else {
                     ModalNavigationDrawer(
                         drawerState = drawerState,
-                        gesturesEnabled = true,
+                        gesturesEnabled = screen != Screen.BROWSER && !data.settings.performanceMode,
                         drawerContent = {
                             SideDrawerContent(
                                 data = data,
@@ -330,9 +330,12 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                         key(account.id) {
                         BrowserScreen(
                             account = account,
+                            performanceMode = data.settings.performanceMode,
                             onBack = { handleBack() },
                             onOpenDrawer = { scope.launch { drawerState.open() } },
                             onStopSession = {
+                                BrowserWebViewCache.destroy(account.id)
+                                clearProxyOverrideQuietly()
                                 activeSessions = activeSessions - account.id
                                 handleBack()
                             }
@@ -1065,6 +1068,7 @@ private fun AccountFormDialog(
 @Composable
 private fun BrowserScreen(
     account: Account,
+    performanceMode: Boolean = false,
     onBack: () -> Unit,
     onOpenDrawer: () -> Unit = {},
     onStopSession: () -> Unit
@@ -1104,7 +1108,15 @@ private fun BrowserScreen(
         applyAccountProxy(effective) { ok, msg ->
             if (ok) {
                 proxyPhase = "ready"
-                webViewRef?.loadUrl("https://muse.ai")
+                // v3.15: لا إعادة تحميل عند العودة للحساب نفسه بنفس الاتصال
+                val wv = webViewRef
+                val key = proxyKeyOf(effective)
+                if (wv != null && (wv.url.isNullOrBlank() || wv.url == "about:blank" ||
+                        BrowserWebViewCache.proxyKeys[account.id] != key)
+                ) {
+                    BrowserWebViewCache.proxyKeys[account.id] = key
+                    wv.loadUrl("https://muse.ai")
+                }
             } else {
                 proxyPhase = "failed"
                 proxyError = msg
@@ -1157,6 +1169,14 @@ private fun BrowserScreen(
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { context ->
+                // v3.15: إعادة استعمال WebView الحساب الحي — العودة بلا إعادة تحميل
+                val cached = BrowserWebViewCache.views[account.id]
+                if (cached != null) {
+                    (cached.parent as? ViewGroup)?.removeView(cached)
+                    webViewRef = cached
+                    cached.onResume()
+                    return@AndroidView cached
+                }
                 val webView = WebView(context)
                 webView.layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1181,6 +1201,18 @@ private fun BrowserScreen(
                     displayZoomControls = false
                     loadWithOverviewMode = true
                     useWideViewPort = true
+                    // v3.15: أداء تصفح آمن — كاش افتراضي وصور وترسيم مسبق
+                    loadsImagesAutomatically = true
+                    blockNetworkImage = false
+                    setSupportZoom(true)
+                    @Suppress("DEPRECATION") setRenderPriority(WebSettings.RenderPriority.HIGH)
+                }
+                webView.setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null)
+                webView.setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                if (androidx.webkit.WebViewFeature.isFeatureSupported(
+                        androidx.webkit.WebViewFeature.OFFSCREEN_PRERASTER)
+                ) {
+                    androidx.webkit.WebViewCompat.setOffscreenPreRaster(webView, true)
                 }
                 CookieManager.getInstance().setAcceptCookie(true)
                 CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
@@ -1260,8 +1292,12 @@ private fun BrowserScreen(
                     }
                 }
                 webViewRef = webView
+                BrowserWebViewCache.views[account.id] = webView
                 // التحميل يبدأ بعد نجاح ضبط البروكسي/المباشر في LaunchedEffect — لا تسرب
-                if (proxyPhase == "ready") webView.loadUrl("https://muse.ai")
+                if (proxyPhase == "ready") {
+                    BrowserWebViewCache.proxyKeys[account.id] = proxyKeyOf(account)
+                    webView.loadUrl("https://muse.ai")
+                }
                 webView
             }
         )
@@ -1301,13 +1337,29 @@ private fun BrowserScreen(
         onDispose {
             fileCallback?.onReceiveValue(null)
             fileCallback = null
-            webViewRef?.apply {
-                stopLoading()
-                loadUrl("about:blank")
-                destroy()
-            }
+            // v3.15: يبقى WebView حيًا في الذاكرة للعودة الفورية دون إعادة تحميل؛
+            // يُدمَّر فقط عند إيقاف الجلسة من زر «إيقاف»
+            webViewRef?.onPause()
             webViewRef = null
-            clearProxyOverrideQuietly()
         }
     }
 }
+
+// v3.15: ذاكرة WebView لكل حساب — التنقل داخل التطبيق والعودة دون إعادة تحميل الصفحة
+internal object BrowserWebViewCache {
+    val views = mutableMapOf<String, WebView>()
+    val proxyKeys = mutableMapOf<String, String>()
+    fun destroy(accountId: String) {
+        proxyKeys.remove(accountId)
+        views.remove(accountId)?.apply {
+            stopLoading()
+            loadUrl("about:blank")
+            (parent as? ViewGroup)?.removeView(this)
+            destroy()
+        }
+    }
+}
+
+internal fun proxyKeyOf(account: Account): String =
+    if (account.proxyEnabled) "proxy:${account.proxyType}:${account.proxyHost}:${account.proxyPort}:${account.proxyUser}"
+    else "direct"

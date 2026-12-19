@@ -32,6 +32,14 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import android.app.Activity
+import android.view.WindowManager
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -236,4 +244,36 @@ internal fun ActionsSheetDialog(
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("إغلاق") } }
     )
+}
+
+// v3.15: عرض سر مقنّعًا افتراضيًا — لا يظهر في لقطات الشاشة إلا بضغطة إظهار صريحة
+@Composable
+internal fun MaskedSecretText(secret: String) {
+    var shown by remember(secret) { mutableStateOf(false) }
+    SecureWindowWhileShown()
+    Column {
+        Text(
+            "⚠️ سر: لا تصوّر الشاشة وهو ظاهر ولا تشاركه مع أحد.",
+            fontSize = 13.sp, color = MaterialTheme.colorScheme.error
+        )
+        Gap(6)
+        Text(
+            if (shown) secret else "•".repeat(24),
+            fontSize = 13.sp, fontWeight = FontWeight.Bold
+        )
+        TextButton(onClick = { shown = !shown }) {
+            Text(if (shown) "🙈 إخفاء" else "👁 إظهار مؤقتًا")
+        }
+    }
+}
+
+// v3.15: منع لقطة الشاشة أثناء عرض حوار سر، ويُرفع عند إغلاقه
+@Composable
+internal fun SecureWindowWhileShown() {
+    val ctx = LocalContext.current
+    DisposableEffect(Unit) {
+        val window = (ctx as? Activity)?.window
+        window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        onDispose { window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
+    }
 }

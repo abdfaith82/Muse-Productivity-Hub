@@ -746,7 +746,7 @@ internal fun AbdBotFatherScreen(
                     ) {
                         Column(modifier = Modifier.padding(14.dp)) {
                             Text("توكن $lastTokenFor 🔑 يظهر مرة واحدة", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                            SelectionContainer { Text(lastToken, fontSize = 13.sp) }
+                            MaskedSecretText(lastToken)
                             Text(
                                 "انسخه الآن واحفظه ككلمة مرور. لا يُحفظ في التطبيق ولا يمكن عرضه مجددًا؛ إن ضاع ألغه بـ /revoke وأصدر غيره.",
                                 fontSize = 12.sp
