@@ -275,7 +275,7 @@ private fun BotFormDialog(
     var model by remember { mutableStateOf(initial?.model?.takeIf { it.isNotBlank() && it !in STALE_DEFAULT_MODELS } ?: if (initial?.kind == "api") defaultModelFor(initial.provider, initial.baseUrl) else "") }
     var systemPrompt by remember { mutableStateOf(initial?.systemPrompt ?: "") }
     var temperature by remember { mutableStateOf((initial?.temperature ?: 0.7).toString()) }
-    var maxTokens by remember { mutableStateOf((initial?.maxTokens ?: 1200).toString()) }
+    var maxTokens by remember { mutableStateOf((initial?.maxTokens?.takeIf { it >= 2048 } ?: 4096).toString()) }
     var webhookUrl by remember { mutableStateOf(initial?.webhookUrl ?: "") }
     var localReply by remember { mutableStateOf(initial?.localReply ?: "") }
     var commands by remember { mutableStateOf(initial?.commands ?: "/help - مساعدة\n/status - الحالة") }
@@ -284,6 +284,7 @@ private fun BotFormDialog(
     var apiKey by remember { mutableStateOf("") }
     var webhookSecret by remember { mutableStateOf("") }
     var testing by remember { mutableStateOf(false) }
+    var modelTestedAt by remember { mutableStateOf(initial?.modelTestedAt ?: 0L) }
 
     fun buildBot(): BotDef = (initial ?: BotDef(id = newId(), name = "", username = "")).copy(
         name = name.trim(), username = username.trim(), role = role,
@@ -292,9 +293,10 @@ private fun BotFormDialog(
         provider = provider, baseUrl = baseUrl.trim(), model = model.trim(),
         systemPrompt = systemPrompt.trim(),
         temperature = temperature.toDoubleOrNull()?.coerceIn(0.0, 2.0) ?: 0.7,
-        maxTokens = maxTokens.toIntOrNull()?.coerceIn(64, 32000) ?: 1200,
+        maxTokens = maxTokens.toIntOrNull()?.coerceIn(512, 32000) ?: 4096,
         webhookUrl = webhookUrl.trim(), localReply = localReply,
-        commands = commands, canTrigger = canTrigger.trim(), autoReply = autoReply
+        commands = commands, canTrigger = canTrigger.trim(), autoReply = autoReply,
+        modelTestedAt = modelTestedAt
     )
 
     AlertDialog(
@@ -373,7 +375,7 @@ private fun BotFormDialog(
                                     }
                                 },
                                 currentModel = model, showNotice = showNotice,
-                                onPick = { model = it }
+                                onPick = { model = it; modelTestedAt = 0L }
                             )
                             Field("تعليمات الدور System Prompt", systemPrompt, { systemPrompt = it }, singleLine = false, minLines = 3)
                             Row {
@@ -385,18 +387,19 @@ private fun BotFormDialog(
                                 enabled = !testing,
                                 onClick = {
                                     val bot = buildBot()
-                                    if (apiKey.isNotBlank()) SecureStore.saveSecret(ctx, "botkey:${bot.id}", apiKey)
                                     testing = true
                                     scope.launch(Dispatchers.IO) {
                                         val result = try {
                                             val reply = ProviderClient.call(
                                                 ctx, bot,
                                                 "أنت بوت اختبار. رد بكلمة واحدة: جاهز",
-                                                "اختبار اتصال"
+                                                "اختبار اتصال",
+                                                keyOverride = apiKey
                                             )
-                                            "الاتصال يعمل ✅ رد النموذج: ${reply.text.take(120)} (${reply.latencyMs}ms)"
+                                            modelTestedAt = System.currentTimeMillis()
+                                            "النموذج يعمل ✅ رده: ${reply.text.take(120)} (${reply.latencyMs}ms) — احفظ البوت الآن."
                                         } catch (e: Exception) {
-                                            "فشل الاختبار: ${e.message}"
+                                            "فشل اختبار النموذج: ${e.message}"
                                         }
                                         withContext(Dispatchers.Main) {
                                             testing = false
@@ -405,7 +408,7 @@ private fun BotFormDialog(
                                     }
                                 },
                                 modifier = Modifier.fillMaxWidth()
-                            ) { Text(if (testing) "جارٍ الاختبار…" else "اختبار الاتصال بالنموذج") }
+                            ) { Text(if (testing) "جارٍ اختبار النموذج…" else "🧪 اختبار النموذج قبل الحفظ") }
                         }
                         "webhook" -> {
                             Field("رابط Webhook يبدأ https://", webhookUrl, { webhookUrl = it })

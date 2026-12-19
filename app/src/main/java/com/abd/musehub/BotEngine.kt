@@ -175,20 +175,50 @@ internal fun friendlyProviderError(code: Int, body: String): String {
 }
 
 internal object ProviderClient {
-    fun call(ctx: Context, bot: BotDef, system: String, transcript: String): ProviderReply {
-        val key = SecureStore.secret(ctx, "botkey:${bot.id}")
+    /** رد خام من المزود مع سبب الفراغ الحقيقي إن وجد (v3.10). */
+    internal data class RawReply(
+        val text: String, val tokens: Int,
+        val finishReason: String = "", val emptyReason: String = ""
+    )
+
+    fun call(ctx: Context, bot: BotDef, system: String, transcript: String, keyOverride: String = ""): ProviderReply {
+        val key = keyOverride.ifBlank { SecureStore.secret(ctx, "botkey:${bot.id}") }
         if (key.isBlank()) throw IllegalStateException("لا مفتاح API محفوظ لهذا البوت. افتح إعداد البوت والصق المفتاح داخل التطبيق فقط.")
         if (bot.model.isBlank()) throw IllegalStateException("اسم النموذج فارغ في إعداد هذا البوت. افتح تحرير البوت واضغط «جلب النماذج المتاحة لهذا المفتاح» واختر نموذجًا ثم احفظ.")
         val started = System.currentTimeMillis()
         val prompt = "محضر الغرفة حتى الآن:\n\n$transcript\n\nرد الآن بصفتك @${bot.username}."
-        val (text, tokens) = when (bot.provider) {
-            "gemini" -> callGemini(bot, key, system, prompt)
-            "anthropic" -> callAnthropic(bot, key, system, prompt)
-            else -> callOpenAiCompatible(bot, key, system, prompt)
+        fun once(b: BotDef, p: String): RawReply = when (b.provider) {
+            "gemini" -> callGemini(b, key, system, p)
+            "anthropic" -> callAnthropic(b, key, system, p)
+            else -> callOpenAiCompatible(b, key, system, p)
         }
-        if (text.isBlank()) throw IllegalStateException("المزود رد دون نص. جرّب نموذجًا آخر أو أعد المحاولة.")
-        val used = if (tokens > 0) tokens else ((system.length + prompt.length + text.length) / 3).coerceAtLeast(1)
-        return ProviderReply(text.trim(), used, System.currentTimeMillis() - started)
+        var raw = once(bot, prompt)
+        if (raw.text.isBlank()) {
+            // إعادة محاولة واحدة بإعدادات أخف: حد أكبر وطلب نص صريح (v3.10).
+            // السبب الأشهر: تفكير Gemini 2.5 يستهلك maxOutputTokens قبل أي نص.
+            val retryBot = bot.copy(
+                maxTokens = maxOf(bot.maxTokens * 3, 8192).coerceAtMost(16384),
+                temperature = minOf(bot.temperature, 0.7)
+            )
+            raw = once(retryBot, prompt + "\n\nمهم: اكتب ردك نصًا عاديًا مباشرًا الآن، بلا تفكير طويل قبل النص.")
+        }
+        if (raw.text.isBlank()) {
+            val reason = raw.emptyReason.ifBlank { "المزود أعاد ردًا فارغًا دون سبب معلن" }
+            val finish = if (raw.finishReason.isNotBlank()) " (finishReason: ${raw.finishReason})" else ""
+            throw IllegalStateException(
+                "المزود رد دون نص حتى بعد إعادة المحاولة: $reason$finish. " +
+                "افتح تحرير البوت واضغط «جلب النماذج المتاحة لهذا المفتاح» واختر نموذجًا بديلًا، ثم «اختبار النموذج» قبل الحفظ."
+            )
+        }
+        val text = raw.text.trim()
+        val used = if (raw.tokens > 0) raw.tokens else ((system.length + prompt.length + text.length) / 3).coerceAtLeast(1)
+        return ProviderReply(text, used, System.currentTimeMillis() - started)
+    }
+
+    /** حد tokens فعلي لا يخنق الرد: تفكير النماذج الحديثة يُحسب من الحد نفسه. */
+    private fun effectiveMaxTokens(bot: BotDef): Int = when (bot.provider) {
+        "gemini" -> maxOf(bot.maxTokens, 4096)
+        else -> maxOf(bot.maxTokens, 2048)
     }
 
     /**
@@ -261,15 +291,15 @@ internal object ProviderClient {
         return models.distinct().sorted()
     }
 
-    private fun callOpenAiCompatible(bot: BotDef, key: String, system: String, prompt: String): Pair<String, Int> {
+    private fun callOpenAiCompatible(bot: BotDef, key: String, system: String, prompt: String): RawReply {
         val base = bot.baseUrl.trim().trimEnd('/')
         if (base.isBlank()) throw IllegalStateException("قاعدة URL فارغة في إعداد البوت.")
         fun attempt(useCompletionTokens: Boolean): Pair<Int, String> {
             val body = JSONObject().apply {
                 put("model", bot.model)
                 put("temperature", bot.temperature)
-                if (useCompletionTokens) put("max_completion_tokens", bot.maxTokens)
-                else put("max_tokens", bot.maxTokens)
+                if (useCompletionTokens) put("max_completion_tokens", effectiveMaxTokens(bot))
+                else put("max_tokens", effectiveMaxTokens(bot))
                 put("messages", JSONArray().apply {
                     put(JSONObject().apply { put("role", "system"); put("content", system) })
                     put(JSONObject().apply { put("role", "user"); put("content", prompt) })
@@ -283,22 +313,46 @@ internal object ProviderClient {
             code = retry.first; text = retry.second
         }
         if (code !in 200..299) throw IllegalStateException(friendlyProviderError(code, text))
-        val j = JSONObject(text)
+        val j = try { JSONObject(text) } catch (e: Exception) {
+            return RawReply("", 0, emptyReason = "رد المزود ليس JSON مفهومًا: ${text.take(160)}")
+        }
+        j.optJSONObject("error")?.let { err ->
+            val msg = err.optString("message").ifBlank { err.toString().take(200) }
+            val errCode = err.optString("code").ifBlank { err.optString("type") }
+            throw IllegalStateException("المزود رد بخطأ${if (errCode.isNotBlank()) " ($errCode)" else ""}: $msg")
+        }
         val choice = j.optJSONArray("choices")?.optJSONObject(0)
         val message = choice?.optJSONObject("message")
-        val content = message?.opt("content")
-        val reply = when (content) {
+        val finish = choice?.optString("finish_reason") ?: ""
+        fun contentText(content: Any?): String = when (content) {
             is String -> content
-            is JSONArray -> (0 until content.length()).joinToString("") {
-                content.optJSONObject(it)?.optString("text") ?: ""
+            is JSONArray -> (0 until content.length()).joinToString("") { i ->
+                val part = content.optJSONObject(i)
+                when (part?.optString("type")) {
+                    "text", "output_text", "" -> part.optString("text")
+                    "refusal" -> part.optString("refusal")
+                    else -> part?.optString("text") ?: ""
+                }
             }
             else -> ""
         }
+        var reply = contentText(message?.opt("content"))
+        if (reply.isBlank()) reply = message?.optString("refusal") ?: ""
+        val reasoning = message?.optString("reasoning_content")?.ifBlank { null }
+            ?: message?.optString("reasoning") ?: ""
         val tokens = j.optJSONObject("usage")?.optInt("total_tokens", 0) ?: 0
-        return reply to tokens
+        val emptyReason = when {
+            reply.isNotBlank() -> ""
+            finish == "length" -> "بلغ الرد حد tokens أثناء التفكير قبل كتابة النص"
+            finish == "content_filter" -> "حجب مرشح محتوى المزود الرد"
+            reasoning.isNotBlank() -> "النموذج فكّر فقط ولم يكتب نصًا نهائيًا"
+            choice == null -> "لا choices في رد المزود: ${text.take(160)}"
+            else -> "رسالة النموذج فارغة دون سبب معلن"
+        }
+        return RawReply(reply, tokens, finish, emptyReason)
     }
 
-    private fun callGemini(bot: BotDef, key: String, system: String, prompt: String): Pair<String, Int> {
+    private fun callGemini(bot: BotDef, key: String, system: String, prompt: String): RawReply {
         val base = bot.baseUrl.trim().trimEnd('/').ifBlank { "https://generativelanguage.googleapis.com/v1beta" }
         val body = JSONObject().apply {
             put("systemInstruction", JSONObject().apply {
@@ -310,7 +364,14 @@ internal object ProviderClient {
             }))
             put("generationConfig", JSONObject().apply {
                 put("temperature", bot.temperature)
-                put("maxOutputTokens", bot.maxTokens)
+                put("maxOutputTokens", effectiveMaxTokens(bot))
+                // تفكير Gemini 2.5 يُحسب من حد الإخراج؛ نوقفه في Flash حتى لا يخنق النص (v3.10)
+                val m = bot.model.lowercase()
+                if (m.contains("2.5") || m.contains("thinking")) {
+                    put("thinkingConfig", JSONObject().apply {
+                        put("thinkingBudget", if (m.contains("flash") || m.contains("lite")) 0 else 1024)
+                    })
+                }
             })
         }
         val (code, text) = httpPostJson(
@@ -318,21 +379,61 @@ internal object ProviderClient {
             mapOf("x-goog-api-key" to key), body
         )
         if (code !in 200..299) throw IllegalStateException(friendlyProviderError(code, text))
-        val j = JSONObject(text)
-        val parts = j.optJSONArray("candidates")?.optJSONObject(0)
-            ?.optJSONObject("content")?.optJSONArray("parts")
-        val reply = if (parts == null) "" else (0 until parts.length()).joinToString("") {
-            parts.optJSONObject(it)?.optString("text") ?: ""
+        val j = try { JSONObject(text) } catch (e: Exception) {
+            return RawReply("", 0, emptyReason = "رد Gemini ليس JSON مفهومًا: ${text.take(160)}")
+        }
+        j.optJSONObject("error")?.let { err ->
+            val msg = err.optString("message").ifBlank { err.toString().take(200) }
+            val status = err.optString("status").ifBlank { err.optInt("code", 0).takeIf { it > 0 }?.toString() ?: "" }
+            throw IllegalStateException("Gemini رد بخطأ${if (status.isNotBlank()) " ($status)" else ""}: $msg")
+        }
+        val blockReason = j.optJSONObject("promptFeedback")?.optString("blockReason") ?: ""
+        val candidates = j.optJSONArray("candidates")
+        var reply = ""
+        var thoughtOnly = false
+        var finish = ""
+        if (candidates != null) {
+            for (ci in 0 until candidates.length()) {
+                val cand = candidates.optJSONObject(ci) ?: continue
+                if (finish.isBlank()) finish = cand.optString("finishReason")
+                val parts = cand.optJSONObject("content")?.optJSONArray("parts") ?: continue
+                for (pi in 0 until parts.length()) {
+                    val part = parts.optJSONObject(pi) ?: continue
+                    val t = part.optString("text")
+                    when {
+                        part.optBoolean("thought", false) -> if (t.isNotBlank()) thoughtOnly = true
+                        t.isNotBlank() -> reply += t
+                        part.has("functionCall") -> {
+                            val args = part.optJSONObject("functionCall")?.optJSONObject("args")
+                            val argText = args?.optString("text")?.ifBlank { null }
+                                ?: args?.optString("reply")?.ifBlank { null }
+                            if (!argText.isNullOrBlank()) reply += argText
+                        }
+                    }
+                }
+                if (reply.isNotBlank()) break
+            }
         }
         val tokens = j.optJSONObject("usageMetadata")?.optInt("totalTokenCount", 0) ?: 0
-        return reply to tokens
+        val emptyReason = when {
+            reply.isNotBlank() -> ""
+            blockReason.isNotBlank() -> "حجب Gemini الطلب قبل الرد (blockReason: $blockReason)"
+            finish == "MAX_TOKENS" -> "بلغ الرد حد tokens أثناء التفكير قبل كتابة النص"
+            finish == "SAFETY" -> "أوقف مرشح أمان Gemini الرد"
+            finish == "RECITATION" -> "أوقف Gemini الرد لشبهة اقتباس محمي"
+            finish.isNotBlank() && finish != "STOP" -> "توقف Gemini بسبب $finish دون نص"
+            thoughtOnly -> "النموذج فكّر فقط ولم يكتب نصًا نهائيًا"
+            candidates == null || candidates.length() == 0 -> "لا candidates في رد Gemini: ${text.take(160)}"
+            else -> "رد Gemini فارغ دون سبب معلن"
+        }
+        return RawReply(reply, tokens, finish, emptyReason)
     }
 
-    private fun callAnthropic(bot: BotDef, key: String, system: String, prompt: String): Pair<String, Int> {
+    private fun callAnthropic(bot: BotDef, key: String, system: String, prompt: String): RawReply {
         val base = bot.baseUrl.trim().trimEnd('/').ifBlank { "https://api.anthropic.com/v1" }
         val body = JSONObject().apply {
             put("model", bot.model)
-            put("max_tokens", bot.maxTokens)
+            put("max_tokens", effectiveMaxTokens(bot))
             put("temperature", bot.temperature)
             put("system", system)
             put("messages", JSONArray().put(JSONObject().apply {
@@ -344,15 +445,46 @@ internal object ProviderClient {
             mapOf("x-api-key" to key, "anthropic-version" to "2023-06-01"), body
         )
         if (code !in 200..299) throw IllegalStateException(friendlyProviderError(code, text))
-        val j = JSONObject(text)
+        val j = try { JSONObject(text) } catch (e: Exception) {
+            return RawReply("", 0, emptyReason = "رد Anthropic ليس JSON مفهومًا: ${text.take(160)}")
+        }
+        if (j.optString("type") == "error") {
+            val err = j.optJSONObject("error")
+            val msg = err?.optString("message")?.ifBlank { null } ?: text.take(200)
+            val errType = err?.optString("type") ?: ""
+            throw IllegalStateException("Anthropic رد بخطأ${if (errType.isNotBlank()) " ($errType)" else ""}: $msg")
+        }
+        val stop = j.optString("stop_reason")
         val content = j.optJSONArray("content")
-        val reply = if (content == null) "" else (0 until content.length()).joinToString("") {
-            val block = content.optJSONObject(it)
-            if (block?.optString("type") == "text") block.optString("text") else ""
+        var reply = ""
+        var thinkingOnly = false
+        if (content != null) {
+            for (i in 0 until content.length()) {
+                val block = content.optJSONObject(i) ?: continue
+                when (block.optString("type")) {
+                    "text" -> reply += block.optString("text")
+                    "thinking", "redacted_thinking" ->
+                        if (block.optString("thinking").isNotBlank()) thinkingOnly = true
+                    "tool_use" -> {
+                        val input = block.optJSONObject("input")
+                        val t = input?.optString("text")?.ifBlank { null }
+                            ?: input?.optString("reply")?.ifBlank { null }
+                        if (!t.isNullOrBlank()) reply += t
+                    }
+                }
+            }
         }
         val usage = j.optJSONObject("usage")
         val tokens = (usage?.optInt("input_tokens", 0) ?: 0) + (usage?.optInt("output_tokens", 0) ?: 0)
-        return reply to tokens
+        val emptyReason = when {
+            reply.isNotBlank() -> ""
+            stop == "max_tokens" -> "بلغ الرد حد tokens قبل كتابة النص"
+            stop == "refusal" -> "رفض النموذج الرد (refusal)"
+            thinkingOnly -> "النموذج فكّر فقط ولم يكتب نصًا نهائيًا"
+            content == null || content.length() == 0 -> "لا content في رد Anthropic: ${text.take(160)}"
+            else -> "رد Anthropic فارغ دون سبب معلن"
+        }
+        return RawReply(reply, tokens, stop, emptyReason)
     }
 }
 

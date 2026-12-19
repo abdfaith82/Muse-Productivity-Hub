@@ -627,6 +627,7 @@ internal fun ReadinessScreen(
     val apiBots = data.bots.filter { it.kind == "api" }
     val botsMissingKey = apiBots.filter { !SecureStore.hasSecret(ctx, "botkey:${it.id}") }
     val botsMissingModel = apiBots.filter { it.model.isBlank() }
+    val botsUntested = apiBots.filter { it.model.isNotBlank() && it.modelTestedAt == 0L }
     val localItems = listOf(
         ReadinessItem(
             "الحسابات والجلسات",
@@ -665,6 +666,21 @@ internal fun ReadinessScreen(
             },
             if (botsMissingModel.isNotEmpty()) "تحرير البوتات" else "",
             if (botsMissingModel.isNotEmpty()) Screen.BOTS else null
+        ),
+        ReadinessItem(
+            "اختبار النماذج",
+            when {
+                apiBots.isEmpty() -> "warn"
+                botsUntested.isEmpty() -> "ok"
+                else -> "warn"
+            },
+            when {
+                apiBots.isEmpty() -> "لا بوتات API بعد."
+                botsUntested.isEmpty() -> "كل بوتات API اختُبر نموذجها بنجاح قبل الحفظ."
+                else -> "لم يُختبر نموذجها بعد: ${botsUntested.joinToString("، ") { "@" + it.username }} — افتح تحرير البوت واضغط «🧪 اختبار النموذج قبل الحفظ» حتى لا يفاجئك رد فارغ في الغرفة."
+            },
+            if (botsUntested.isNotEmpty()) "تحرير البوتات" else "",
+            if (botsUntested.isNotEmpty()) Screen.BOTS else null
         ),
         ReadinessItem(
             "الغرف المحلية",

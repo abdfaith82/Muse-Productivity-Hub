@@ -236,7 +236,7 @@ internal data class BotDef(
     val model: String = "",
     val systemPrompt: String = "",
     val temperature: Double = 0.7,
-    val maxTokens: Int = 1200,
+    val maxTokens: Int = 4096,
     val webhookUrl: String = "",
     val localReply: String = "",
     val commands: String = "/help - مساعدة\n/status - الحالة",
@@ -254,7 +254,8 @@ internal data class BotDef(
     // خيارات BotFather عبد للبوتات المحلية (v3.4)
     val shortDescription: String = "",
     val privacyMode: Boolean = true,
-    val allowJoinGroups: Boolean = true
+    val allowJoinGroups: Boolean = true,
+    val modelTestedAt: Long = 0L // آخر اختبار نموذج ناجح (v3.10)
 )
 
 internal data class ChatRoomDef(
@@ -592,6 +593,7 @@ internal object Store {
                     put("errorCount", b.errorCount); put("lastError", b.lastError)
                     put("shortDescription", b.shortDescription)
                     put("privacyMode", b.privacyMode); put("allowJoinGroups", b.allowJoinGroups)
+                    put("modelTestedAt", b.modelTestedAt)
                 })
             }
         })
@@ -851,7 +853,7 @@ internal object Store {
                 accountId = b.optString("accountId"), provider = b.optString("provider", "openai"),
                 baseUrl = b.optString("baseUrl", "https://api.openai.com/v1"),
                 model = b.optString("model"), systemPrompt = b.optString("systemPrompt"),
-                temperature = b.optDouble("temperature", 0.7), maxTokens = b.optInt("maxTokens", 1200),
+                temperature = b.optDouble("temperature", 0.7), maxTokens = b.optInt("maxTokens", 4096),
                 webhookUrl = b.optString("webhookUrl"), localReply = b.optString("localReply"),
                 commands = b.optString("commands"), tokenHash = b.optString("tokenHash"),
                 enabled = b.optBoolean("enabled", true), autoReply = b.optBoolean("autoReply", true),
@@ -861,7 +863,8 @@ internal object Store {
                 errorCount = b.optInt("errorCount", 0), lastError = b.optString("lastError"),
                 shortDescription = b.optString("shortDescription"),
                 privacyMode = b.optBoolean("privacyMode", true),
-                allowJoinGroups = b.optBoolean("allowJoinGroups", true)
+                allowJoinGroups = b.optBoolean("allowJoinGroups", true),
+                modelTestedAt = b.optLong("modelTestedAt", 0L)
             )
         }
         val chatRooms = mutableListOf<ChatRoomDef>()
