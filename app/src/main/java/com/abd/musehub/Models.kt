@@ -179,7 +179,23 @@ internal data class AppData(
     val nextChatId: Long = 1001L,
     val hostedLinks: List<HostedBotLink> = emptyList(),
     val customReadyTemplates: List<ReadyTemplate> = emptyList(),
-    val proxies: List<ProxyEntry> = emptyList()
+    val proxies: List<ProxyEntry> = emptyList(),
+    val attachments: List<RoomAttachment> = emptyList() // v3.11: لا تدخل النسخ الاحتياطي
+)
+
+/** مرفق غرفة لدراسة الفريق (v3.11): الأصل في filesDir، والنص المستخرج محلي. */
+internal data class RoomAttachment(
+    val id: String,
+    val roomKey: String, // room.id محليًا، أو hosted:<id>، أو pending للمشارك الوارد
+    val roomName: String = "",
+    val fileName: String,
+    val mime: String = "",
+    val sizeBytes: Long = 0L,
+    val kind: String = "text", // text/pdf/image/docx
+    val extractedText: String = "",
+    val outline: String = "",
+    val chunkCount: Int = 0,
+    val createdAt: Long = System.currentTimeMillis()
 )
 
 /** ربط بوت محلي ببوت مستضاف على Cloudflare. توكن البوت المستضاف في SecureStore فقط، لا هنا. */
@@ -285,7 +301,9 @@ internal data class ChatMsg(
     val runId: String = "",
     val tokens: Int = 0,
     val latencyMs: Long = 0L,
-    val error: String = ""
+    val error: String = "",
+    val attachmentId: String = "", // v3.11
+    val attachmentName: String = ""
 )
 
 internal data class BotUpdate(
@@ -614,6 +632,7 @@ internal object Store {
                     put("fromName", m.fromName); put("text", m.text); put("replyToId", m.replyToId)
                     put("threadId", m.threadId); put("createdAt", m.createdAt); put("runId", m.runId)
                     put("tokens", m.tokens); put("latencyMs", m.latencyMs); put("error", m.error)
+                    put("attachmentId", m.attachmentId); put("attachmentName", m.attachmentName)
                     put("buttons", JSONArray().apply {
                         m.buttons.forEach { btn -> put(JSONObject().apply { put("label", btn.label); put("data", btn.data) }) }
                     })
@@ -678,6 +697,18 @@ internal object Store {
             }
         })
         if (includePin) {
+            // المرفقات ونصوصها المستخرجة لا تدخل النسخ الاحتياطي أبدًا (v3.11)
+            o.put("attachments", JSONArray().apply {
+                d.attachments.forEach { a ->
+                    put(JSONObject().apply {
+                        put("id", a.id); put("roomKey", a.roomKey); put("roomName", a.roomName)
+                        put("fileName", a.fileName); put("mime", a.mime); put("sizeBytes", a.sizeBytes)
+                        put("kind", a.kind); put("extractedText", a.extractedText)
+                        put("outline", a.outline); put("chunkCount", a.chunkCount)
+                        put("createdAt", a.createdAt)
+                    })
+                }
+            })
             o.put("proxies", JSONArray().apply {
                 d.proxies.forEach { e ->
                     put(JSONObject().apply {
@@ -899,7 +930,9 @@ internal object Store {
                 threadId = m.optString("threadId"), buttons = btns,
                 createdAt = m.optLong("createdAt", 0L), runId = m.optString("runId"),
                 tokens = m.optInt("tokens", 0), latencyMs = m.optLong("latencyMs", 0L),
-                error = m.optString("error")
+                error = m.optString("error"),
+                attachmentId = m.optString("attachmentId"),
+                attachmentName = m.optString("attachmentName")
             )
         }
         val botUpdates = mutableListOf<BotUpdate>()
@@ -981,7 +1014,21 @@ internal object Store {
                 user = e.optString("user")
             )
         }
+        val attachments = mutableListOf<RoomAttachment>()
+        val ata = arr("attachments")
+        for (i in 0 until ata.length()) {
+            val a = ata.getJSONObject(i)
+            attachments += RoomAttachment(
+                id = a.optString("id", newId()), roomKey = a.optString("roomKey"),
+                roomName = a.optString("roomName"), fileName = a.optString("fileName"),
+                mime = a.optString("mime"), sizeBytes = a.optLong("sizeBytes", 0L),
+                kind = a.optString("kind", "text"),
+                extractedText = a.optString("extractedText"), outline = a.optString("outline"),
+                chunkCount = a.optInt("chunkCount", 0), createdAt = a.optLong("createdAt", 0L)
+            )
+        }
         return AppData(
+            attachments = attachments,
             proxies = proxies,
             customReadyTemplates = customReadyTemplates,
             hostedLinks = hostedLinks,

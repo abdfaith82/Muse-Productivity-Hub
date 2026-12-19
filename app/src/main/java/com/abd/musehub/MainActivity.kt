@@ -117,28 +117,20 @@ class MainActivity : ComponentActivity() {
         @Suppress("DEPRECATION")
         val stream = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
         if (stream != null) {
-            // ملف مشارك: إن كان نصيًا نقرأه، وإلا ننسخه لتنزيلات التطبيق ونذكر اسمه
+            // ملف مشارك (v3.11): يُستورد مرفقًا واردًا جاهزًا للدراسة من أي غرفة
             return try {
-                val type = contentResolver.getType(stream) ?: ""
-                val name = stream.lastPathSegment?.substringAfterLast('/') ?: "ملف مشارك"
-                if (type.startsWith("text/") || type == "application/json") {
-                    val body = contentResolver.openInputStream(stream)
-                        ?.bufferedReader(Charsets.UTF_8)?.readText()?.take(200000).orEmpty()
-                    listOf(subject, body).filter { it.isNotBlank() }.joinToString("\n\n")
-                } else {
-                    val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-                    if (dir != null) {
-                        val safe = name.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "shared-file" }
-                        val dest = java.io.File(dir, safe)
-                        contentResolver.openInputStream(stream)?.use { input ->
-                            dest.outputStream().use { input.copyTo(it) }
-                        }
-                    }
-                    listOf(subject, text, "ملف مشارك حُفظ في وسائط المنظومة: $name")
-                        .filter { it.isNotBlank() }.joinToString("\n\n")
-                }
+                val att = AttachmentStore.importUri(this, stream, "pending", "")
+                val data = Store.load(this)
+                Store.save(this, data.copy(attachments =
+                    (data.attachments.filter { it.id != att.id } + att).takeLast(200)))
+                listOf(
+                    subject,
+                    "📎 وصل ملف مشارك «${att.fileName}» (${attachKindAr(att.kind)}، ${fmtSize(att.sizeBytes)}) " +
+                        "جاهز لدراسة الفريق: افتح غرفة واضغط «📎 ملفات الغرفة» ثم «إعادة دراسة»."
+                ).filter { it.isNotBlank() }.joinToString("\n\n")
             } catch (e: Exception) {
-                listOf(subject, text).filter { it.isNotBlank() }.joinToString("\n\n")
+                listOf(subject, text, e.message ?: "")
+                    .filter { it.isNotBlank() }.joinToString("\n\n")
             }
         }
         return listOf(subject, text).filter { it.isNotBlank() }.joinToString("\n\n")
@@ -220,7 +212,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
         }
     }
     androidx.compose.runtime.LaunchedEffect(pendingShare) {
-        if (pendingShare.isNotBlank()) navigate(Screen.RELAY)
+        if (pendingShare.isNotBlank()) navigate(if (pendingShare.contains("📎")) Screen.CHATROOMS else Screen.RELAY)
     }
     androidx.compose.runtime.LaunchedEffect(Unit) {
         if (data.settings.localAlerts) {

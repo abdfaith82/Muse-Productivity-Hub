@@ -691,6 +691,10 @@ private fun ChatRoomDetail(
     var captureFor by remember { mutableStateOf<BotDef?>(null) }
     var captureText by remember { mutableStateOf("") }
     var pendingDryText by remember { mutableStateOf<String?>(null) }
+    var pendingDryAtt by remember { mutableStateOf<RoomAttachment?>(null) }
+    var pendingAtt by remember { mutableStateOf<RoomAttachment?>(null) }
+    var attTask by remember { mutableStateOf("") }
+    var showAttList by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val msgs = data.chatMsgs.filter { it.roomId == room.id }
         .filter { search.isBlank() || it.text.contains(search, true) || it.fromName.contains(search, true) }
@@ -718,13 +722,14 @@ private fun ChatRoomDetail(
         }
     }
 
-    fun sendAsAbd(text: String, bypassDryRun: Boolean = false) {
+    fun sendAsAbd(text: String, bypassDryRun: Boolean = false, attachment: RoomAttachment? = null) {
         val clean0 = text.trim()
         val triggersBots = clean0.startsWith("/all ") ||
             data.mentionedBots(room, clean0).any { it.kind in listOf("api", "webhook", "local") } ||
             (room.mode != "منشن فقط" && !clean0.startsWith("/"))
         if (!bypassDryRun && data.settings.dryRunEnabled && triggersBots && clean0.isNotBlank()) {
             pendingDryText = clean0
+            pendingDryAtt = attachment
             return
         }
         val clean = text.trim()
@@ -761,9 +766,22 @@ private fun ChatRoomDetail(
                 return
             }
             clean == "/export" -> {
+                val roomAtts = data.attachments.filter { it.roomKey == room.id }
                 val md = buildString {
                     append("# محضر غرفة ${room.name}\n\nالموضوع: ${room.topic}\nالنمط: ${room.mode}\n\n")
-                    msgs.forEach { append("**${it.fromName}** (${fmtDate(it.createdAt)}):\n${it.text}\n\n") }
+                    if (roomAtts.isNotEmpty()) {
+                        append("## ملفات الدراسة\n\n")
+                        roomAtts.forEach { a ->
+                            append("- 📎 «${a.fileName}» (${attachKindAr(a.kind)}، ${fmtSize(a.sizeBytes)})\n")
+                            if (a.outline.isNotBlank()) append(a.outline).append("\n")
+                        }
+                        append("\n## المحادثة\n\n")
+                    }
+                    msgs.forEach {
+                        append("**${it.fromName}** (${fmtDate(it.createdAt)}):\n${it.text}")
+                        if (it.attachmentName.isNotBlank()) append("\n📎 مرفق: «${it.attachmentName}»")
+                        append("\n\n")
+                    }
                 }
                 shareText(ctx, "محضر غرفة ${room.name}", md)
                 input = ""
@@ -775,7 +793,16 @@ private fun ChatRoomDetail(
                 .filter { it.kind != "human" }.joinToString(" ") { "@${it.username}" }
             mentions + "\n" + clean.removePrefix("/all ").trim()
         } else clean
-        val (d2, msg) = data.postChatMessage(room, null, expanded, replyToId = replyTo?.id ?: "")
+        var base = data
+        if (attachment != null) {
+            val att = attachment.copy(roomKey = room.id, roomName = room.name)
+            base = base.copy(attachments =
+                (base.attachments.filter { it.id != att.id } + att).takeLast(200))
+        }
+        val (d2, msg) = base.postChatMessage(
+            room, null, expanded, replyToId = replyTo?.id ?: "",
+            attachmentId = attachment?.id ?: "", attachmentName = attachment?.fileName ?: ""
+        )
         update(d2)
         input = ""
         replyTo = null
@@ -921,6 +948,37 @@ private fun ChatRoomDetail(
                                     }
                                 }
                             }
+                            if (msg.attachmentName.isNotBlank()) {
+                                Text("📎 مرفق: «${msg.attachmentName}»", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                SmallButtons(
+                                    "🔁 إعادة دراسة" to {
+                                        val att = data.attachments.firstOrNull { it.id == msg.attachmentId }
+                                        if (att == null) {
+                                            showNotice("هذا المرفق حُذف من الهاتف، أرفقه من جديد لدراسته.")
+                                        } else {
+                                            pendingAtt = att
+                                            val first = room.memberBotIds.mapNotNull { data.botById(it) }
+                                                .firstOrNull { it.kind == "api" }
+                                            attTask = (if (first != null) "@${first.username} " else "") +
+                                                "ادرس الملف المرفق من جديد وركّز على ما تغيّر أو ما فات الفريق."
+                                        }
+                                    },
+                                    "🗑 حذف المرفق" to {
+                                        val att = data.attachments.firstOrNull { it.id == msg.attachmentId }
+                                        if (att != null) AttachmentStore.delete(ctx, att)
+                                        update(data.copy(
+                                            attachments = data.attachments.filter { it.id != msg.attachmentId },
+                                            chatMsgs = data.chatMsgs.map {
+                                                if (it.id == msg.id) it.copy(
+                                                    attachmentId = "", attachmentName = "",
+                                                    text = it.text + "\n[حُذف المرفق من الهاتف]"
+                                                ) else it
+                                            }
+                                        ))
+                                        showNotice("حُذف المرفق من الهاتف والمحادثة.")
+                                    }
+                                )
+                            }
                             Row {
                                 Text(
                                     fmtDate(msg.createdAt) +
@@ -950,6 +1008,31 @@ private fun ChatRoomDetail(
                     fontSize = 12.sp, modifier = Modifier.weight(1f)
                 )
                 TextButton(onClick = { replyTo = null }) { Text("إلغاء") }
+            }
+        }
+        Row {
+            AttachFileButton { uri ->
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        val att = AttachmentStore.importUri(ctx, uri, room.id, room.name)
+                        withContext(Dispatchers.Main) {
+                            pendingAtt = att
+                            val first = room.memberBotIds.mapNotNull { data.botById(it) }
+                                .firstOrNull { it.kind == "api" }
+                            attTask = input.ifBlank {
+                                (if (first != null) "@${first.username} " else "") +
+                                    "ادرس الملف المرفق يا فريق: لخّصه وخطط، ثم نفّذ وراجع."
+                            }
+                        }
+                    } catch (e: Exception) {
+                        withContext(Dispatchers.Main) { showNotice(e.message ?: "تعذر إرفاق الملف.") }
+                    }
+                }
+            }
+            HGap(8)
+            OutlinedButton(onClick = { showAttList = true }) {
+                val n = data.attachments.count { it.roomKey == room.id || it.roomKey == "pending" }
+                Text("📎 ملفات الغرفة ($n)", fontSize = 13.sp)
             }
         }
         SmallButtons(
@@ -1012,12 +1095,58 @@ private fun ChatRoomDetail(
                 Button(
                     enabled = editedDry.isNotBlank(),
                     onClick = {
+                        val att = pendingDryAtt
                         pendingDryText = null
-                        sendAsAbd(editedDry, bypassDryRun = true)
+                        pendingDryAtt = null
+                        sendAsAbd(editedDry, bypassDryRun = true, attachment = att)
                     }
                 ) { Text("تنفيذ") }
             },
-            dismissButton = { TextButton(onClick = { pendingDryText = null }) { Text("إلغاء") } }
+            dismissButton = {
+                TextButton(onClick = { pendingDryText = null; pendingDryAtt = null }) { Text("إلغاء") }
+            }
+        )
+    }
+    pendingAtt?.let { att ->
+        val mentioned = data.mentionedBots(room, attTask)
+        val targets = if (mentioned.isNotEmpty()) mentioned
+            else room.memberBotIds.mapNotNull { data.botById(it) }.filter { it.kind == "api" }
+        AttachmentPreviewDialog(
+            att = att,
+            providerNames = targets.map { "${it.name} (${it.provider}/${it.model.ifBlank { "بلا نموذج" }})" },
+            task = attTask,
+            onTaskChange = { attTask = it },
+            onConfirm = {
+                pendingAtt = null
+                input = ""
+                sendAsAbd(attTask, attachment = att)
+            },
+            onCancel = { pendingAtt = null }
+        )
+    }
+    if (showAttList) {
+        RoomAttachmentsDialog(
+            roomName = room.name,
+            attachments = data.attachments.filter { it.roomKey == room.id || it.roomKey == "pending" }
+                .sortedByDescending { it.createdAt },
+            onRestudy = { att ->
+                showAttList = false
+                pendingAtt = att
+                val first = room.memberBotIds.mapNotNull { data.botById(it) }
+                    .firstOrNull { it.kind == "api" }
+                attTask = (if (first != null) "@${first.username} " else "") +
+                    "ادرس الملف المرفق يا فريق: لخّصه وخطط، ثم نفّذ وراجع."
+            },
+            onDelete = { att ->
+                AttachmentStore.delete(ctx, att)
+                update(data.copy(attachments = data.attachments.filter { it.id != att.id }))
+                showNotice("حُذف «${att.fileName}» من الهاتف.")
+            },
+            onExport = {
+                showAttList = false
+                sendAsAbd("/export")
+            },
+            onDismiss = { showAttList = false }
         )
     }
     captureFor?.let { muse ->
@@ -1247,6 +1376,9 @@ internal fun HostedRoomsPanel(
     var loading by remember { mutableStateOf(false) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var loadedOnce by remember { mutableStateOf(false) }
+    var pendingHostedAtt by remember { mutableStateOf<RoomAttachment?>(null) }
+    var hostedAttTask by remember { mutableStateOf("") }
+    var showHostedAttList by remember { mutableStateOf(false) }
 
     BackHandler(enabled = selectedRoom != null) {
         selectedRoom = null
@@ -1356,7 +1488,21 @@ internal fun HostedRoomsPanel(
                             continue
                         }
                         withContext(Dispatchers.Main) { bridgeBusy = localBot.name }
-                        val transcript = roomMsgs.takeLast((hb?.listenContextSize ?: 20).coerceIn(1, 100)).joinToString("\n\n")
+                        var transcript = roomMsgs.takeLast((hb?.listenContextSize ?: 20).coerceIn(1, 100)).joinToString("\n\n")
+                        // مرفق دراسة (v3.11): الحزمة الكاملة من هاتف عبد، لا من الخادم
+                        val attId = Regex("\\[مرفق #([^\\] ]+)").find(u.text)?.groupValues?.getOrNull(1)
+                        val att = attId?.let { id -> cur.attachments.firstOrNull { it.id == id } }
+                        var bridgeImage: Pair<String, String>? = null
+                        if (att != null) {
+                            transcript += "\n\n" + attachmentPacket(att)
+                            if (att.kind == "image" && localBot.kind == "api") {
+                                if (ProviderClient.canSeeImages(localBot)) {
+                                    bridgeImage = AttachmentStore.visionImage(ctx, att)
+                                } else {
+                                    transcript += "\n⚠️ الصورة المرفقة لم تصلك بصريًا لأن نموذجك (${localBot.model}) لا يرى الصور على الأرجح؛ قل ذلك صراحة."
+                                }
+                            }
+                        }
                         val system = (localBot.systemPrompt.ifBlank {
                             "أنت ${localBot.name} ودورك ${localBot.role} في فريق عمل. التزم بدورك، وكن عمليًا ومختصرًا."
                         }) + "\nأنت بوت @${link.username} في غرفة مستضافة. رد باسمك على آخر رسالة، وإذا احتجت عضوًا آخر فاذكره بمنشن @username ليتابع. رد بالعربية ما لم يُطلب غير ذلك."
@@ -1373,7 +1519,7 @@ internal fun HostedRoomsPanel(
                                     ChatMsg(id = u.updateId.toString(), roomId = u.roomId, fromName = u.fromName, text = u.text),
                                     cur, ChatRoomDef(id = u.roomId, chatId = 0, name = "غرفة مستضافة")
                                 )
-                                else -> ProviderClient.call(ctx, localBot, system, transcript).text
+                                else -> ProviderClient.call(ctx, localBot, system, transcript, image = bridgeImage).text
                             }
                         }
                         if (EngineControl.generation == generation && bridgeOn) {
@@ -1488,6 +1634,111 @@ internal fun HostedRoomsPanel(
                     }
                 ) { Text("إرسال") }
             }
+            Row {
+                AttachFileButton { uri ->
+                    scope.launch(Dispatchers.IO) {
+                        try {
+                            val att = AttachmentStore.importUri(ctx, uri, "hosted:" + room.id, room.name)
+                            withContext(Dispatchers.Main) {
+                                pendingHostedAtt = att
+                                val first = data.hostedLinks.firstOrNull()
+                                hostedAttTask = input.ifBlank {
+                                    (if (first != null) "@${first.username} " else "") +
+                                        "ادرس الملف المرفق يا فريق: لخّصه وخطط، ثم نفّذ وراجع."
+                                }
+                            }
+                        } catch (e: Exception) {
+                            withContext(Dispatchers.Main) { showNotice(e.message ?: "تعذر إرفاق الملف.") }
+                        }
+                    }
+                }
+                HGap(8)
+                OutlinedButton(onClick = { showHostedAttList = true }) {
+                    val n = data.attachments.count { it.roomKey == "hosted:" + room.id || it.roomKey == "pending" }
+                    Text("📎 ملفات الغرفة ($n)", fontSize = 13.sp)
+                }
+            }
+        }
+        pendingHostedAtt?.let { att ->
+            val room = selectedRoom
+            AttachmentPreviewDialog(
+                att = att,
+                providerNames = data.hostedLinks.mapNotNull { link ->
+                    data.botById(link.localBotId)?.let { "${it.name} (${it.provider}/${it.model.ifBlank { "بلا نموذج" }})" }
+                },
+                task = hostedAttTask,
+                onTaskChange = { hostedAttTask = it },
+                onConfirm = {
+                    pendingHostedAtt = null
+                    if (room == null) {
+                        showNotice("افتح الغرفة المستضافة أولًا ثم أرفق الملف.")
+                    } else {
+                        val saved = att.copy(roomKey = "hosted:" + room.id, roomName = room.name)
+                        val d = dataState.value
+                        update(d.copy(attachments =
+                            (d.attachments.filter { it.id != saved.id } + saved).takeLast(200)))
+                        // للخادم يذهب الطلب وعلامة المرفق وفهرسه وبداية نصه فقط
+                        // (حد رسالة الخادم 8000 حرف)؛ الحزمة الكاملة تصل البوتات
+                        // من هاتف عبد عبر الجسر، والصورة لا تغادر الهاتف إلا لمزود النموذج.
+                        val marker = "\n[مرفق #${saved.id} «${saved.fileName}»]"
+                        val outlinePart = if (saved.outline.isNotBlank())
+                            "\nفهرس الأقسام:\n" + saved.outline.take(1200) else ""
+                        val budget = (7600 - hostedAttTask.length - marker.length - outlinePart.length)
+                            .coerceAtLeast(0)
+                        val bodyPart = if (saved.kind != "image" && saved.extractedText.isNotBlank() && budget > 200)
+                            "\nنص الملف (بدايته):\n" + saved.extractedText.take(budget) else ""
+                        val text = (hostedAttTask.trim() + marker + outlinePart + bodyPart).take(7900)
+                        input = ""
+                        runAsync(
+                            { HostedClient.send(url, token(), room.id, text) },
+                            after = { refreshMessages() }
+                        )
+                    }
+                },
+                onCancel = { pendingHostedAtt = null }
+            )
+        }
+        if (showHostedAttList) {
+            val room = selectedRoom
+            RoomAttachmentsDialog(
+                roomName = room?.name ?: "المستضافة",
+                attachments = data.attachments.filter {
+                    it.roomKey == "pending" || (room != null && it.roomKey == "hosted:" + room.id)
+                }.sortedByDescending { it.createdAt },
+                onRestudy = { att ->
+                    showHostedAttList = false
+                    pendingHostedAtt = att
+                    val first = data.hostedLinks.firstOrNull()
+                    hostedAttTask = (if (first != null) "@${first.username} " else "") +
+                        "ادرس الملف المرفق من جديد يا فريق وركّز على ما فاتكم."
+                },
+                onDelete = { att ->
+                    AttachmentStore.delete(ctx, att)
+                    update(data.copy(attachments = data.attachments.filter { it.id != att.id }))
+                    showNotice("حُذف «${att.fileName}» من الهاتف.")
+                },
+                onExport = {
+                    showHostedAttList = false
+                    val atts = data.attachments.filter {
+                        room != null && it.roomKey == "hosted:" + room.id
+                    }
+                    val md = buildString {
+                        append("# محضر دراسة غرفة ${room?.name ?: ""} المستضافة\n\n")
+                        if (atts.isNotEmpty()) {
+                            append("## ملفات الدراسة\n\n")
+                            atts.forEach { a ->
+                                append("- 📎 «${a.fileName}» (${attachKindAr(a.kind)}، ${fmtSize(a.sizeBytes)})\n")
+                                if (a.outline.isNotBlank()) append(a.outline).append("\n")
+                            }
+                            append("\n")
+                        }
+                        append("## المحادثة\n\n")
+                        messages.forEach { append(it).append("\n\n") }
+                    }
+                    shareText(ctx, "محضر دراسة ${room?.name ?: ""}", md)
+                },
+                onDismiss = { showHostedAttList = false }
+            )
         }
 
         Gap(14)

@@ -50,14 +50,17 @@ internal fun AppData.postChatMessage(
     tokens: Int = 0,
     latencyMs: Long = 0L,
     error: String = "",
-    system: Boolean = false
+    system: Boolean = false,
+    attachmentId: String = "",
+    attachmentName: String = ""
 ): Pair<AppData, ChatMsg> {
     val msg = ChatMsg(
         id = newId(), roomId = room.id,
         fromBotId = if (system) "system" else (fromBot?.id ?: ""),
         fromName = if (system) "المحرك" else (fromBot?.name ?: "عبد"),
         text = text, replyToId = replyToId, threadId = threadId, buttons = buttons,
-        runId = runId, tokens = tokens, latencyMs = latencyMs, error = error
+        runId = runId, tokens = tokens, latencyMs = latencyMs, error = error,
+        attachmentId = attachmentId, attachmentName = attachmentName
     )
     var nextUpdate = nextUpdateId
     val updates = mutableListOf<BotUpdate>()
@@ -99,7 +102,8 @@ internal fun roomTranscript(data: AppData, room: ChatRoomDef, limit: Int = 20): 
     return msgs.joinToString("\n\n") { m ->
         val bot = data.botById(m.fromBotId)
         val who = if (bot != null) "@${bot.username} (${bot.name}، ${bot.role})" else m.fromName
-        "$who: ${m.text}"
+        val attNote = if (m.attachmentName.isNotBlank()) "\n📎 مرفق: «${m.attachmentName}»" else ""
+        "$who: ${m.text}$attNote"
     }
 }
 
@@ -181,16 +185,37 @@ internal object ProviderClient {
         val finishReason: String = "", val emptyReason: String = ""
     )
 
-    fun call(ctx: Context, bot: BotDef, system: String, transcript: String, keyOverride: String = ""): ProviderReply {
+    /** هل نموذج هذا البوت يرى الصور على الأرجح؟ (v3.11) */
+    fun canSeeImages(bot: BotDef): Boolean {
+        val m = bot.model.lowercase()
+        val base = bot.baseUrl.lowercase()
+        return when (bot.provider) {
+            "gemini", "anthropic" -> true
+            else -> when {
+                base.contains("groq.com") || base.contains("deepseek.com") -> false
+                m == "openrouter/free" -> true
+                listOf("vision", "-vl", "vl-", "omni", "gpt-4o", "gpt-4.1", "gpt-5",
+                    "gemini", "claude", "llama-4", "gemma-3", "gemma-4", "pixtral", "qwen2.5-vl", "qwen3-vl")
+                    .any { m.contains(it) } -> true
+                base.contains("api.openai.com") -> true
+                else -> false
+            }
+        }
+    }
+
+    fun call(
+        ctx: Context, bot: BotDef, system: String, transcript: String,
+        keyOverride: String = "", image: Pair<String, String>? = null
+    ): ProviderReply {
         val key = keyOverride.ifBlank { SecureStore.secret(ctx, "botkey:${bot.id}") }
         if (key.isBlank()) throw IllegalStateException("لا مفتاح API محفوظ لهذا البوت. افتح إعداد البوت والصق المفتاح داخل التطبيق فقط.")
         if (bot.model.isBlank()) throw IllegalStateException("اسم النموذج فارغ في إعداد هذا البوت. افتح تحرير البوت واضغط «جلب النماذج المتاحة لهذا المفتاح» واختر نموذجًا ثم احفظ.")
         val started = System.currentTimeMillis()
         val prompt = "محضر الغرفة حتى الآن:\n\n$transcript\n\nرد الآن بصفتك @${bot.username}."
         fun once(b: BotDef, p: String): RawReply = when (b.provider) {
-            "gemini" -> callGemini(b, key, system, p)
-            "anthropic" -> callAnthropic(b, key, system, p)
-            else -> callOpenAiCompatible(b, key, system, p)
+            "gemini" -> callGemini(b, key, system, p, image)
+            "anthropic" -> callAnthropic(b, key, system, p, image)
+            else -> callOpenAiCompatible(b, key, system, p, image)
         }
         var raw = once(bot, prompt)
         if (raw.text.isBlank()) {
@@ -291,7 +316,10 @@ internal object ProviderClient {
         return models.distinct().sorted()
     }
 
-    private fun callOpenAiCompatible(bot: BotDef, key: String, system: String, prompt: String): RawReply {
+    private fun callOpenAiCompatible(
+        bot: BotDef, key: String, system: String, prompt: String,
+        image: Pair<String, String>? = null
+    ): RawReply {
         val base = bot.baseUrl.trim().trimEnd('/')
         if (base.isBlank()) throw IllegalStateException("قاعدة URL فارغة في إعداد البوت.")
         fun attempt(useCompletionTokens: Boolean): Pair<Int, String> {
@@ -302,7 +330,22 @@ internal object ProviderClient {
                 else put("max_tokens", effectiveMaxTokens(bot))
                 put("messages", JSONArray().apply {
                     put(JSONObject().apply { put("role", "system"); put("content", system) })
-                    put(JSONObject().apply { put("role", "user"); put("content", prompt) })
+                    put(JSONObject().apply {
+                        put("role", "user")
+                        if (image == null) {
+                            put("content", prompt)
+                        } else {
+                            put("content", JSONArray().apply {
+                                put(JSONObject().apply { put("type", "text"); put("text", prompt) })
+                                put(JSONObject().apply {
+                                    put("type", "image_url")
+                                    put("image_url", JSONObject().apply {
+                                        put("url", "data:${image.first};base64,${image.second}")
+                                    })
+                                })
+                            })
+                        }
+                    })
                 })
             }
             return httpPostJson("$base/chat/completions", mapOf("Authorization" to "Bearer $key"), body)
@@ -352,7 +395,10 @@ internal object ProviderClient {
         return RawReply(reply, tokens, finish, emptyReason)
     }
 
-    private fun callGemini(bot: BotDef, key: String, system: String, prompt: String): RawReply {
+    private fun callGemini(
+        bot: BotDef, key: String, system: String, prompt: String,
+        image: Pair<String, String>? = null
+    ): RawReply {
         val base = bot.baseUrl.trim().trimEnd('/').ifBlank { "https://generativelanguage.googleapis.com/v1beta" }
         val body = JSONObject().apply {
             put("systemInstruction", JSONObject().apply {
@@ -360,7 +406,14 @@ internal object ProviderClient {
             })
             put("contents", JSONArray().put(JSONObject().apply {
                 put("role", "user")
-                put("parts", JSONArray().put(JSONObject().apply { put("text", prompt) }))
+                put("parts", JSONArray().apply {
+                    put(JSONObject().apply { put("text", prompt) })
+                    if (image != null) put(JSONObject().apply {
+                        put("inlineData", JSONObject().apply {
+                            put("mimeType", image.first); put("data", image.second)
+                        })
+                    })
+                })
             }))
             put("generationConfig", JSONObject().apply {
                 put("temperature", bot.temperature)
@@ -429,7 +482,10 @@ internal object ProviderClient {
         return RawReply(reply, tokens, finish, emptyReason)
     }
 
-    private fun callAnthropic(bot: BotDef, key: String, system: String, prompt: String): RawReply {
+    private fun callAnthropic(
+        bot: BotDef, key: String, system: String, prompt: String,
+        image: Pair<String, String>? = null
+    ): RawReply {
         val base = bot.baseUrl.trim().trimEnd('/').ifBlank { "https://api.anthropic.com/v1" }
         val body = JSONObject().apply {
             put("model", bot.model)
@@ -437,7 +493,21 @@ internal object ProviderClient {
             put("temperature", bot.temperature)
             put("system", system)
             put("messages", JSONArray().put(JSONObject().apply {
-                put("role", "user"); put("content", prompt)
+                put("role", "user")
+                if (image == null) {
+                    put("content", prompt)
+                } else {
+                    put("content", JSONArray().apply {
+                        put(JSONObject().apply { put("type", "text"); put("text", prompt) })
+                        put(JSONObject().apply {
+                            put("type", "image")
+                            put("source", JSONObject().apply {
+                                put("type", "base64"); put("media_type", image.first)
+                                put("data", image.second)
+                            })
+                        })
+                    })
+                }
             }))
         }
         val (code, text) = httpPostJson(
@@ -642,6 +712,11 @@ internal object EngineRunner {
 
         var turns = 0
         var usedTokens = 0
+        // مرفق رسالة التشغيل (v3.11): الحزمة الكاملة للبوت الأول، والفهرس لبقية الفريق
+        val triggerAtt = trigger.attachmentId.takeIf { it.isNotBlank() }
+            ?.let { id -> data.attachments.firstOrNull { it.id == id } }
+        var packetGiven = false
+        var imageGiven = false
         while (queue.isNotEmpty() && turns < maxTurns && usedTokens < tokenBudget) {
             if (EngineControl.generation != generation) {
                 data = save(ctx, Store.load(ctx).logEngine("أُوقف تشغيل غرفة «${room.name}» بزر الإيقاف الفوري."))
@@ -656,12 +731,32 @@ internal object EngineRunner {
             data = save(ctx, fresh.copy(typingBots = fresh.typingBots.filter {
                 (it.substringAfterLast('|').toLongOrNull() ?: 0L) > System.currentTimeMillis()
             } + typingKey))
-            val transcript = roomTranscript(data, freshRoom)
+            var transcript = roomTranscript(data, freshRoom)
+            var image: Pair<String, String>? = null
+            if (triggerAtt != null) {
+                transcript += "\n\n" + if (!packetGiven) {
+                    packetGiven = true
+                    attachmentPacket(triggerAtt)
+                } else {
+                    attachmentOutlineNote(triggerAtt)
+                }
+                if (triggerAtt.kind == "image" && !imageGiven && freshBot.kind == "api") {
+                    if (ProviderClient.canSeeImages(freshBot)) {
+                        image = AttachmentStore.visionImage(ctx, triggerAtt)
+                        if (image != null) imageGiven = true
+                    } else {
+                        transcript += "\n⚠️ الصورة المرفقة لم تصلك بصريًا لأن نموذجك (${freshBot.model}) لا يرى الصور على الأرجح؛ قل ذلك صراحة واعتمد على وصف عبد أو خلاصة من رآها."
+                    }
+                }
+            }
             val reply: ProviderReply = try {
                 when (freshBot.kind) {
                     "webhook" -> WebhookClient.call(ctx, freshBot, freshRoom, trig, transcript)
                     "local" -> ProviderReply(localBotReply(freshBot, trig, data, freshRoom), 0, 5L)
-                    else -> ProviderClient.call(ctx, freshBot, botSystemPrompt(freshBot, freshRoom, data), transcript)
+                    else -> ProviderClient.call(
+                        ctx, freshBot, botSystemPrompt(freshBot, freshRoom, data), transcript,
+                        image = image
+                    )
                 }
             } catch (e: Exception) {
                 val cur = Store.load(ctx)
