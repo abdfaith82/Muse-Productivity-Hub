@@ -223,7 +223,10 @@ internal object ProviderClient {
         }
         val key = keyOverride.ifBlank { SecureStore.secret(ctx, "botkey:${bot.id}") }
         if (key.isBlank()) throw IllegalStateException("لا مفتاح API محفوظ لهذا البوت. افتح إعداد البوت والصق المفتاح داخل التطبيق فقط.")
-        if (bot.model.isBlank()) throw IllegalStateException("اسم النموذج فارغ في إعداد هذا البوت. افتح تحرير البوت واضغط «جلب النماذج المتاحة لهذا المفتاح» واختر نموذجًا ثم احفظ.")
+        // v3.13: نموذج فارغ أو قديم يُستبدل بالافتراضي الصحيح لمزوده بدل الخطأ
+        val effectiveBot = if (bot.model.isBlank() || bot.model in STALE_DEFAULT_MODELS) {
+            bot.copy(model = defaultModelFor(bot.provider, bot.baseUrl))
+        } else bot
         val started = System.currentTimeMillis()
         val prompt = "محضر الغرفة حتى الآن:\n\n$transcript\n\nرد الآن بصفتك @${bot.username}."
         fun once(b: BotDef, p: String): RawReply = when (b.provider) {
@@ -231,13 +234,13 @@ internal object ProviderClient {
             "anthropic" -> callAnthropic(b, key, system, p, allMedia)
             else -> callOpenAiCompatible(b, key, system, p, allMedia)
         }
-        var raw = once(bot, prompt)
+        var raw = once(effectiveBot, prompt)
         if (raw.text.isBlank()) {
             // إعادة محاولة واحدة بإعدادات أخف: حد أكبر وطلب نص صريح (v3.10).
             // السبب الأشهر: تفكير Gemini 2.5 يستهلك maxOutputTokens قبل أي نص.
-            val retryBot = bot.copy(
-                maxTokens = maxOf(bot.maxTokens * 3, 8192).coerceAtMost(16384),
-                temperature = minOf(bot.temperature, 0.7)
+            val retryBot = effectiveBot.copy(
+                maxTokens = maxOf(effectiveBot.maxTokens * 3, 8192).coerceAtMost(16384),
+                temperature = minOf(effectiveBot.temperature, 0.7)
             )
             raw = once(retryBot, prompt + "\n\nمهم: اكتب ردك نصًا عاديًا مباشرًا الآن، بلا تفكير طويل قبل النص.")
         }

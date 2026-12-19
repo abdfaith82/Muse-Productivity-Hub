@@ -185,3 +185,55 @@ internal fun Gap(h: Int = 10) {
 internal fun HGap(w: Int = 8) {
     Spacer(Modifier.width(w.dp))
 }
+
+/** زر أيقونة دائري مدمج لشريط الغرفة والكتابة (v3.13) — هدف لمس 44dp. */
+@Composable
+internal fun IconActionButton(
+    icon: String,
+    onClick: () -> Unit,
+    danger: Boolean = false
+) {
+    Box(
+        modifier = Modifier.size(44.dp).clip(CircleShape)
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            icon, fontSize = 19.sp,
+            color = if (danger) MaterialTheme.colorScheme.error
+                else MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+/** ورقة أفعال الغرفة (v3.13): كل الأفعال الثانوية هنا بدل أزرار تغطي الرسائل. */
+@Composable
+internal fun ActionsSheetDialog(
+    title: String,
+    actions: List<Triple<String, String, () -> Unit>>,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title, fontWeight = FontWeight.Bold) },
+        text = {
+            Column {
+                actions.forEach { (icon, label, action) ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onDismiss(); action() }
+                            .padding(horizontal = 10.dp, vertical = 13.dp)
+                    ) {
+                        Text(icon, fontSize = 20.sp)
+                        HGap(12)
+                        Text(label, fontSize = 15.sp)
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("إغلاق") } }
+    )
+}

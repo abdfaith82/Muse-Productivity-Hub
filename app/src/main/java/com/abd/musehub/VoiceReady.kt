@@ -662,7 +662,7 @@ internal fun ReadinessScreen(
             when {
                 apiBots.isEmpty() -> "لا بوتات API بعد."
                 botsMissingModel.isEmpty() -> "كل بوت له نموذج مضبوط: ${apiBots.joinToString("، ") { "@${it.username}=${it.model}" }}."
-                else -> "اسم نموذج فارغ عند: ${botsMissingModel.joinToString("، ") { "@" + it.username }} — اضغط «جلب النماذج المتاحة» في تحريره."
+                else -> "اسم نموذج فارغ عند: ${botsMissingModel.joinToString("، ") { "@" + it.username }} — اضغط «إصلاح الآن» فيُملأ بالافتراضي الصحيح لمزوده فورًا."
             },
             if (botsMissingModel.isNotEmpty()) "تحرير البوتات" else "",
             if (botsMissingModel.isNotEmpty()) Screen.BOTS else null
@@ -779,7 +779,17 @@ internal fun ReadinessScreen(
                             Text("منح إذن الميكروفون")
                         }
                     }
-                    if (item.fixScreen != null && item.fixLabel.isNotBlank()) {
+                    if (item.title == "أسماء النماذج" && botsMissingModel.isNotEmpty()) {
+                        // إصلاح بضغطة (v3.13): ملء الافتراضي الصحيح لكل بوت فارغ النموذج
+                        OutlinedButton(onClick = {
+                            update(data.copy(bots = data.bots.map { bot ->
+                                if (bot.kind == "api" && bot.model.isBlank()) {
+                                    bot.copy(model = defaultModelFor(bot.provider, bot.baseUrl))
+                                } else bot
+                            }))
+                            showNotice("أُصلحت أسماء النماذج الفارغة بالافتراضي الصحيح لكل مزود ✅")
+                        }) { Text("🔧 إصلاح الآن") }
+                    } else if (item.fixScreen != null && item.fixLabel.isNotBlank()) {
                         OutlinedButton(onClick = { go(item.fixScreen) }) { Text("🔧 ${item.fixLabel}") }
                     }
                 }

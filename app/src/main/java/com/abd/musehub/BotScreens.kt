@@ -695,6 +695,8 @@ private fun ChatRoomDetail(
     var pendingAtts by remember { mutableStateOf<List<RoomAttachment>>(emptyList()) }
     var attTask by remember { mutableStateOf("") }
     var showAttList by remember { mutableStateOf(false) }
+    var showSearch by remember { mutableStateOf(false) }
+    var showRoomMenu by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val msgs = data.chatMsgs.filter { it.roomId == room.id }
         .filter { search.isBlank() || it.text.contains(search, true) || it.fromName.contains(search, true) }
@@ -810,21 +812,23 @@ private fun ChatRoomDetail(
         runEngine(msg.id, expanded.take(120))
     }
 
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
+        // شريط علوي مدمج (v3.13): رجوع، اسم وأعضاء بسطرين قصيرين، قائمة أفعال ⋮
         Row(verticalAlignment = Alignment.CenterVertically) {
-            OutlinedButton(onClick = onBack) { Text("→ الغرف") }
+            IconActionButton("→", onClick = onBack)
             HGap(8)
             Column(modifier = Modifier.weight(1f)) {
-                Text("💬 ${room.name}", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                Text(
+                    "💬 ${room.name}", fontWeight = FontWeight.Bold, fontSize = 17.sp, maxLines = 1
+                )
                 Text(
                     "${room.mode} • " + room.memberBotIds.mapNotNull { data.botById(it) }
                         .joinToString(" ") { "@${it.username}" },
-                    fontSize = 12.sp, color = MaterialTheme.colorScheme.primary
+                    fontSize = 11.sp, color = MaterialTheme.colorScheme.primary, maxLines = 1
                 )
             }
-            OutlinedButton(onClick = { editing = true }) { Text("تحرير") }
+            IconActionButton("⋮", onClick = { showRoomMenu = true })
         }
-        if (room.topic.isNotBlank()) Text(room.topic, fontSize = 13.sp)
         if (pinned != null) {
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
@@ -880,7 +884,15 @@ private fun ChatRoomDetail(
                 }
             }
         }
-        Field("بحث في الغرفة", search, { search = it })
+        if (showSearch) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(modifier = Modifier.weight(1f)) {
+                    Field("🔍 بحث في الغرفة", search, { search = it })
+                }
+                HGap(6)
+                IconActionButton("✖", onClick = { showSearch = false; search = "" })
+            }
+        }
         LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (msgs.isEmpty()) {
                 item {
@@ -1013,8 +1025,15 @@ private fun ChatRoomDetail(
                 TextButton(onClick = { replyTo = null }) { Text("إلغاء") }
             }
         }
-        Row {
-            AttachFilesButton { uris ->
+        // شريط كتابة واحد مدمج (v3.13): إرفاق وتسجيل وحقل وإرسال
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(26.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .padding(horizontal = 6.dp, vertical = 2.dp)
+        ) {
+            AttachFilesButton(compact = true) { uris ->
                 scope.launch(Dispatchers.IO) {
                     val imported = mutableListOf<RoomAttachment>()
                     var error = ""
@@ -1039,8 +1058,9 @@ private fun ChatRoomDetail(
                     }
                 }
             }
-            HGap(8)
+            HGap(4)
             RecordAudioButton(
+                compact = true,
                 onRecorded = { file ->
                     scope.launch(Dispatchers.IO) {
                         try {
@@ -1064,30 +1084,38 @@ private fun ChatRoomDetail(
                 },
                 onError = { showNotice(it) }
             )
-        }
-        Row {
-            OutlinedButton(onClick = { showAttList = true }) {
-                val n = data.attachments.count { it.roomKey == room.id || it.roomKey == "pending" }
-                Text("📎 ملفات الغرفة ($n)", fontSize = 13.sp)
-            }
-        }
-        SmallButtons(
-            "📣 /all" to { input = "/all " },
-            "⏹ إيقاف فوري" to {
-                EngineControl.stopAll()
-                showNotice("أُوقف كل تشغيل تلقائي فورًا.")
-            },
-            "📤 تصدير المحضر" to { sendAsAbd("/export") },
-            "❓ أوامر" to { sendAsAbd("/help") }
-        )
-        Gap(6)
-        Row(verticalAlignment = Alignment.CenterVertically) {
+            HGap(4)
             Box(modifier = Modifier.weight(1f)) {
-                Field("رسالة للغرفة… اذكر @username", input, { input = it }, singleLine = false, minLines = 1)
+                Field("رسالة… اذكر @username", input, { input = it }, singleLine = false, minLines = 1)
             }
-            HGap(8)
-            Button(onClick = { sendAsAbd(input) }, enabled = input.isNotBlank()) { Text("إرسال") }
+            HGap(6)
+            Button(onClick = { sendAsAbd(input) }, enabled = input.isNotBlank()) {
+                Text("➤", fontSize = 17.sp)
+            }
         }
+    }
+
+    if (showRoomMenu) {
+        val attCount = data.attachments.count { it.roomKey == room.id || it.roomKey == "pending" }
+        ActionsSheetDialog(
+            title = "💬 ${room.name}",
+            actions = listOf(
+                Triple("📎", "ملفات الغرفة ($attCount)") { showAttList = true },
+                Triple("📣", "بث للجميع /all") { input = "/all " },
+                Triple("🔍", "بحث في الغرفة") { showSearch = true },
+                Triple("📤", "تصدير المحضر") { sendAsAbd("/export") },
+                Triple("✏️", "تحرير الغرفة") { editing = true },
+                Triple("ℹ️", "موضوع الغرفة") {
+                    showNotice(room.topic.ifBlank { "لا موضوع مكتوب لهذه الغرفة." })
+                },
+                Triple("❓", "أوامر الغرفة") { sendAsAbd("/help") },
+                Triple("⏹", "إيقاف فوري لكل تشغيل") {
+                    EngineControl.stopAll()
+                    showNotice("أُوقف كل تشغيل تلقائي فورًا.")
+                }
+            ),
+            onDismiss = { showRoomMenu = false }
+        )
     }
 
     if (editing) {
@@ -1416,6 +1444,7 @@ internal fun HostedRoomsPanel(
     var pendingHostedAtts by remember { mutableStateOf<List<RoomAttachment>>(emptyList()) }
     var hostedAttTask by remember { mutableStateOf("") }
     var showHostedAttList by remember { mutableStateOf(false) }
+    var showHostedMenu by remember { mutableStateOf(false) }
 
     BackHandler(enabled = selectedRoom != null) {
         selectedRoom = null
@@ -1660,8 +1689,32 @@ internal fun HostedRoomsPanel(
         }
         selectedRoom?.let { room ->
             Gap(8)
-            SectionTitle("رسائل «${room.name}» ☁️")
-            SmallButtons("🔄 تحديث الرسائل" to { refreshMessages() })
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("☁️ ${room.name}", fontWeight = FontWeight.Bold, fontSize = 17.sp, maxLines = 1)
+                    Text("غرفة مستضافة • ${messages.size} رسالة", fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.primary, maxLines = 1)
+                }
+                IconActionButton("⋮", onClick = { showHostedMenu = true })
+            }
+            if (showHostedMenu) {
+                val attCount = data.attachments.count {
+                    it.roomKey == "hosted:" + room.id || it.roomKey == "pending"
+                }
+                ActionsSheetDialog(
+                    title = "☁️ ${room.name}",
+                    actions = listOf(
+                        Triple("📎", "ملفات الغرفة ($attCount)") { showHostedAttList = true },
+                        Triple("🔄", "تحديث الرسائل") { refreshMessages() },
+                        Triple("📤", "تصدير محضر الدراسة") { showHostedAttList = true },
+                        Triple("⏹", "إيقاف فوري لكل تشغيل") {
+                            EngineControl.stopAll()
+                            showNotice("أُوقف كل تشغيل تلقائي فورًا.")
+                        }
+                    ),
+                    onDismiss = { showHostedMenu = false }
+                )
+            }
             if (messages.isEmpty()) EmptyHint("لا رسائل بعد في هذه الغرفة المستضافة.")
             messages.forEach { line ->
                 Card(modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
@@ -1669,25 +1722,15 @@ internal fun HostedRoomsPanel(
                 }
             }
             Gap(6)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(modifier = Modifier.weight(1f)) {
-                    Field("رسالة إلى الغرفة المستضافة…", input, { input = it }, singleLine = false)
-                }
-                HGap(8)
-                Button(
-                    enabled = input.isNotBlank() && !loading,
-                    onClick = {
-                        val text = input
-                        input = ""
-                        runAsync(
-                            { HostedClient.send(url, token(), room.id, text) },
-                            after = { refreshMessages() }
-                        )
-                    }
-                ) { Text("إرسال") }
-            }
-            Row {
-                AttachFilesButton { uris ->
+            // شريط كتابة واحد مدمج (v3.13): إرفاق وتسجيل وحقل وإرسال
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(26.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            ) {
+                AttachFilesButton(compact = true) { uris ->
                     scope.launch(Dispatchers.IO) {
                         val imported = mutableListOf<RoomAttachment>()
                         var error = ""
@@ -1712,8 +1755,9 @@ internal fun HostedRoomsPanel(
                         }
                     }
                 }
-                HGap(8)
+                HGap(4)
                 RecordAudioButton(
+                    compact = true,
                     onRecorded = { file ->
                         scope.launch(Dispatchers.IO) {
                             try {
@@ -1737,12 +1781,22 @@ internal fun HostedRoomsPanel(
                     },
                     onError = { showNotice(it) }
                 )
-            }
-            Row {
-                OutlinedButton(onClick = { showHostedAttList = true }) {
-                    val n = data.attachments.count { it.roomKey == "hosted:" + room.id || it.roomKey == "pending" }
-                    Text("📎 ملفات الغرفة ($n)", fontSize = 13.sp)
+                HGap(4)
+                Box(modifier = Modifier.weight(1f)) {
+                    Field("رسالة… اذكر @username", input, { input = it }, singleLine = false)
                 }
+                HGap(6)
+                Button(
+                    enabled = input.isNotBlank() && !loading,
+                    onClick = {
+                        val text = input
+                        input = ""
+                        runAsync(
+                            { HostedClient.send(url, token(), room.id, text) },
+                            after = { refreshMessages() }
+                        )
+                    }
+                ) { Text("➤", fontSize = 17.sp) }
             }
         }
         if (pendingHostedAtts.isNotEmpty()) {

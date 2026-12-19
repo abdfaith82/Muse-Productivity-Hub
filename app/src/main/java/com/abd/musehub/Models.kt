@@ -482,7 +482,19 @@ internal object Store {
             return fresh
         }
         return try {
-            fromJson(JSONObject(f.readText(Charsets.UTF_8)))
+            val loaded = fromJson(JSONObject(f.readText(Charsets.UTF_8)))
+            // ترحيل v3.13: بوت API قائم باسم نموذج فارغ أو افتراضي قديم
+            // يُملأ بالافتراضي الصحيح لمزوده ويُحفظ، فلا يرد «اسم النموذج فارغ» أبدًا.
+            val migratedBots = loaded.bots.map { bot ->
+                if (bot.kind == "api" && (bot.model.isBlank() || bot.model in STALE_DEFAULT_MODELS)) {
+                    bot.copy(model = defaultModelFor(bot.provider, bot.baseUrl))
+                } else bot
+            }
+            if (migratedBots != loaded.bots) {
+                val migrated = loaded.copy(bots = migratedBots)
+                save(ctx, migrated)
+                migrated
+            } else loaded
         } catch (e: Exception) {
             AppData(templates = builtinTemplates())
         }

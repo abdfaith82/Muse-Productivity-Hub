@@ -909,12 +909,18 @@ internal fun attachmentOutlineNote(att: RoomAttachment): String =
 @Composable
 internal fun AttachFilesButton(
     label: String = "📎 إرفاق ملفات",
+    compact: Boolean = false,
     onPicked: (List<Uri>) -> Unit
 ) {
     val launcher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris -> if (uris.isNotEmpty()) onPicked(uris.take(ATTACH_MAX_FILES)) }
-    OutlinedButton(onClick = { launcher.launch(arrayOf("*/*")) }) { Text(label, fontSize = 13.sp) }
+    if (compact) {
+        // أيقونة فقط داخل شريط الكتابة المدمج (v3.13)
+        IconActionButton("📎", onClick = { launcher.launch(arrayOf("*/*")) })
+    } else {
+        OutlinedButton(onClick = { launcher.launch(arrayOf("*/*")) }) { Text(label, fontSize = 13.sp) }
+    }
 }
 
 @Composable
@@ -925,6 +931,7 @@ internal fun AttachFileButton(label: String = "📎 إرفاق ملف", onPicked
 /** تسجيل صوتي مباشر من داخل الغرفة للإرفاق والدراسة. */
 @Composable
 internal fun RecordAudioButton(
+    compact: Boolean = false,
     onRecorded: (File) -> Unit,
     onError: (String) -> Unit
 ) {
@@ -977,13 +984,18 @@ internal fun RecordAudioButton(
         if (granted) start()
         else onError("إذن الميكروفون مرفوض؛ فعّله من إعدادات التطبيق لتسجيل صوت للإرفاق.")
     }
-    OutlinedButton(onClick = {
+    val toggle: () -> Unit = {
         if (recording) stop()
         else if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED) start()
         else permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-    }) {
-        Text(if (recording) "⏹ إيقاف التسجيل" else "🎙 تسجيل صوتي", fontSize = 13.sp)
+    }
+    if (compact) {
+        IconActionButton(if (recording) "⏹" else "🎙", onClick = toggle, danger = recording)
+    } else {
+        OutlinedButton(onClick = toggle) {
+            Text(if (recording) "⏹ إيقاف التسجيل" else "🎙 تسجيل صوتي", fontSize = 13.sp)
+        }
     }
 }
 

@@ -271,7 +271,19 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
         navigate(Screen.BROWSER)
     }
 
-    MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
+    MaterialTheme(
+        colorScheme = if (dark) darkColorScheme(
+            primary = Color(0xFF4FD1B5), onPrimary = Color(0xFF00332A),
+            primaryContainer = Color(0xFF14532D), secondaryContainer = Color(0xFF2A2F3A),
+            surfaceVariant = Color(0xFF232833), background = Color(0xFF10131A),
+            surface = Color(0xFF171B24)
+        ) else lightColorScheme(
+            primary = Color(0xFF0E7C66), onPrimary = Color.White,
+            primaryContainer = Color(0xFFD9F2E8), secondaryContainer = Color(0xFFE8ECF5),
+            surfaceVariant = Color(0xFFF0F2F7), background = Color(0xFFF8F9FC),
+            surface = Color.White
+        )
+    ) {
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                 BackHandler(enabled = unlocked) { handleBack() }
@@ -336,9 +348,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                     .padding(horizontal = 10.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                OutlinedButton(onClick = { scope.launch { drawerState.open() } }) {
-                                    Text("☰ القائمة", fontSize = 14.sp)
-                                }
+                                IconActionButton("☰", onClick = { scope.launch { drawerState.open() } })
                                 HGap(8)
                                 Text("منظومة الإنتاجية", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                             }
@@ -346,18 +356,18 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                         bottomBar = {
                             NavigationBar {
                                 val items = listOf(
-                                    Screen.DASHBOARD to "اللوحة",
-                                    Screen.CHATROOMS to "الغرف",
-                                    Screen.BOTFATHER to "BotFather 👑",
-                                    Screen.ACCOUNTS to "الحسابات",
-                                    Screen.MORE to "المزيد"
+                                    Triple(Screen.DASHBOARD, "🏠", "اللوحة"),
+                                    Triple(Screen.CHATROOMS, "💬", "الغرف"),
+                                    Triple(Screen.BOTFATHER, "👑", "BotFather"),
+                                    Triple(Screen.ACCOUNTS, "👤", "الحسابات"),
+                                    Triple(Screen.MORE, "☰", "المزيد")
                                 )
-                                items.forEach { (s, label) ->
+                                items.forEach { (s, icon, label) ->
                                     NavigationBarItem(
                                         selected = screen == s ||
                                             (s == Screen.MORE && screen in listOf(Screen.BOT, Screen.ROOMS, Screen.TASKS, Screen.RELAY, Screen.TELEGRAM, Screen.TEMPLATES, Screen.RESULTS, Screen.MEDIA, Screen.SETTINGS, Screen.ENGINE, Screen.HOSTED, Screen.TGBRIDGE, Screen.BOTS, Screen.READYTEMPLATES, Screen.READINESS)),
                                         onClick = { navigate(s) },
-                                        icon = { Text(label.take(1), fontWeight = FontWeight.Bold) },
+                                        icon = { Text(icon, fontSize = 19.sp) },
                                         label = { Text(label, fontSize = 12.sp) }
                                     )
                                 }
