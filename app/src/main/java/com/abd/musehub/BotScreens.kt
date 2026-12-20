@@ -1873,6 +1873,8 @@ internal fun HostedRoomsPanel(
     var hostedMyReactions by remember { mutableStateOf<Set<String>>(emptySet()) }
     // v3.19: فقاعات إرسال صامتة (نص، فشل؟) بدل حوار تنبيه
     var pendingSend by remember { mutableStateOf<List<Pair<String, Boolean>>>(emptyList()) }
+    // v3.22: حالة الاتصال الحي بالغرفة المستضافة (مؤشر صادق في الرأس)
+    var liveState by remember(selectedRoomId) { mutableStateOf(LiveState.CONNECTING) }
     var input by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
     var loadError by remember { mutableStateOf<String?>(null) }
@@ -1925,6 +1927,7 @@ internal fun HostedRoomsPanel(
                     // نتيجة فارغة من الخادم لا تمسح كاشًا غير فارغ (حماية من رد مقطوع/عابر)
                     if (page.messages.isNotEmpty() || messages.isEmpty()) {
                         messages = mergeHosted(page.messages)
+                        confirmPending(page.messages)
                     }
                     messagesTotal = maxOf(page.total, messages.size)
                     messagesHasMore = page.hasMore || page.total > messages.size
@@ -1940,6 +1943,47 @@ internal fun HostedRoomsPanel(
                 }
             }
         }
+    }
+
+    // v3.22: رسالة عبد المعلقة تُؤكد عند وصول نسختها من الخادم (حيًا أو بالجلب)
+    fun confirmPending(incoming: List<HostedMsg>) {
+        if (pendingSend.isEmpty()) return
+        var rest = pendingSend
+        for (m in incoming) {
+            if (m.fromBotId.isBlank() && m.fromName == "عبد") {
+                val i = rest.indexOfFirst { it.first == m.text && !it.second }
+                if (i >= 0) rest = rest.filterIndexed { idx, _ -> idx != i }
+            }
+        }
+        if (rest !== pendingSend) pendingSend = rest
+    }
+
+    // v3.22: حدث حي من المحرك يحدّث الرسائل والكاش والعدّاد دون زر تحديث
+    fun applyLiveEvent(ev: LiveEvent) {
+        val room = selectedRoom ?: return
+        when (ev) {
+            is LiveEvent.NewMessage -> {
+                if (messages.none { it.id == ev.msg.id }) {
+                    messages = mergeHosted(listOf(ev.msg))
+                    messagesTotal = maxOf(messagesTotal + 1, messages.size)
+                }
+                confirmPending(listOf(ev.msg))
+            }
+            is LiveEvent.React -> messages = messages.map {
+                if (it.id == ev.messageId) it.copy(
+                    reactions = ev.reactions, reactionActors = ev.actors
+                ) else it
+            }
+            is LiveEvent.Edit -> messages = messages.map {
+                if (it.id == ev.messageId) it.copy(text = ev.text, edited = ev.edited) else it
+            }
+            is LiveEvent.Delete -> messages = messages.map {
+                if (it.id == ev.messageId) it.copy(deleted = true, text = "") else it
+            }
+            is LiveEvent.Pin -> pinnedId = ev.pinnedId
+        }
+        messagesLoaded = true; messagesError = null
+        HostedCache.save(ctx, room.id, messages, messagesTotal, pinnedId)
     }
 
     fun loadOlderHosted() {
@@ -1990,8 +2034,12 @@ internal fun HostedRoomsPanel(
                 HostedClient.sendReply(url, token(), room.id, text, replyId); true
             } catch (e: Exception) { false }
             withContext(Dispatchers.Main) {
-                pendingSend = if (ok) pendingSend - (text to false)
-                    else pendingSend.map { if (it.first == text && !it.second) text to true else it }
+                if (!ok) {
+                    pendingSend = pendingSend.map {
+                        if (it.first == text && !it.second) text to true else it
+                    }
+                }
+                // عند النجاح تبقى الفقاعة حتى يؤكدها صدى الخادم حيًا أو بالجلب الفوري
                 if (ok) refreshMessages()
             }
         }
@@ -2007,6 +2055,52 @@ internal fun HostedRoomsPanel(
     // فكان طلب الرسائل يبدأ وselectedRoom فارغ ثم لا يُعاد أبدًا فتظهر 0 رسالة.
     LaunchedEffect(selectedRoom?.id) {
         if (selectedRoom != null) refreshMessages()
+    }
+    // v3.22: اتصال حي WebSocket أثناء فتح الغرفة فقط، إعادة اتصال بتراجع
+    // تدريجي، واستطلاع احتياطي قصير عند تعذره — الرسائل تصل وحدها بلا زر.
+    LaunchedEffect(selectedRoom?.id, url) {
+        val room = selectedRoom ?: return@LaunchedEffect
+        if (url.isBlank()) return@LaunchedEffect
+        var backoffMs = 2000L
+        while (true) {
+            val conn = LiveRoomConnection(url, token(), room.id,
+                onEvent = { ev -> scope.launch(Dispatchers.Main) { applyLiveEvent(ev) } },
+                onState = { st -> scope.launch(Dispatchers.Main) { liveState = st } })
+            conn.connect()
+            // انتظر حتى ينقطع الاتصال أو تُغادر الغرفة (إلغاء التأثير يغلقه)
+            try {
+                while (true) {
+                    delay(4000)
+                    if (liveState == LiveState.LIVE) {
+                        backoffMs = 2000L
+                    } else {
+                        // لا اتصال حي: استطلاع احتياطي قصير حتى يعود
+                        refreshMessages()
+                        delay(backoffMs)
+                        backoffMs = minOf(backoffMs * 2, 30000L)
+                        break
+                    }
+                }
+            } finally {
+                conn.close()
+            }
+        }
+    }
+    // v3.22: جلب فوري عند عودة التطبيق للمقدمة والغرفة مفتوحة
+    val lifecycleOwner = androidx.compose.runtime.remember(ctx) {
+        ctx as? androidx.activity.ComponentActivity
+    }
+    androidx.compose.runtime.DisposableEffect(lifecycleOwner, selectedRoom?.id) {
+        val activity = lifecycleOwner
+        if (activity == null || selectedRoom == null) {
+            onDispose { }
+        } else {
+            val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) refreshMessages()
+            }
+            activity.lifecycle.addObserver(observer)
+            onDispose { activity.lifecycle.removeObserver(observer) }
+        }
     }
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) hostedListState.animateScrollToItem(messages.lastIndex)
@@ -2097,6 +2191,11 @@ internal fun HostedRoomsPanel(
                     Text(room.name, fontWeight = FontWeight.Bold, fontSize = 17.sp, maxLines = 1)
                     Text(
                         "غرفة مستضافة • ${room.memberBotIds.size} بوت عضو • ${maxOf(messagesTotal, messages.size)} رسالة" +
+                            when (liveState) {
+                                LiveState.LIVE -> " • 🟢 متصل مباشرة"
+                                LiveState.CONNECTING -> " • 🟡 جارٍ الاتصال…"
+                                LiveState.POLLING -> " • ⚪ تحديث دوري"
+                            } +
                             if (BridgeEngine.busy != null) " • 🤖 $BridgeEngine.busy يكتب الآن…" else "",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.primary, maxLines = 1

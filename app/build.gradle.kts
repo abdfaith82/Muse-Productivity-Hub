@@ -11,8 +11,8 @@ android {
         applicationId = "com.abd.musehub"
         minSdk = 26
         targetSdk = 34
-        versionCode = 24
-        versionName = "3.21"
+        versionCode = 25
+        versionName = "3.22"
     }
 
     signingConfigs {
@@ -60,4 +60,5 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.webkit:webkit:1.11.0")
     implementation("com.google.zxing:core:3.5.3") // v3.16: QR لصفحة الربط
+    implementation("com.squareup.okhttp3:okhttp:4.12.0") // v3.22: WebSocket حي للغرف المستضافة
 }
