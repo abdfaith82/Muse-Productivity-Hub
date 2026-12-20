@@ -100,6 +100,13 @@ internal object BridgeEngine {
         private set
     var busy by mutableStateOf<String?>(null)
     var brokenLinks by mutableStateOf<Set<String>>(emptySet())
+    // v3.26: كاش بوتات مستضافة وتراجع عند استنفاد الحصة حتى لا يحرق
+    // الجسر حصة قراءة الصفوف باستطلاع كل 4 ثوانٍ كما كان.
+    private var hostedBotsCache: List<HostedBot> = emptyList()
+    private var hostedBotsCacheAt = 0L
+    private var quotaBackoffUntil = 0L
+    private var quotaNotifiedDay = ""
+    private var lastWatchAt = 0L
 
     fun start(ctx: Context) {
         if (job?.isActive == true) return
@@ -116,23 +123,39 @@ internal object BridgeEngine {
     }
 
     private suspend fun loop(ctx: Context) {
-        var cycle = 0
         while (running) {
+            val lowData = try { Store.load(ctx).settings.lowDataMode } catch (e: Exception) { false }
+            if (System.currentTimeMillis() < quotaBackoffUntil) {
+                // حصة مستنفدة: لا محاولات عدوانية، فحص بعد التراجع فقط
+                delay(60000)
+                continue
+            }
             try {
                 bridgeCycle(ctx)
             } catch (e: Exception) {
-                // دورة فاشلة لا تقتل المحرك؛ التالية بعد مهلة
+                if (isQuotaError(e)) onQuota(ctx)
             }
-            cycle++
-            // v3.23: مجدول وتذكيرات في الخلفية، خفيف وبلا شبكة إلا عند استحقاق
             try { Scheduler.tick(ctx) } catch (e: Exception) { }
-            // v3.24: وضع البيانات الخفيفة يبطئ الاستطلاع الخلفي (15 ث بدل 4)
-            val lowData = try { Store.load(ctx).settings.lowDataMode } catch (e: Exception) { false }
-            if (cycle % (if (lowData) 15 else 4) == 0) {
-                try { watchNewMessages(ctx) } catch (e: Exception) { }
+            // v3.26: مراقبة الغرف كل دقيقة (3 دقائق بيانات خفيفة) لا كل 16 ثانية
+            val watchEvery = if (lowData) 180000L else 60000L
+            if (System.currentTimeMillis() - lastWatchAt >= watchEvery) {
+                lastWatchAt = System.currentTimeMillis()
+                try { watchNewMessages(ctx) } catch (e: Exception) {
+                    if (isQuotaError(e)) onQuota(ctx)
+                }
                 try { dailyJobs(ctx) } catch (e: Exception) { }
             }
-            delay(if (lowData) 15000 else 4000)
+            delay(if (lowData) 15000 else 2000)
+        }
+    }
+
+    private fun onQuota(ctx: Context) {
+        // تراجع 30 دقيقة وإشعار واحد في اليوم؛ التجدد منتصف ليل UTC
+        quotaBackoffUntil = System.currentTimeMillis() + 30 * 60000L
+        val day = todayStr()
+        if (quotaNotifiedDay != day) {
+            quotaNotifiedDay = day
+            notifyUser(ctx, "محرك عبد: حصة اليوم مستنفدة", QUOTA_MSG_AR)
         }
     }
 
@@ -156,7 +179,7 @@ internal object BridgeEngine {
         if (named != data) Store.save(ctx, named)
         for (room in roomsNow) {
             // v3.20: آخر 20 فقط بدل 500 كل دورة (بيانات هاتف)، وتحديث الكاش المحلي
-            val page = HostedClient.messagesPage(url, admin, room.id, limit = 20)
+            val page = HostedClient.messagesPage(url, admin, room.id, limit = 5)
             val msgs = page.messages
             if (msgs.isNotEmpty()) {
                 val cached = HostedCache.load(ctx, room.id)
@@ -203,10 +226,18 @@ internal object BridgeEngine {
             val cur = Store.load(ctx)
             val url = cur.settings.hostedUrl
             if (url.isBlank()) return
-            // إعدادات البوتات المستضافة (الخصوصية والاستماع الذكي) من الخادم
-            val hostedBots = try {
+            // إعدادات البوتات المستضافة من كاش 5 دقائق (v3.26: كانت تُجلب
+            // كل 4 ثوانٍ مع قراءة كل الغرف لكل بوت على الخادم)
+            val hostedBots = if (
+                hostedBotsCache.isNotEmpty() &&
+                System.currentTimeMillis() - hostedBotsCacheAt < 300000L
+            ) hostedBotsCache else try {
                 HostedClient.listBots(url, SecureStore.secret(ctx, "hosted-admin"))
-            } catch (e: Exception) { emptyList() }
+                    .also { hostedBotsCache = it; hostedBotsCacheAt = System.currentTimeMillis() }
+            } catch (e: Exception) {
+                if (isQuotaError(e)) throw e
+                hostedBotsCache
+            }
             for (link in cur.hostedLinks) {
                 if (!running || EngineControl.generation != generation) break
                 if (link.localBotId in brokenLinks) continue
@@ -215,7 +246,9 @@ internal object BridgeEngine {
                 val botToken = SecureStore.secret(ctx, "hostedbot:${link.localBotId}")
                 if (botToken.isBlank()) continue
                 try {
-                    val updates = HostedClient.botUpdates(url, botToken, link.offset)
+                    // انتظار طويل 20 ثانية: رسالة جديدة توقظه فورًا،
+                    // والفراغ لا يكلف إلا فحصًا واحدًا على الخادم
+                    val updates = HostedClient.botUpdates(url, botToken, link.offset, 20)
                     val hb = hostedBots.firstOrNull { it.id == link.hostedBotId }
                     for (u in updates) {
                         val mentioned = u.text.lowercase().contains("@" + link.username.lowercase()) ||
@@ -241,7 +274,8 @@ internal object BridgeEngine {
                         if (!shouldReply || u.fromName == localBot.name || u.fromName == link.username) continue
                         // حماية حلقات: رسائل بوتات متتالية منذ آخر رسالة من عبد
                         val roomMsgs = HostedClient.messages(
-                            url, SecureStore.secret(ctx, "hosted-admin"), u.roomId)
+                            url, SecureStore.secret(ctx, "hosted-admin"), u.roomId,
+                            limit = (hb?.listenContextSize ?: 20).coerceIn(1, 100))
                         val trailingBots = roomMsgs.asReversed()
                             .takeWhile { !it.startsWith("عبد:") }.size
                         if (trailingBots >= cur.settings.engineMaxTurns) {
@@ -357,6 +391,7 @@ internal object BridgeEngine {
                         delay(cur.settings.engineCooldownSec * 1000L)
                     }
                 } catch (e: Exception) {
+                    if (isQuotaError(e)) throw e
                     val dead = e is HostedHttpException && e.code == 404
                     busy = null
                     run {

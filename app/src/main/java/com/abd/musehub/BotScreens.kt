@@ -2022,7 +2022,8 @@ internal fun HostedRoomsPanel(
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     loading = false; loadedOnce = true
-                    loadError = "تعذر جلب الغرف المستضافة: ${e.message}"
+                    loadError = if (isQuotaError(e)) QUOTA_MSG_AR
+                        else "تعذر جلب الغرف المستضافة: ${e.message}"
                 }
             }
         }
@@ -2052,8 +2053,10 @@ internal fun HostedRoomsPanel(
         scope.launch(Dispatchers.IO) {
             try {
                 val page = HostedClient.messagesPage(url, token(), room.id, limit = 100)
-                val pin = try { HostedClient.pinnedMessage(url, token(), room.id) }
-                    catch (e: Exception) { pinnedId }
+                // v3.26: التثبيت يُجلب أول مرة فقط لا مع كل تحديث
+                val pin = if (messagesLoaded) pinnedId else try {
+                    HostedClient.pinnedMessage(url, token(), room.id)
+                } catch (e: Exception) { pinnedId }
                 withContext(Dispatchers.Main) {
                     // نتيجة فارغة من الخادم لا تمسح كاشًا غير فارغ (حماية من رد مقطوع/عابر)
                     if (page.messages.isNotEmpty() || messages.isEmpty()) {
@@ -2179,7 +2182,7 @@ internal fun HostedRoomsPanel(
     LaunchedEffect(selectedRoom?.id, url) {
         val room = selectedRoom ?: return@LaunchedEffect
         if (url.isBlank()) return@LaunchedEffect
-        var backoffMs = if (dataState.value.settings.lowDataMode) 10000L else 2000L
+        var backoffMs = if (dataState.value.settings.lowDataMode) 15000L else 5000L
         while (true) {
             val conn = LiveRoomConnection(url, token(), room.id,
                 onEvent = { ev -> scope.launch(Dispatchers.Main) { applyLiveEvent(ev) } },
@@ -2190,13 +2193,16 @@ internal fun HostedRoomsPanel(
                 while (true) {
                     delay(if (dataState.value.settings.lowDataMode) 10000 else 4000)
                     if (liveState == LiveState.LIVE) {
-                        backoffMs = if (dataState.value.settings.lowDataMode) 10000L else 2000L
+                        backoffMs = if (dataState.value.settings.lowDataMode) 15000L else 5000L
+                    } else if ((messagesError ?: "").contains("حصة قراءة الصفوف")) {
+                        // v3.26: حصة مستنفدة — لا استطلاع عدواني، انتظر دقيقة
+                        delay(60000)
                     } else {
-                        // لا اتصال حي: استطلاع احتياطي حتى يعود (أبطأ في البيانات الخفيفة)
+                        // لا اتصال حي: استطلاع احتياطي متراجع حتى يعود
                         refreshMessages()
                         delay(backoffMs)
                         backoffMs = minOf(backoffMs * 2,
-                            if (dataState.value.settings.lowDataMode) 60000L else 30000L)
+                            if (dataState.value.settings.lowDataMode) 180000L else 120000L)
                         break
                     }
                 }
@@ -2272,7 +2278,9 @@ internal fun HostedRoomsPanel(
             ) {
                 Column(modifier = Modifier.padding(12.dp)) {
                     Text(loadError ?: "", fontSize = 14.sp)
-                    Text("غرفك المحلية تعمل كالمعتاد؛ تحقق من الرابط والتوكن في «المزيد ← المحرك المستضاف» ثم أعد المحاولة.", fontSize = 13.sp)
+                    if (!(loadError ?: "").contains("حصة قراءة الصفوف")) {
+                        Text("غرفك المحلية تعمل كالمعتاد؛ تحقق من الرابط والتوكن في «المزيد ← المحرك المستضاف» ثم أعد المحاولة.", fontSize = 13.sp)
+                    }
                     Gap(6)
                     OutlinedButton(onClick = { refreshRooms() }) { Text("إعادة المحاولة") }
                 }

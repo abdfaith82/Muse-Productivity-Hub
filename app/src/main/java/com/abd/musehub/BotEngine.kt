@@ -1128,7 +1128,19 @@ internal fun hostedTimeAr(value: Any?): String {
 internal class HostedHttpException(val code: Int, message: String) : IllegalStateException(message)
 
 /** رسالة عربية واضحة لأخطاء الشبكة/التوكن عند الاتصال بالمحرك المستضاف. */
-internal fun hostedErrorAr(e: Exception): String = when (e) {
+internal fun isQuotaError(e: Exception): Boolean {
+    val m = e.message ?: ""
+    return m.contains("quota_exceeded") || m.contains("Exceeded allowed rows") ||
+        m.contains("حصة قراءة الصفوف")
+}
+internal const val QUOTA_MSG_AR =
+    "استُنفدت حصة قراءة الصفوف اليومية المجانية في محرك Cloudflare. " +
+    "الغرف المستضافة والبوتات تتوقف حتى التجدد منتصف ليل UTC " +
+    "(نحو 3 فجرًا بتوقيت الأردن)، وغرفك المحلية تعمل كالمعتاد."
+
+internal fun hostedErrorAr(e: Exception): String = when {
+    isQuotaError(e) -> QUOTA_MSG_AR
+    else -> when (e) {
     is java.net.UnknownHostException ->
         "لا اتصال بالإنترنت أو رابط المحرك غير صحيح. تحقق من الاتصال والرابط ثم أعد المحاولة."
     is java.net.SocketTimeoutException ->
@@ -1138,6 +1150,7 @@ internal fun hostedErrorAr(e: Exception): String = when (e) {
     is java.io.IOException ->
         "تعذر الوصول إلى المحرك المستضاف (${e.message ?: "خطأ شبكة"}). تحقق من الرابط والاتصال."
     else -> e.message ?: "خطأ غير متوقع عند الاتصال بالمحرك المستضاف."
+    }
 }
 
 internal object HostedClient {
@@ -1164,8 +1177,10 @@ internal object HostedClient {
             val text = stream?.bufferedReader(Charsets.UTF_8)?.readText()?.take(4000000) ?: "" // v3.20: حد 200 ألف كان يقطع JSON الرسائل
             val json = try { JSONObject(text) } catch (e: Exception) { JSONObject().put("raw", text) }
             if (code !in 200..299) {
+                val quota = text.contains("quota_exceeded") ||
+                    text.contains("Exceeded allowed rows")
                 throw HostedHttpException(code,
-                    when (code) {
+                    if (quota) QUOTA_MSG_AR else when (code) {
                         400 -> "الخادم رفض الطلب (400): ${json.optString("error", text.take(200))}"
                         401, 403 -> "توكن الإدارة مرفوض ($code). تحقق من ADMIN_TOKEN داخل شاشة المحرك المستضاف."
                         404 -> "غير موجود (404). تحقق من رابط المحرك وأنه نُشر بالإصدار الأحدث، أو أن البوت/الغرفة حُذف."
@@ -1229,9 +1244,15 @@ internal object HostedClient {
         })
     }
 
-    fun botUpdates(base: String, botToken: String, offset: Long): List<HostedUpdate> {
-        val arr = request(base, "/bot$botToken/getUpdates?offset=$offset", "")
-            .optJSONArray("result") ?: JSONArray()
+    fun botUpdates(
+        base: String, botToken: String, offset: Long, timeoutSec: Int = 0
+    ): List<HostedUpdate> {
+        // v3.26: انتظار طويل موفر بدل استطلاع كل ثوانٍ يحرق حصة الصفوف
+        val arr = request(
+            base,
+            "/bot$botToken/getUpdates?offset=$offset&limit=50&timeout=${timeoutSec.coerceIn(0, 25)}",
+            ""
+        ).optJSONArray("result") ?: JSONArray()
         return (0 until arr.length()).mapNotNull {
             val u = arr.getJSONObject(it)
             val m = u.optJSONObject("message") ?: return@mapNotNull null
@@ -1251,9 +1272,12 @@ internal object HostedClient {
         })
     }
 
-    fun messages(base: String, adminToken: String, roomId: String): List<String> {
-        val arr = request(base, "/api/rooms/$roomId/messages", adminToken)
-            .optJSONArray("messages") ?: JSONArray()
+    fun messages(
+        base: String, adminToken: String, roomId: String, limit: Int = 50
+    ): List<String> {
+        val arr = request(
+            base, "/api/rooms/$roomId/messages?limit=${limit.coerceIn(1, 200)}", adminToken
+        ).optJSONArray("messages") ?: JSONArray()
         return (0 until arr.length()).map {
             val m = arr.getJSONObject(it)
             "${m.optString("from_name", m.optString("fromName", "?"))}: ${m.optString("text")}"
@@ -1273,7 +1297,7 @@ internal object HostedClient {
         base: String, adminToken: String, roomId: String,
         limit: Int = 100, before: Long = 0L, beforeId: String = ""
     ): HostedMsgPage {
-        val q = "/api/rooms/$roomId/messages?limit=${limit.coerceIn(1, 500)}" +
+        val q = "/api/rooms/$roomId/messages?limit=${limit.coerceIn(1, 200)}" +
             if (before > 0) "&before=$before&before_id=" +
                 java.net.URLEncoder.encode(beforeId, "UTF-8") else ""
         val j = request(base, q, adminToken)
@@ -1302,7 +1326,7 @@ internal object HostedClient {
     }
 
     fun messagesRich(base: String, adminToken: String, roomId: String): List<HostedMsg> =
-        messagesPage(base, adminToken, roomId, limit = 500).messages
+        messagesPage(base, adminToken, roomId, limit = 200).messages
 
     fun sendReply(base: String, adminToken: String, roomId: String, text: String, replyToId: String) {
         request(base, "/api/rooms/$roomId/messages", adminToken, JSONObject().apply {

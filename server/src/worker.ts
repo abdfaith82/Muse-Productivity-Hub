@@ -8,6 +8,10 @@
 // وعدّاد «استهلاك محسوب داخل محرك عبد» على /api/usage بتوكن الإدارة الحالي فقط.
 // v3.25: MCP آمن على /mcp — توكن مستقل يُلغى فورًا، قراءة فقط افتراضيًا،
 // وموافقة عبد داخل التطبيق قبل إنشاء مهمة أو إرسال رسالة، وسجل تدقيق.
+// v3.26: إصلاح استنفاد حصة قراءة الصفوف في الخطة المجانية: فهارس لكل استعلام
+// متكرر، كاش ذاكرة داخل Durable Object للغرف والبوتات والعدّاد، تجميع
+// عدّاد الاستهلاك في الذاكرة، حدود LIMIT صارمة، تنظيف دوري للتحديثات
+// القديمة والتدقيق، ورسالة عربية صادقة عند استنفاد الحصة.
 //   أو /bot/<method> مع ترويسة Authorization: Bearer <token> (المفضلة: التوكن لا يظهر في الرابط)
 // التوكن الجديد: <botId>:abd_<سر عشوائي 32 بايت hex> يظهر مرة واحدة عند الإنشاء/التدوير،
 // ويُحفظ مجزأ SHA-256 فقط. التوكنات القديمة abd_<hex> تبقى صالحة (بحث بالتجزئة).
@@ -23,7 +27,7 @@ export interface Env {
   ADMIN_TOKEN?: string;
 }
 
-const VERSION = "3.25";
+const VERSION = "3.26";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -36,6 +40,29 @@ class HttpError extends Error {
   constructor(public status: number, message: string) {
     super(message);
   }
+}
+
+// v3.26: استنفاد حصة قراءة/كتابة الصفوف في الخطة المجانية خطأ معروف الشكل؛
+// نترجمه لرسالة عربية صادقة مع وقت التجدد بدل 500 خام يخيف عبد.
+function isQuotaError(e: any): boolean {
+  const m = String(e?.message || e || "");
+  return /Exceeded allowed rows (read|written)/i.test(m) ||
+    /rows (read|written).*free tier/i.test(m);
+}
+function quotaResetMs(): number {
+  const now = new Date();
+  return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) + 86400000;
+}
+function quotaResponse(): Response {
+  return json({
+    ok: false, error_code: 503, error: "quota_exceeded",
+    description:
+      "استُنفدت حصة قراءة الصفوف اليومية المجانية في محرك Cloudflare. " +
+      "الغرف المستضافة والبوتات تتوقف حتى التجدد منتصف ليل UTC " +
+      "(نحو 3 فجرًا بتوقيت الأردن)، وغرفك المحلية تعمل كالمعتاد. " +
+      "أصلحنا أسباب الاستنفاد في v3.26 حتى لا يتكرر غدًا.",
+    reset_at_ms: quotaResetMs(),
+  }, 503, { "Retry-After": String(Math.max(60, Math.ceil((quotaResetMs() - Date.now()) / 1000))) });
 }
 
 function json(data: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
@@ -546,6 +573,24 @@ function addColumnIfMissing(sql: SqlStorage, table: string, column: string, defi
 // ---------- السجل المركزي: بوتات، غرف، تحديثات، تدقيق، حد معدل ----------
 export class Registry {
   private sql: SqlStorage;
+  // v3.26: كاش ذاكرة داخل Durable Object. الغرف والبوتات والعدّاد تُقرأ
+  // باستمرار وتتغير نادرًا؛ الكاش يلغي قراءة الصفوف المتكررة، والإبطال
+  // صريح عند كل كتابة مؤثرة داخل هذا الكائن نفسه فلا قِدَم خطير.
+  private roomsCache: { at: number; rows: any[] } | null = null;
+  private botCache = new Map<string, { at: number; row: any }>();
+  private botsListCache: { at: number; bots: any[] } | null = null;
+  private usageCache: { at: number; body: string } | null = null;
+  private updatesCache = new Map<string, { key: string; at: number; rows: any[] }>();
+  private pendingUsage = new Map<string, number>();
+  private pendingBotUsage = new Map<string, { username: string; name: string; n: number }>();
+  private pendingUsageEvents = 0;
+  private lastUsageFlush = Date.now();
+  private lastCleanup = 0;
+  private invalidateRooms() { this.roomsCache = null; }
+  private invalidateBot(id = "") {
+    if (id) this.botCache.delete(id); else this.botCache.clear();
+    this.botsListCache = null;
+  }
   constructor(private ctx: DurableObjectState, private env: Env) {
     this.sql = ctx.storage.sql;
     this.sql.exec(`CREATE TABLE IF NOT EXISTS bots(
@@ -638,6 +683,29 @@ export class Registry {
       status TEXT, created INTEGER, decided_at INTEGER, result TEXT DEFAULT '')`);
     this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_updates_bot ON updates(bot_id, id)`);
     this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_bots_token_hash ON bots(token_hash)`);
+    // v3.26: فهارس لكل استعلام متكرر حتى لا يمسح أي طلب جدولًا كاملًا.
+    // إنشاء الفهرس مرة واحدة عند أول تشغيل بعد الترقية؛ بعده كل قراءة
+    // متكررة تلمس صفوف نتيجتها فقط.
+    for (const ddl of [
+      "CREATE INDEX IF NOT EXISTS idx_rooms_chat_id ON rooms(chat_id)",
+      "CREATE INDEX IF NOT EXISTS idx_rooms_created ON rooms(created)",
+      "CREATE INDEX IF NOT EXISTS idx_bots_created ON bots(created)",
+      "CREATE INDEX IF NOT EXISTS idx_updates_created ON updates(created)",
+      "CREATE INDEX IF NOT EXISTS idx_audit_event_id ON audit(event, id)",
+      "CREATE INDEX IF NOT EXISTS idx_audit_created ON audit(created)",
+      "CREATE INDEX IF NOT EXISTS idx_rate_window ON rate(window_start)",
+      "CREATE INDEX IF NOT EXISTS idx_tg_links_room ON tg_links(room_id, enabled)",
+      "CREATE INDEX IF NOT EXISTS idx_tg_links_bot ON tg_links(tg_bot_ref, enabled)",
+      "CREATE INDEX IF NOT EXISTS idx_tg_callbacks_created ON tg_callbacks(created)",
+      "CREATE INDEX IF NOT EXISTS idx_files_created ON files(created)",
+      "CREATE INDEX IF NOT EXISTS idx_files_bot ON files(bot_id, created)",
+      "CREATE INDEX IF NOT EXISTS idx_usage_metric_day ON usage_daily(metric, day)",
+      "CREATE INDEX IF NOT EXISTS idx_mcp_snapshot_kind ON mcp_snapshot(kind, updated)",
+      "CREATE INDEX IF NOT EXISTS idx_mcp_items_kind ON mcp_items(kind, created)",
+      "CREATE INDEX IF NOT EXISTS idx_mcp_approvals_status ON mcp_approvals(status, created)",
+    ]) {
+      try { this.sql.exec(ddl); } catch { /* فهرس موجود أو جدول قديم: لا نعطل التشغيل */ }
+    }
   }
 
   private audit(event: string, botId: string, detail = "") {
@@ -652,29 +720,61 @@ export class Registry {
   private usageDay(ts = Date.now()): string {
     return new Date(ts).toISOString().slice(0, 10); // يوم UTC
   }
-  /** عدّ مجمع داخل الاستدعاء الموجود نفسه: لا طلب DO ولا كتابة منفصلة لكل حدث خارجها. */
+  /** v3.26: عدّ مجمع في الذاكرة يُفرَّغ دفعة واحدة كل دقيقة أو 100 حدث أو
+   * عند قراءة العدّاد، فلا كتابة صف لكل حدث تحرق الحصة التي يقيسها.
+   * إن أُخلي الكائن قبل التفريغ ضاع جزء صغير من عدّ تقديري، لا من بيانات. */
   private bumpUsage(metric: string, n = 1) {
     if (!n) return;
-    try {
-      this.sql.exec(
-        `INSERT INTO usage_daily(day,metric,count) VALUES(?,?,?)
-         ON CONFLICT(day,metric) DO UPDATE SET count=count+excluded.count`,
-        this.usageDay(), metric, Math.round(n)
-      );
-    } catch { /* العدّاد لا يعطل العملية */ }
+    this.pendingUsage.set(metric, (this.pendingUsage.get(metric) || 0) + Math.round(n));
+    this.maybeFlushUsage();
   }
   private bumpBotUsage(bot: any) {
+    const id = String(bot.id || "");
+    if (!id) return;
+    const cur = this.pendingBotUsage.get(id) ||
+      { username: String(bot.username || ""), name: String(bot.name || "").slice(0, 80), n: 0 };
+    cur.n++; cur.username = String(bot.username || ""); cur.name = String(bot.name || "").slice(0, 80);
+    this.pendingBotUsage.set(id, cur);
+    this.maybeFlushUsage();
+  }
+  private maybeFlushUsage() {
+    this.pendingUsageEvents++;
+    if (this.pendingUsageEvents >= 100 || Date.now() - this.lastUsageFlush > 60000) {
+      this.flushUsage();
+    }
+  }
+  private flushUsage() {
+    this.lastUsageFlush = Date.now();
+    this.pendingUsageEvents = 0;
+    const day = this.usageDay();
     try {
-      this.sql.exec(
-        `INSERT INTO usage_bot_daily(day,bot_id,username,name,requests) VALUES(?,?,?,?,1)
-         ON CONFLICT(day,bot_id) DO UPDATE SET requests=requests+1,
-           username=excluded.username, name=excluded.name`,
-        this.usageDay(), String(bot.id || ""), String(bot.username || ""),
-        String(bot.name || "").slice(0, 80)
-      );
+      for (const [metric, n] of this.pendingUsage) {
+        this.sql.exec(
+          `INSERT INTO usage_daily(day,metric,count) VALUES(?,?,?)
+           ON CONFLICT(day,metric) DO UPDATE SET count=count+excluded.count`,
+          day, metric, n
+        );
+      }
+      for (const [botId, v] of this.pendingBotUsage) {
+        this.sql.exec(
+          `INSERT INTO usage_bot_daily(day,bot_id,username,name,requests) VALUES(?,?,?,?,?)
+           ON CONFLICT(day,bot_id) DO UPDATE SET requests=requests+excluded.requests,
+             username=excluded.username, name=excluded.name`,
+          day, botId, v.username, v.name, v.n
+        );
+      }
     } catch { /* العدّاد لا يعطل العملية */ }
+    this.pendingUsage.clear();
+    this.pendingBotUsage.clear();
   }
   private usageReport(): Response {
+    // v3.26: رد العدّاد مخزن دقيقتين؛ فتح الشاشة مرارًا لا يقرأ صفوفًا.
+    if (this.usageCache && Date.now() - this.usageCache.at < 120000) {
+      return new Response(this.usageCache.body, {
+        headers: { "Content-Type": "application/json; charset=utf-8" },
+      });
+    }
+    this.flushUsage();
     const day = this.usageDay();
     // تقليم التاريخ لأكثر من 30 يومًا عند قراءة العدّاد فقط (لا كلفة لكل حدث)
     try {
@@ -702,25 +802,24 @@ export class Registry {
     }));
     const history = (this.sql.exec(
       `SELECT day,count FROM usage_daily WHERE metric='bot_api_requests'
-       ORDER BY day ASC LIMIT 30`
-    ).toArray() as any[]).map((r) => ({
+       ORDER BY day DESC LIMIT 30`
+    ).toArray() as any[]).reverse().map((r) => ({
       day: String(r.day), bot_api_requests: Number(r.count || 0),
     }));
     // تخزين محسوب من بيانات السجل نفسه (قطع الملفات + نصوص التحديثات المعلقة
     // + بيانات وصفية تقريبية). رسائل الغرف في Durable Objects مستقلة لا تُجمع
     // هنا حتى لا نولد طلبًا لكل غرفة، فالرقم تقدير داخلي لا رقم Cloudflare.
-    const chunkRows = this.sql.exec(
-      "SELECT COALESCE(SUM(LENGTH(data)),0) AS b FROM file_chunks"
-    ).toArray() as any[];
-    const updateRows = this.sql.exec(
-      "SELECT COALESCE(SUM(LENGTH(text)),0) AS b, COUNT(*) AS c FROM updates"
-    ).toArray() as any[];
-    const fileRows = this.sql.exec("SELECT COUNT(*) AS c FROM files").toArray() as any[];
-    const storageBytes =
-      Number(chunkRows[0]?.b || 0) + Number(updateRows[0]?.b || 0) +
-      Number(updateRows[0]?.c || 0) * 128 + Number(fileRows[0]?.c || 0) * 256;
+    // v3.26: كان SUM(LENGTH(data)) يقرأ كل قطع الملفات وSUM على التحديثات
+    // يمسحها كلها عند كل فتح لشاشة الاستهلاك. حجم قاعدة السجل من
+    // page_count × page_size قراءتان فقط، وهو تقدير داخلي صادق.
+    let storageBytes = 0;
+    try {
+      const pc = this.sql.exec("PRAGMA page_count").toArray() as any[];
+      const ps = this.sql.exec("PRAGMA page_size").toArray() as any[];
+      storageBytes = Number(pc[0]?.page_count || 0) * Number(ps[0]?.page_size || 0);
+    } catch { storageBytes = 0; }
     const reset = new Date(day + "T00:00:00.000Z").getTime() + 86400000;
-    return json({
+    const body = JSON.stringify({
       ok: true, version: VERSION, day, today, top_bots: topBots, history,
       storage_bytes: storageBytes,
       storage_limit_bytes: 5 * 1024 * 1024 * 1024,
@@ -728,15 +827,33 @@ export class Registry {
       reset_at_ms: reset,
       note: "استهلاك محسوب داخل محرك عبد، لا عدّاد Cloudflare الرسمي",
     });
+    this.usageCache = { at: Date.now(), body };
+    return new Response(body, {
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+    });
   }
   private botRow(id: string): any | null {
+    const hit = this.botCache.get(id);
+    if (hit && Date.now() - hit.at < 60000) return hit.row;
     const rows = this.sql.exec("SELECT * FROM bots WHERE id=?", id).toArray() as any[];
-    return rows.length ? rows[0] : null;
+    const row = rows.length ? rows[0] : null;
+    if (row) this.botCache.set(id, { at: Date.now(), row });
+    return row;
   }
   private roomRows(): any[] {
-    return (this.sql.exec("SELECT * FROM rooms ORDER BY created").toArray() as any[]).map(
+    if (this.roomsCache && Date.now() - this.roomsCache.at < 60000) {
+      return this.roomsCache.rows;
+    }
+    const rows = (this.sql.exec(
+      "SELECT id,chat_id,name,topic,member_bot_ids,created FROM rooms ORDER BY created LIMIT 200"
+    ).toArray() as any[]).map(
       (r) => ({ ...r, member_bot_ids: JSON.parse(r.member_bot_ids || "[]") })
     );
+    this.roomsCache = { at: Date.now(), rows };
+    return rows;
+  }
+  private roomById(id: string): any | null {
+    return this.roomRows().find((r) => r.id === id) || null;
   }
   private roomIdsForBot(botId: string): string[] {
     return this.roomRows()
@@ -818,6 +935,7 @@ export class Registry {
       body.inline_mode ? 1 : 0,
       JSON.stringify(normalizeListening(body.listening, undefined, true))
     );
+    this.invalidateBot(id);
     this.audit("bot_created", id, `@${username}`);
     // التوكن يظهر في هذه الاستجابة مرة واحدة فقط؛ المحفوظ تجزئته.
     return json({ ok: true, bot: publicBot(this.botRow(id), []), token });
@@ -852,16 +970,15 @@ export class Registry {
     this.bumpBotUsage(row);
     // حد معدل لكل بوت: نافذة ثابتة دقيقة واحدة.
     const windowStart = Math.floor(now / 60000) * 60000;
-    this.sql.exec(
-      `INSERT INTO rate(bot_id,window_start,count) VALUES(?,?,1)
-       ON CONFLICT(bot_id,window_start) DO UPDATE SET count=count+1`,
-      row.id, windowStart
-    );
+    // v3.26: RETURNING يلغي قراءة ثانية، وحذف النوافذ القديمة صار تنظيفًا
+    // دوريًا لا مسحًا في كل طلب مصادقة.
     const countRows = this.sql.exec(
-      "SELECT count FROM rate WHERE bot_id=? AND window_start=?", row.id, windowStart
+      `INSERT INTO rate(bot_id,window_start,count) VALUES(?,?,1)
+       ON CONFLICT(bot_id,window_start) DO UPDATE SET count=count+1
+       RETURNING count`,
+      row.id, windowStart
     ).toArray() as any[];
     const count = countRows.length ? Number(countRows[0].count) : 1;
-    this.sql.exec("DELETE FROM rate WHERE window_start<?", windowStart - 3600000);
     if (count > RATE_LIMIT_PER_MINUTE) {
       if (count === RATE_LIMIT_PER_MINUTE + 1) {
         this.audit("rate_limited", row.id, `@${row.username}`);
@@ -905,6 +1022,7 @@ export class Registry {
       );
     }
     // التوكن القديم يموت فورًا: عمود تجزئة واحد فقط.
+    this.invalidateBot(id);
     this.audit("bot_rotated", id, `@${row.username}`);
     return json({ ok: true, bot: publicBot(this.botRow(id), this.roomIdsForBot(id)), token });
   }
@@ -987,6 +1105,7 @@ export class Registry {
     }
     if (!sets.length) return err("لا حقول قابلة للتعديل في الطلب");
     this.sql.exec(`UPDATE bots SET ${sets.join(", ")} WHERE id=?`, ...values, id);
+    this.invalidateBot(id);
     this.audit("bot_updated", id, changed.join(","));
     return json({ ok: true, bot: publicBot(this.botRow(id), this.roomIdsForBot(id)) });
   }
@@ -1000,12 +1119,14 @@ export class Registry {
         this.sql.exec(
           "UPDATE rooms SET member_bot_ids=? WHERE id=?", JSON.stringify(members), room.id
         );
+        this.invalidateRooms();
       }
     }
     this.sql.exec("DELETE FROM updates WHERE bot_id=?", id);
     this.sql.exec("DELETE FROM rate WHERE bot_id=?", id);
     this.sql.exec("DELETE FROM bots WHERE id=?", id);
     // رسائله القديمة في الغرف تبقى كسجل تاريخي؛ التوكن والعضويات يزولان نهائيًا.
+    this.invalidateBot(id); this.updatesCache.delete(id);
     this.audit("bot_deleted", id, `@${row.username}`);
     return json({ ok: true, deleted: id });
   }
@@ -1021,6 +1142,7 @@ export class Registry {
       "UPDATE bots SET webhook_url=?, webhook_secret_hash=? WHERE id=?",
       url, await sha256Hex(secret), id
     );
+    this.invalidateBot(id);
     this.audit("webhook_set", id, new URL(url).host);
     return json({ ok: true, webhook_url: url, webhook_secret: secret });
   }
@@ -1057,12 +1179,9 @@ export class Registry {
   }
 
   private createUpdates(body: any): Response {
-    const roomRows = this.sql.exec(
-      "SELECT * FROM rooms WHERE id=?", String(body.room_id || "")
-    ).toArray() as any[];
-    if (!roomRows.length) return err("الغرفة غير موجودة", 404);
-    const room = roomRows[0];
-    const members: string[] = JSON.parse(room.member_bot_ids || "[]");
+    const room = this.roomById(String(body.room_id || ""));
+    if (!room) return err("الغرفة غير موجودة", 404);
+    const members: string[] = room.member_bot_ids;
     const kind = String(body.kind || "message");
     const recipients: string[] = body.target_bot_id
       ? [String(body.target_bot_id)]
@@ -1086,17 +1205,17 @@ export class Registry {
         continue;
       }
       const created = Date.now();
-      this.sql.exec(
+      const idRows = this.sql.exec(
         `INSERT INTO updates(bot_id,room_id,message_id,kind,text,from_name,callback_data,
            created,from_bot_id,from_username,reply_to_message_id,reply_to_bot_id)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
         memberId, room.id, String(body.message_id || ""), kind,
         candidate.text.slice(0, MAX_TEXT_CHARS), String(body.from_name || ""),
         String(body.callback_data || "").slice(0, 256), created,
         String(body.from_bot_id || ""), String(body.from_username || ""),
         String(body.reply_to_message_id || ""), candidate.reply_to_bot_id
-      );
-      const idRows = this.sql.exec("SELECT last_insert_rowid() AS id").toArray() as any[];
+      ).toArray() as any[];
+      this.updatesCache.delete(memberId);
       delivered++;
       deliveredBotIds.push(memberId);
       const expired = bot.expires_at && Number(bot.expires_at) <= created;
@@ -1131,28 +1250,64 @@ export class Registry {
     return json({ ok: true, delivered });
   }
 
-  /** التحديثات المرئية لبوت بعد تأكيد offset وفلترة الخصوصية/الاستماع. */
+  /** التحديثات المرئية لبوت بعد تأكيد offset وفلترة الخصوصية/الاستماع.
+   * v3.26: كان يقرأ حتى 500 صف مع JOIN في كل استطلاع. الآن دفعات محدودة
+   * بفهرس (bot_id,id) بلا JOIN (اسم الغرفة من الكاش)، وغير المرئي يُحذف
+   * حتى لا يُعاد مسحه، ونتيجة الاستطلاع المتكرر بنفس offset تُخزن 10
+   * ثوانٍ وتُبطل عند وصول تحديث جديد للبوت. */
   private visibleUpdates(bot: any, offset: number, limit: number): any[] {
+    const cacheKey = `${offset}:${limit}`;
+    const hit = this.updatesCache.get(bot.id);
+    if (hit && hit.key === cacheKey && Date.now() - hit.at < 10000) {
+      return hit.rows;
+    }
     if (offset > 0) {
       // تأكيد الاستلام بأسلوب تيليجرام: offset = آخر update_id + 1 يحذف ما قبله.
       this.sql.exec("DELETE FROM updates WHERE bot_id=? AND id<?", bot.id, offset);
     }
-    const rows = this.sql.exec(
-      `SELECT u.*, r.chat_id AS chat_id, r.name AS room_name
-       FROM updates u LEFT JOIN rooms r ON r.id = u.room_id
-       WHERE u.bot_id=? AND u.id>=? ORDER BY u.id LIMIT 500`,
-      bot.id, offset
-    ).toArray() as any[];
     const profile = botProfileFromRow(bot);
-    return rows
-      .filter((u) =>
-        updateVisibleToBot(profile, {
+    const roomsById = new Map(this.roomRows().map((r) => [r.id, r]));
+    const visible: any[] = [];
+    const batch = Math.min(200, Math.max(limit, 50));
+    let cursor = offset;
+    for (let round = 0; round < 4 && visible.length < limit; round++) {
+      const rows = this.sql.exec(
+        `SELECT id,bot_id,room_id,message_id,kind,text,from_name,callback_data,
+                created,from_bot_id,from_username,reply_to_message_id,reply_to_bot_id
+         FROM updates WHERE bot_id=? AND id>=? ORDER BY id LIMIT ?`,
+        bot.id, cursor, batch
+      ).toArray() as any[];
+      if (!rows.length) break;
+      cursor = Number(rows[rows.length - 1].id) + 1;
+      const invisibleIds: number[] = [];
+      for (const u of rows) {
+        const room = roomsById.get(u.room_id);
+        u.chat_id = room?.chat_id ?? null;
+        u.room_name = room?.name || "";
+        if (updateVisibleToBot(profile, {
           kind: u.kind, text: u.text || "", reply_to_bot_id: u.reply_to_bot_id || "",
           from_bot_id: u.from_bot_id || "", from_username: u.from_username || "",
           from_name: u.from_name || "",
-        })
-      )
-      .slice(0, limit);
+        })) {
+          if (visible.length < limit) visible.push(u);
+        } else {
+          invisibleIds.push(Number(u.id));
+        }
+      }
+      if (invisibleIds.length) {
+        // غير مرئي لهذا البوت بإعداداته الحالية: لا نعيد قراءته كل استطلاع.
+        const marks = invisibleIds.map(() => "?").join(",");
+        try {
+          this.sql.exec(
+            `DELETE FROM updates WHERE bot_id=? AND id IN (${marks})`,
+            bot.id, ...invisibleIds
+          );
+        } catch { /* الحذف تحسين لا شرط لصحة الرد */ }
+      }
+      if (rows.length < batch) break;
+    }
+    this.updatesCache.set(bot.id, { key: cacheKey, at: Date.now(), rows: visible });
+    return visible;
   }
 
   private getUpdates(botId: string, offset: number, limit: number, countResult = false): Response {
@@ -1268,13 +1423,11 @@ export class Registry {
   private tgRateOk(key: string, limit = 30): boolean {
     const now = Date.now();
     const windowStart = Math.floor(now / 60000) * 60000;
-    this.sql.exec(
-      `INSERT INTO rate(bot_id,window_start,count) VALUES(?,?,1)
-       ON CONFLICT(bot_id,window_start) DO UPDATE SET count=count+1`,
-      key, windowStart
-    );
     const rows = this.sql.exec(
-      "SELECT count FROM rate WHERE bot_id=? AND window_start=?", key, windowStart
+      `INSERT INTO rate(bot_id,window_start,count) VALUES(?,?,1)
+       ON CONFLICT(bot_id,window_start) DO UPDATE SET count=count+1
+       RETURNING count`,
+      key, windowStart
     ).toArray() as any[];
     return (rows.length ? Number(rows[0].count) : 1) <= limit;
   }
@@ -1288,13 +1441,13 @@ export class Registry {
   }
   private telegramPublic(): any {
     const rooms = new Map(this.roomRows().map((r) => [r.id, r.name]));
-    const bots = (this.sql.exec("SELECT * FROM tg_bots ORDER BY created").toArray() as any[])
+    const bots = (this.sql.exec("SELECT * FROM tg_bots ORDER BY created LIMIT 50").toArray() as any[])
       .map((b) => ({
         id: b.id, tg_bot_id: b.tg_bot_id, username: b.username, name: b.name,
         created: b.created,
       }));
     const botNames = new Map(bots.map((b) => [b.id, b.username]));
-    const links = (this.sql.exec("SELECT * FROM tg_links ORDER BY created").toArray() as any[])
+    const links = (this.sql.exec("SELECT * FROM tg_links ORDER BY created LIMIT 100").toArray() as any[])
       .map((l) => ({
         id: l.id, tg_bot_ref: l.tg_bot_ref,
         bot_username: botNames.get(l.tg_bot_ref) || "",
@@ -1757,18 +1910,18 @@ export class Registry {
     // حد معدل لكل توكن: 60 طلبًا/دقيقة، بنفس جدول rate
     const windowStart = Math.floor(Date.now() / 60000) * 60000;
     const rateId = `mcp:${row.id}`;
-    this.sql.exec(
-      `INSERT INTO rate(bot_id,window_start,count) VALUES(?,?,1)
-       ON CONFLICT(bot_id,window_start) DO UPDATE SET count=count+1`,
-      rateId, windowStart
-    );
     const rateRows = this.sql.exec(
-      "SELECT count FROM rate WHERE bot_id=? AND window_start=?", rateId, windowStart
+      `INSERT INTO rate(bot_id,window_start,count) VALUES(?,?,1)
+       ON CONFLICT(bot_id,window_start) DO UPDATE SET count=count+1
+       RETURNING count`,
+      rateId, windowStart
     ).toArray() as any[];
     if (rateRows.length && Number(rateRows[0].count || 0) > RATE_LIMIT_PER_MINUTE) {
       return err("تجاوزت حد MCP: 60 طلبًا في الدقيقة لهذا التوكن", 429);
     }
-    this.sql.exec("UPDATE mcp_tokens SET last_used_at=? WHERE id=?", Date.now(), row.id);
+    if (!row.last_used_at || Date.now() - Number(row.last_used_at) > 60000) {
+      this.sql.exec("UPDATE mcp_tokens SET last_used_at=? WHERE id=?", Date.now(), row.id);
+    }
     return json({ ok: true, token: this.mcpPublicToken(row) });
   }
   private syncMcp(body: any): Response {
@@ -1797,12 +1950,12 @@ export class Registry {
     let items: any[] = [];
     if (kind === "task") {
       const snap = (this.sql.exec(
-        "SELECT * FROM mcp_snapshot WHERE kind='task' ORDER BY updated DESC LIMIT 200"
+        "SELECT * FROM mcp_snapshot WHERE kind='task' ORDER BY updated DESC LIMIT 100"
       ).toArray() as any[]).map((r) => ({
         id: r.ref_id, title: r.title, body: r.body, source: "app", updated: r.updated,
       }));
       const created = (this.sql.exec(
-        "SELECT * FROM mcp_items WHERE kind='task' ORDER BY created DESC LIMIT 200"
+        "SELECT * FROM mcp_items WHERE kind='task' ORDER BY created DESC LIMIT 100"
       ).toArray() as any[]).map((r) => ({
         id: r.id, title: r.title, body: r.body, status: r.status,
         source: r.source, updated: r.updated,
@@ -1810,12 +1963,12 @@ export class Registry {
       items = [...created, ...snap];
     } else if (kind === "file") {
       const snap = (this.sql.exec(
-        "SELECT * FROM mcp_snapshot WHERE kind='file' ORDER BY updated DESC LIMIT 200"
+        "SELECT * FROM mcp_snapshot WHERE kind='file' ORDER BY updated DESC LIMIT 100"
       ).toArray() as any[]).map((r) => ({
         id: r.ref_id, title: r.title, body: r.body, source: "app-attachment", updated: r.updated,
       }));
       const hosted = (this.sql.exec(
-        "SELECT id,kind,file_name,mime,size,created FROM files ORDER BY created DESC LIMIT 200"
+        "SELECT id,kind,file_name,mime,size,created FROM files ORDER BY created DESC LIMIT 100"
       ).toArray() as any[]).map((r) => ({
         id: r.id, title: r.file_name,
         body: `${r.kind} • ${r.mime} • ${r.size} بايت`,
@@ -1824,7 +1977,7 @@ export class Registry {
       items = [...hosted, ...snap];
     } else {
       items = (this.sql.exec(
-        "SELECT * FROM mcp_snapshot WHERE kind=? ORDER BY updated DESC LIMIT 200", kind
+        "SELECT * FROM mcp_snapshot WHERE kind=? ORDER BY updated DESC LIMIT 100", kind
       ).toArray() as any[]).map((r) => ({
         id: r.ref_id, title: r.title, body: r.body, source: "app", updated: r.updated,
       }));
@@ -1892,17 +2045,50 @@ export class Registry {
     });
   }
 
+  /** v3.26: تنظيف آمن مرة كل ساعة كحد أقصى: تحديثات أقدم من 7 أيام
+   * (مستهلكة أو لبوت غائب طويلًا)، تدقيق أقدم من 30 يومًا، نوافذ معدل
+   * قديمة، أزرار تيليجرام قديمة، وموافقات MCP محسومة قديمة.
+   * لا تُمس رسائل الغرف ولا الغرف ولا ملفات عبد أبدًا. */
+  private maybeCleanup() {
+    const now = Date.now();
+    if (now - this.lastCleanup < 3600000) return;
+    this.lastCleanup = now;
+    try {
+      this.sql.exec("DELETE FROM updates WHERE created<?", now - 7 * 86400000);
+      this.sql.exec("DELETE FROM audit WHERE created<?", now - 30 * 86400000);
+      this.sql.exec("DELETE FROM rate WHERE window_start<?", now - 3600000);
+      this.sql.exec("DELETE FROM tg_callbacks WHERE created<?", now - 7 * 86400000);
+      this.sql.exec(
+        "DELETE FROM mcp_approvals WHERE status<>'pending' AND decided_at IS NOT NULL AND decided_at<?",
+        now - 30 * 86400000
+      );
+      this.sql.exec("DELETE FROM usage_daily WHERE day < date('now','-30 days')");
+      this.sql.exec("DELETE FROM usage_bot_daily WHERE day < date('now','-30 days')");
+    } catch { /* التنظيف لا يعطل الطلب؛ عند استنفاد الحصة ينجح بعد التجدد */ }
+  }
+
   async fetch(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const path = url.pathname;
     try {
+      this.maybeCleanup();
       if (path === "/internal/bots" && req.method === "POST") {
         return await this.createBot(await readBody(req));
       }
       if (path === "/internal/bots" && req.method === "GET") {
-        const bots = (this.sql.exec("SELECT * FROM bots ORDER BY created").toArray() as any[])
-          .map((row) => publicBot(row, this.roomIdsForBot(row.id)));
-        return json({ ok: true, bots });
+        // v3.26: كان roomIdsForBot يعيد قراءة كل الغرف لكل بوت (N+1) في
+        // كل دورة جسر. الآن الغرف مرة واحدة من الكاش وقائمة مخزنة دقيقة.
+        if (!this.botsListCache || Date.now() - this.botsListCache.at >= 60000) {
+          const rooms = this.roomRows();
+          const bots = (this.sql.exec(
+            "SELECT * FROM bots ORDER BY created LIMIT 200"
+          ).toArray() as any[]).map((row) => publicBot(
+            row,
+            rooms.filter((r) => r.member_bot_ids.includes(row.id)).map((r) => r.id)
+          ));
+          this.botsListCache = { at: Date.now(), bots };
+        }
+        return json({ ok: true, bots: this.botsListCache.bots });
       }
       if (path === "/internal/bot-auth" && req.method === "POST") {
         const body = await readBody(req);
@@ -1925,6 +2111,7 @@ export class Registry {
           this.sql.exec(
             "UPDATE bots SET disabled=? WHERE id=?", body.disabled ? 1 : 0, id
           );
+          this.invalidateBot(id);
           this.audit(body.disabled ? "bot_disabled" : "bot_enabled", id, `@${row.username}`);
           return json({
             ok: true,
@@ -1940,6 +2127,7 @@ export class Registry {
           this.sql.exec(
             "UPDATE bots SET webhook_url=NULL, webhook_secret_hash=NULL WHERE id=?", id
           );
+          this.invalidateBot(id);
           this.audit("webhook_removed", id, `@${row.username}`);
           return json({ ok: true, webhook_url: null });
         }
@@ -1984,6 +2172,7 @@ export class Registry {
           room.id, room.chat_id, room.name, room.topic,
           JSON.stringify(room.member_bot_ids), Date.now()
         );
+        this.invalidateRooms();
         return json({ ok: true, room });
       }
       if (path === "/internal/rooms" && req.method === "GET") {
@@ -2000,25 +2189,25 @@ export class Registry {
         );
         if (blocked) return err(blocked, 403);
         this.sql.exec("UPDATE rooms SET member_bot_ids=? WHERE id=?", JSON.stringify(members), String(b.id));
+        this.invalidateRooms();
         const r = rows[0];
         return json({ ok: true, room: { ...r, member_bot_ids: members } });
       }
       if (path === "/internal/room") {
         const id = url.searchParams.get("id") || "";
         const chatId = Number(url.searchParams.get("chat_id") || 0);
-        const rows = (chatId
-          ? this.sql.exec("SELECT * FROM rooms WHERE chat_id=?", chatId)
-          : this.sql.exec("SELECT * FROM rooms WHERE id=?", id)).toArray() as any[];
-        if (!rows.length) return err("الغرفة غير موجودة", 404);
-        const r = rows[0];
-        return json({ ok: true, room: { ...r, member_bot_ids: JSON.parse(r.member_bot_ids || "[]") } });
+        const room = chatId
+          ? this.roomRows().find((r) => Number(r.chat_id) === chatId)
+          : this.roomById(id);
+        if (!room) return err("الغرفة غير موجودة", 404);
+        return json({ ok: true, room });
       }
       if (path === "/internal/mcp/tokens" && req.method === "POST") {
         return await this.createMcpToken(await readBody(req));
       }
       if (path === "/internal/mcp/tokens" && req.method === "GET") {
         const tokens = (this.sql.exec(
-          "SELECT * FROM mcp_tokens ORDER BY created DESC"
+          "SELECT * FROM mcp_tokens ORDER BY created DESC LIMIT 100"
         ).toArray() as any[]).map((r) => this.mcpPublicToken(r));
         return json({ ok: true, tokens });
       }
@@ -2224,6 +2413,7 @@ export class Registry {
       return err("مسار سجل غير معروف", 404);
     } catch (e: any) {
       if (e instanceof HttpError) return err(e.message, e.status);
+      if (isQuotaError(e)) return quotaResponse();
       return err(`خطأ سجل: ${e.message}`, 500);
     }
   }
@@ -2232,6 +2422,7 @@ export class Registry {
 // ---------- غرفة شات: رسائل + WebSocket ----------
 export class ChatRoom {
   private sql: SqlStorage;
+  private totalCache: number | null = null;
   constructor(private ctx: DurableObjectState, private env: Env) {
     this.sql = ctx.storage.sql;
     this.sql.exec(`CREATE TABLE IF NOT EXISTS messages(
@@ -2249,6 +2440,30 @@ export class ChatRoom {
     addColumnIfMissing(this.sql, "messages", "media", "TEXT DEFAULT ''");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS room_meta(
       key TEXT PRIMARY KEY, value TEXT)`);
+    // v3.26: فهرس ترتيب الرسائل؛ بدونه كل جلب يمسح رسائل الغرفة كلها.
+    try {
+      this.sql.exec(
+        "CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created, id)"
+      );
+    } catch { /* لا نعطل الغرفة */ }
+  }
+  /** عدّاد رسائل محفوظ في room_meta بدل COUNT(*) يمسح كل الرسائل كل جلب. */
+  private messageTotal(): number {
+    if (this.totalCache !== null) return this.totalCache;
+    const rows = this.sql.exec(
+      "SELECT value FROM room_meta WHERE key='message_total'"
+    ).toArray() as any[];
+    if (rows.length) {
+      this.totalCache = Number(rows[0].value || 0);
+    } else {
+      const c = this.sql.exec("SELECT COUNT(*) AS c FROM messages").toArray() as any[];
+      this.totalCache = c.length ? Number(c[0].c || 0) : 0;
+      this.sql.exec(
+        "INSERT OR REPLACE INTO room_meta(key,value) VALUES('message_total',?)",
+        String(this.totalCache)
+      );
+    }
+    return this.totalCache;
   }
   private insertMessage(b: any, strictReply = false): any {
     const replyTo = String(b.reply_to || "");
@@ -2288,6 +2503,16 @@ export class ChatRoom {
       msg.id, msg.from_bot_id, msg.from_name, msg.text, msg.reply_to,
       JSON.stringify(msg.buttons), msg.created, msg.from_username, msg.source, msg.media
     );
+    if (this.totalCache !== null) {
+      this.totalCache++;
+      try {
+        this.sql.exec(
+          "INSERT INTO room_meta(key,value) VALUES('message_total',?) " +
+          "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+          String(this.totalCache)
+        );
+      } catch { /* العدّاد تقريبي عند فشل الحفظ ويُعاد بناؤه */ }
+    }
     return msg;
   }
   private broadcast(payload: any) {
@@ -2315,39 +2540,39 @@ export class ChatRoom {
         const after = Number(url.searchParams.get("after") || 0) || 0;
         const before = Number(url.searchParams.get("before") || 0) || 0;
         const beforeId = String(url.searchParams.get("before_id") || "");
+        // v3.26: حد صارم 200 (كان 500) وافتراضي 100، وصف إضافي واحد
+        // لمعرفة has_more بدل COUNT يمسح كل ما قبل الصفحة.
         const limit = Math.min(
-          500, Math.max(1, Number(url.searchParams.get("limit") || 500) || 500)
+          200, Math.max(1, Number(url.searchParams.get("limit") || 100) || 100)
         );
-        const totalRow = this.sql.exec("SELECT COUNT(*) AS c FROM messages").toArray() as any[];
-        const total = totalRow.length ? Number(totalRow[0].c || 0) : 0;
+        const total = this.messageTotal();
         let rows: any[];
+        let hasMore = false;
         if (after > 0) {
           rows = this.sql.exec(
-            "SELECT * FROM messages WHERE created>? ORDER BY created ASC, id ASC LIMIT ?", after, limit
+            "SELECT * FROM messages WHERE created>? ORDER BY created ASC, id ASC LIMIT ?",
+            after, limit + 1
           ).toArray() as any[];
+          hasMore = rows.length > limit;
+          rows = rows.slice(0, limit);
         } else if (before > 0) {
-          rows = (this.sql.exec(
+          rows = this.sql.exec(
             "SELECT * FROM messages WHERE created<? OR (created=? AND id<?) ORDER BY created DESC, id DESC LIMIT ?",
-            before, before, beforeId, limit
-          ).toArray() as any[]).reverse();
+            before, before, beforeId, limit + 1
+          ).toArray() as any[];
+          hasMore = rows.length > limit;
+          rows = rows.slice(0, limit).reverse();
         } else {
-          rows = (this.sql.exec(
-            "SELECT * FROM messages ORDER BY created DESC, id DESC LIMIT ?", limit
-          ).toArray() as any[]).reverse();
+          rows = this.sql.exec(
+            "SELECT * FROM messages ORDER BY created DESC, id DESC LIMIT ?", limit + 1
+          ).toArray() as any[];
+          hasMore = rows.length > limit;
+          rows = rows.slice(0, limit).reverse();
         }
         const mapped = rows.map((m) => ({
           ...m, buttons: JSON.parse(m.buttons || "[]"),
           media: (() => { try { return m.media ? JSON.parse(m.media) : null; } catch { return null; } })(),
         }));
-        let hasMore = false;
-        if (mapped.length) {
-          const first = mapped[0];
-          const older = this.sql.exec(
-            "SELECT COUNT(*) AS c FROM messages WHERE created<? OR (created=? AND id<?)",
-            first.created, first.created, String(first.id)
-          ).toArray() as any[];
-          hasMore = older.length ? Number(older[0].c || 0) > 0 : false;
-        }
         return json({ ok: true, messages: mapped, total, has_more: hasMore });
       }
       if (url.pathname === "/messages" && req.method === "POST") {
@@ -2376,6 +2601,19 @@ export class ChatRoom {
         );
         this.broadcast({ type: "pin", pinned_message_id: mid });
         return json({ ok: true, pinned_message_id: mid });
+      }
+      const singleMsg = url.pathname.match(/^\/messages\/([^/]+)$/);
+      if (singleMsg && req.method === "GET") {
+        // v3.26: قراءة رسالة واحدة بمعرفها (getReactions) بدل جلب 500 رسالة.
+        const rows = this.sql.exec(
+          "SELECT * FROM messages WHERE id=?", decodeURIComponent(singleMsg[1])
+        ).toArray() as any[];
+        if (!rows.length) return err("الرسالة غير موجودة في الغرفة", 404);
+        const m = rows[0];
+        return json({ ok: true, message: {
+          ...m, buttons: JSON.parse(m.buttons || "[]"),
+          media: (() => { try { return m.media ? JSON.parse(m.media) : null; } catch { return null; } })(),
+        } });
       }
       const msgAction = url.pathname.match(/^\/messages\/([^/]+)\/(react|edit|delete)$/);
       if (msgAction && req.method === "POST") {
@@ -2435,6 +2673,7 @@ export class ChatRoom {
       return err("مسار غرفة غير معروف", 404);
     } catch (e: any) {
       if (e instanceof HttpError) return err(e.message, e.status);
+      if (isQuotaError(e)) return quotaResponse();
       return err(`خطأ غرفة: ${e.message}`, 500);
     }
   }
@@ -2944,7 +3183,7 @@ async function handleBotApi(
       // context_size من إعدادات الاستماع هو الحد الافتراضي لسياق القراءة.
       const defaultLimit = bot.listening?.context_size || 100;
       const limit = Math.min(
-        500, Math.max(1, Number(param("limit") || defaultLimit) || defaultLimit)
+        200, Math.max(1, Number(param("limit") || defaultLimit) || defaultLimit)
       );
       const res = await roomStub(env, room.id).fetch(
         `https://room/messages?after=${after}&limit=${limit}`
@@ -2999,9 +3238,11 @@ async function handleBotApi(
       const room = await resolveRoom(env, { room_id: param("room_id"), chat_id: param("chat_id") });
       requireMembership(room, bot.id);
       const messageId = String(param("message_id") || "");
-      const res = await roomStub(env, room.id).fetch("https://room/messages?limit=500");
-      const data: any = await res.json();
-      const m = (data.messages || []).find((x: any) => String(x.id) === messageId);
+      const res = await roomStub(env, room.id).fetch(
+        `https://room/messages/${encodeURIComponent(messageId)}`
+      );
+      const data: any = await res.json().catch(() => ({}));
+      const m = data.message || null;
       if (!m) return botErr("الرسالة غير موجودة في الغرفة", 404, rateHeaders);
       return botOk({ message_id: messageId, reactions: m.reactions || "", reaction_actors: m.reaction_actors || "" }, rateHeaders);
     }
@@ -3278,7 +3519,7 @@ async function mcpAudit(env: Env, tokenId: string, detail: string) {
 }
 async function mcpRoomMessages(env: Env, room: any, limit: number): Promise<any[]> {
   const res = await roomStub(env, room.id).fetch(
-    `https://room/messages?limit=${Math.min(200, Math.max(1, limit))}`
+    `https://room/messages?limit=${Math.min(100, Math.max(1, limit))}`
   );
   const data: any = await res.json().catch(() => ({}));
   return Array.isArray(data.messages) ? data.messages : [];
@@ -3376,8 +3617,8 @@ async function handleMcp(req: Request, env: Env): Promise<Response> {
         const needle = query.toLowerCase();
         const { data: roomsData } = await registryCall(env, "/internal/rooms");
         const messageHits: any[] = [];
-        for (const room of (roomsData.rooms || []).slice(0, 20)) {
-          const messages = await mcpRoomMessages(env, room, 200);
+        for (const room of (roomsData.rooms || []).slice(0, 10)) {
+          const messages = await mcpRoomMessages(env, room, 50);
           for (const m of messages) {
             if (m.deleted) continue;
             if (String(m.text || "").toLowerCase().includes(needle)) {
@@ -3711,7 +3952,7 @@ async function handleAdminApi(req: Request, env: Env, url: URL): Promise<Respons
       const before = Number(url.searchParams.get("before") || 0) || 0;
       const beforeId = encodeURIComponent(url.searchParams.get("before_id") || "");
       const limit = Math.min(
-        500, Math.max(1, Number(url.searchParams.get("limit") || 500) || 500)
+        200, Math.max(1, Number(url.searchParams.get("limit") || 100) || 100)
       );
       return roomStub(env, room.id).fetch(
         `https://room/messages?after=${after}&before=${before}&before_id=${beforeId}&limit=${limit}`
@@ -3746,6 +3987,7 @@ export default {
           telegram_bridge: "/telegram/webhook/:botRef",
           media_methods: ["sendPhoto", "sendVideo", "sendAudio", "sendVoice", "sendDocument", "getFile"],
           usage: "/api/usage", getupdates_wait: "websocket-hibernation", mcp: "/mcp",
+          rows_read_guard: "indexes+cache+bounded-limits",
         });
       }
       if (path === "/" && req.method === "GET") {
@@ -3837,6 +4079,7 @@ export default {
       return err("محرك بوتات عبد: جرّب /health أو /connect أو /bot<token>/getMe", 404);
     } catch (e: any) {
       if (e instanceof HttpError) return err(e.message, e.status);
+      if (isQuotaError(e)) return quotaResponse();
       return err(`خطأ محرك: ${e.message}`, 500);
     }
   },
