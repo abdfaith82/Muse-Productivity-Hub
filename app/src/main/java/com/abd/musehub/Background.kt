@@ -331,7 +331,7 @@ internal object BridgeEngine {
                                 roomKey = "hosted:" + u.roomId, roomName = hostedRoomName,
                                 kind = "reply", success = false,
                                 error = (e.message ?: "خطأ غير معروف").take(300),
-                                createdAt = nowMs()
+                                createdAt = System.currentTimeMillis()
                             )))
                             throw e
                         }
@@ -346,7 +346,7 @@ internal object BridgeEngine {
                                 roomKey = "hosted:" + u.roomId, roomName = hostedRoomName,
                                 kind = "reply", latencyMs = replyObj.latencyMs,
                                 tokens = replyObj.tokens, success = true,
-                                createdAt = nowMs()
+                                createdAt = System.currentTimeMillis()
                             )))
                             if (localBot.reactionsEnabled) {
                                 try { HostedClient.botSetReaction(url, botToken, u.roomId, u.messageId, "✅") }

@@ -3223,8 +3223,7 @@ internal fun HostedScreen(
                 showNotice = showNotice, autoLoad = true,
                 selectedRoomId = hostedRoomId,
                 onSelectedRoomIdChange = { hostedRoomId = it },
-                conversationOnly = true,
-                initialSearch = pendingSearch
+                conversationOnly = true
             )
         }
         return

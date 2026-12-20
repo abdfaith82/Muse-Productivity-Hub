@@ -863,7 +863,7 @@ internal object EngineRunner {
                         id = newId(), botId = bot.id, botName = bot.name, username = bot.username,
                         model = bot.model.ifBlank { bot.kind }, roomKey = freshRoom.id,
                         roomName = freshRoom.name, kind = "reply", success = false,
-                        error = (e.message ?: "خطأ غير معروف").take(300), createdAt = nowMs()
+                        error = (e.message ?: "خطأ غير معروف").take(300), createdAt = System.currentTimeMillis()
                     )).copy(bots = failedBots, typingBots = cur.typingBots.filter { !it.startsWith(bot.id + "|") })
                     .postChatMessage(
                         freshRoom, freshBot, "⚠️ تعذر ردي: ${e.message}",
@@ -895,7 +895,7 @@ internal object EngineRunner {
                 roomKey = curRoom.id, roomName = curRoom.name,
                 messageId = posted.id, kind = "reply",
                 latencyMs = reply.latencyMs, tokens = reply.tokens,
-                success = true, createdAt = nowMs()
+                success = true, createdAt = System.currentTimeMillis()
             ))
             data = save(ctx, d2q.withBotReaction(trig.id, freshBot, "✅"))
             turns++
