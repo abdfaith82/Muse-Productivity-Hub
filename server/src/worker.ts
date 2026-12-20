@@ -2,7 +2,8 @@
 // غرفة شات لكل Durable Object (SQLite + WebSocket hibernation)، وسجل مركزي للبوتات والتحديثات.
 // Bot API بأسلوب BotFather/تيليجرام دون تيليجرام:
 //   /bot<token>/getMe | getUpdates | sendMessage | answerCallbackQuery
-//   /bot<token>/sendChatAction | getRooms | getRoomMessages
+//   /bot<token>/sendChatAction | getRooms | getRoomMessages | setReaction
+//   /bot<token>/sendPhoto | sendVideo | sendAudio | sendVoice | sendDocument | getFile (v3.21)
 //   أو /bot/<method> مع ترويسة Authorization: Bearer <token> (المفضلة: التوكن لا يظهر في الرابط)
 // التوكن الجديد: <botId>:abd_<سر عشوائي 32 بايت hex> يظهر مرة واحدة عند الإنشاء/التدوير،
 // ويُحفظ مجزأ SHA-256 فقط. التوكنات القديمة abd_<hex> تبقى صالحة (بحث بالتجزئة).
@@ -18,7 +19,7 @@ export interface Env {
   ADMIN_TOKEN?: string;
 }
 
-const VERSION = "3.20";
+const VERSION = "3.21";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -603,6 +604,13 @@ export class Registry {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS tg_callbacks(
       id TEXT PRIMARY KEY, room_id TEXT, target_bot_id TEXT, data TEXT,
       message_id TEXT, created INTEGER)`);
+    // v3.21: ملفات البوتات (sendPhoto/Video/Audio/Voice/Document) — بيانات وصفية
+    // وقطع بايتات 256KB في SQLite، أو رابط https خارجي بلا نسخ.
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS files(
+      id TEXT PRIMARY KEY, bot_id TEXT, kind TEXT, file_name TEXT, mime TEXT,
+      size INTEGER, url TEXT DEFAULT '', created INTEGER)`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS file_chunks(
+      file_id TEXT, idx INTEGER, data BLOB, PRIMARY KEY(file_id, idx))`);
     this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_updates_bot ON updates(bot_id, id)`);
     this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_bots_token_hash ON bots(token_hash)`);
   }
@@ -1620,6 +1628,55 @@ export class Registry {
         const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit") || 100) || 100));
         return this.getUpdates(botId, offset, limit);
       }
+      if (path === "/internal/files" && req.method === "POST") {
+        const b = await readBody(req);
+        const id = String(b.id || "");
+        if (!/^[0-9a-f]{32}$/.test(id)) return err("معرف ملف غير صالح", 400);
+        this.sql.exec(
+          "INSERT INTO files(id,bot_id,kind,file_name,mime,size,url,created) VALUES(?,?,?,?,?,?,?,?)",
+          id, String(b.bot_id || ""), String(b.kind || "document").slice(0, 16),
+          String(b.file_name || "file").slice(0, 180), String(b.mime || "application/octet-stream").slice(0, 120),
+          Number(b.size || 0) || 0, String(b.url || "").slice(0, 2048), Date.now()
+        );
+        return json({ ok: true, file_id: id });
+      }
+      const fileChunk = path.match(/^\/internal\/files\/([0-9a-f]{32})\/chunk$/);
+      if (fileChunk && req.method === "POST") {
+        const idx = Math.max(0, Number(url.searchParams.get("idx") || 0) || 0);
+        const buf = new Uint8Array(await req.arrayBuffer());
+        if (buf.length > 262144) return err("قطعة ملف أكبر من 256KB", 413);
+        this.sql.exec(
+          "INSERT OR REPLACE INTO file_chunks(file_id,idx,data) VALUES(?,?,?)",
+          fileChunk[1], idx, buf
+        );
+        return json({ ok: true, idx, bytes: buf.length });
+      }
+      const fileMeta = path.match(/^\/internal\/files\/([0-9a-f]{32})(\/content)?$/);
+      if (fileMeta && req.method === "GET") {
+        const rows = this.sql.exec("SELECT * FROM files WHERE id=?", fileMeta[1]).toArray() as any[];
+        if (!rows.length) return err("الملف غير موجود", 404);
+        const f = rows[0];
+        if (!fileMeta[2]) return json({ ok: true, file: f });
+        if (f.url) return json({ ok: true, file: f, redirect: f.url });
+        const chunks = this.sql.exec(
+          "SELECT data FROM file_chunks WHERE file_id=? ORDER BY idx ASC", fileMeta[1]
+        ).toArray() as any[];
+        const total = chunks.reduce((n, c) => n + (c.data?.byteLength ?? c.data?.length ?? 0), 0);
+        const out = new Uint8Array(total);
+        let off = 0;
+        for (const c of chunks) {
+          const part = c.data instanceof Uint8Array ? c.data : new Uint8Array(c.data);
+          out.set(part, off); off += part.length;
+        }
+        return new Response(out, {
+          headers: {
+            "Content-Type": String(f.mime || "application/octet-stream"),
+            "Content-Length": String(out.length),
+            "X-File-Name": encodeURIComponent(String(f.file_name || "file")),
+            "X-File-Kind": String(f.kind || "document"),
+          },
+        });
+      }
       if (path === "/internal/telegram" && req.method === "GET") {
         return json(this.telegramPublic());
       }
@@ -1684,6 +1741,8 @@ export class ChatRoom {
     addColumnIfMissing(this.sql, "messages", "reaction_actors", "TEXT DEFAULT ''");
     addColumnIfMissing(this.sql, "messages", "edited", "INTEGER DEFAULT 0");
     addColumnIfMissing(this.sql, "messages", "deleted", "INTEGER DEFAULT 0");
+    // v3.21: وصف وسائط/ملف JSON {kind,file_id,file_name,mime,size,url,caption}
+    addColumnIfMissing(this.sql, "messages", "media", "TEXT DEFAULT ''");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS room_meta(
       key TEXT PRIMARY KEY, value TEXT)`);
   }
@@ -1709,6 +1768,8 @@ export class ChatRoom {
       reply_to: replyToBotId || replyTo ? replyTo : "",
       buttons: sanitizeButtons(b),
       source: String(b.source || "").slice(0, 32),
+      media: typeof b.media === "string" ? b.media.slice(0, 4096)
+        : b.media ? JSON.stringify(b.media).slice(0, 4096) : "",
       created: Date.now(),
       reply_to_bot_id: replyToBotId,
     };
@@ -1718,10 +1779,10 @@ export class ChatRoom {
       if (!exists.length) msg.reply_to = "";
     }
     this.sql.exec(
-      `INSERT INTO messages(id,from_bot_id,from_name,text,reply_to,buttons,created,from_username,source)
-       VALUES(?,?,?,?,?,?,?,?,?)`,
+      `INSERT INTO messages(id,from_bot_id,from_name,text,reply_to,buttons,created,from_username,source,media)
+       VALUES(?,?,?,?,?,?,?,?,?,?)`,
       msg.id, msg.from_bot_id, msg.from_name, msg.text, msg.reply_to,
-      JSON.stringify(msg.buttons), msg.created, msg.from_username, msg.source
+      JSON.stringify(msg.buttons), msg.created, msg.from_username, msg.source, msg.media
     );
     return msg;
   }
@@ -1770,7 +1831,10 @@ export class ChatRoom {
             "SELECT * FROM messages ORDER BY created DESC, id DESC LIMIT ?", limit
           ).toArray() as any[]).reverse();
         }
-        const mapped = rows.map((m) => ({ ...m, buttons: JSON.parse(m.buttons || "[]") }));
+        const mapped = rows.map((m) => ({
+          ...m, buttons: JSON.parse(m.buttons || "[]"),
+          media: (() => { try { return m.media ? JSON.parse(m.media) : null; } catch { return null; } })(),
+        }));
         let hasMore = false;
         if (mapped.length) {
           const first = mapped[0];
@@ -1784,7 +1848,7 @@ export class ChatRoom {
       }
       if (url.pathname === "/messages" && req.method === "POST") {
         const b = await readBody(req);
-        validateText(b.text);
+        if (!b.media) validateText(b.text);
         const msg = this.insertMessage(b, Boolean(b.strict_reply));
         this.broadcast({ type: "message", message: msg });
         return json({ ok: true, message: msg });
@@ -1932,7 +1996,7 @@ async function postToRoom(
   opts: {
     fromBotId: string; fromName: string; fromUsername?: string;
     text: string; buttons?: any[]; replyTo?: string; strictReply?: boolean;
-    source?: string;
+    source?: string; media?: any;
   }
 ): Promise<any> {
   const res = await roomStub(env, room.id).fetch("https://room/messages", {
@@ -1943,6 +2007,7 @@ async function postToRoom(
       from_username: opts.fromUsername || "", text: opts.text,
       buttons: opts.buttons || [], reply_to: opts.replyTo || "",
       strict_reply: Boolean(opts.strictReply), source: opts.source || "",
+      media: opts.media || null,
     }),
   });
   const data: any = await res.json();
@@ -2005,6 +2070,8 @@ function formatRoomMessage(m: any, room: any): any {
     reply_to_message_id: m.reply_to || null,
     buttons: m.buttons || [],
     source: m.source || "",
+    media: (() => { try { return typeof m.media === "string" ? (m.media ? JSON.parse(m.media) : null) : (m.media || null); } catch { return null; } })(),
+    caption: (() => { try { const md = typeof m.media === "string" ? JSON.parse(m.media || "null") : m.media; return md?.caption || ""; } catch { return ""; } })(),
     date: Math.floor((m.created || Date.now()) / 1000),
     created: m.created,
   };
@@ -2069,6 +2136,22 @@ const CONNECT_PAGE = `<!DOCTYPE html>
   <div id="messages"></div>
   <label for="outgoing">رسالة جديدة</label>
   <textarea id="outgoing" rows="3" maxlength="8000"></textarea>
+  <h2 style="font-size:16px;margin-top:24px">إرسال صورة وفيديو وملفات 📎</h2>
+  <p class="note">البوت العضو في الغرفة يستطيع الإرسال بتوكنه:
+  <b>sendPhoto</b> (حتى 10MB) و<b>sendVideo</b> (50MB) و<b>sendAudio</b>
+  و<b>sendVoice</b> (25MB) و<b>sendDocument</b> لأي ملف بما فيه المضغوط
+  zip/tar/xz وPDF وAPK (50MB، APK للتنزيل فقط لا تثبيت تلقائي).
+  القيمة رابط https مباشر، أو file_id سابق، أو رفع multipart بالحقل نفسه،
+  مع caption اختياري وreply_to_message_id اختياري. و<b>getFile</b> يعيد رابط الملف.
+  تظهر الصورة معاينة داخل الغرفة، والفيديو والصوت يُشغَّلان داخل التطبيق،
+  والملف بطاقة بتنزيل مباشر وعرض محتويات المضغوط بأمان.</p>
+  <pre dir="ltr" style="white-space:pre-wrap;background:#1e293b;border:1px solid #334155;border-radius:10px;padding:10px;font-size:12px">curl -X POST "https://abd-bot-engine.abdfaith84.workers.dev/bot/sendPhoto" \
+  -H "Authorization: Bearer &lt;BOT_TOKEN&gt;" -H "Content-Type: application/json" \
+  -d '{"chat_id":1001,"photo":"https://example.com/pic.webp","caption":"صورة من البوت"}'
+
+curl -X POST "https://abd-bot-engine.abdfaith84.workers.dev/bot/sendDocument" \
+  -H "Authorization: Bearer &lt;BOT_TOKEN&gt;" \
+  -F chat_id=1001 -F document=@archive.zip -F caption="الملف المضغوط"</pre>
   <div class="row"><button id="sendBtn" type="button">إرسال</button></div>
 </main>
 <script>
@@ -2194,7 +2277,37 @@ function connectPageResponse(): Response {
   });
 }
 
-// ---------- Bot API ----------
+// ---------- Bot API: وسائط وملفات (v3.21) ----------
+const MEDIA_METHODS: Record<string, { kind: string; field: string; maxBytes: number; exts: string[]; label: string }> = {
+  sendPhoto: { kind: "photo", field: "photo", maxBytes: 10 * 1024 * 1024, exts: ["jpg","jpeg","png","webp","gif"], label: "الصورة" },
+  sendVideo: { kind: "video", field: "video", maxBytes: 50 * 1024 * 1024, exts: ["mp4","webm","mov","mkv"], label: "الفيديو" },
+  sendAudio: { kind: "audio", field: "audio", maxBytes: 25 * 1024 * 1024, exts: ["mp3","m4a","ogg","opus","wav","flac","aac"], label: "الصوت" },
+  sendVoice: { kind: "voice", field: "voice", maxBytes: 25 * 1024 * 1024, exts: ["ogg","opus","mp3","m4a","wav"], label: "الرسالة الصوتية" },
+  sendDocument: { kind: "document", field: "document", maxBytes: 50 * 1024 * 1024, exts: [], label: "الملف" },
+};
+function extOf(name: string): string {
+  const clean = name.split("?")[0].split("#")[0];
+  const i = clean.lastIndexOf(".");
+  return i >= 0 ? clean.slice(i + 1).toLowerCase().replace(/[^a-z0-9]/g, "") : "";
+}
+function safeFileName(raw: string, kind: string, ext: string): string {
+  let name = (raw || "").split("/").pop()?.split("\\").pop() || "";
+  try { name = decodeURIComponent(name); } catch { /* كما هو */ }
+  name = name.replace(/[\u0000-\u001f<>:"|?*]/g, "_").slice(0, 140).trim();
+  if (!name || name === "." || name === "..") name = `${kind}.${ext || "bin"}`;
+  if (ext && extOf(name) !== ext) name = `${name}.${ext}`;
+  return name;
+}
+const MIME_BY_EXT: Record<string, string> = {
+  jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp", gif: "image/gif",
+  mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime", mkv: "video/x-matroska",
+  mp3: "audio/mpeg", m4a: "audio/mp4", ogg: "audio/ogg", opus: "audio/ogg", wav: "audio/wav",
+  flac: "audio/flac", aac: "audio/aac", pdf: "application/pdf", zip: "application/zip",
+  tar: "application/x-tar", xz: "application/x-xz", gz: "application/gzip",
+  apk: "application/vnd.android.package-archive", txt: "text/plain", md: "text/markdown",
+  json: "application/json", csv: "text/csv",
+};
+
 async function handleBotApi(
   req: Request, env: Env, token: string, method: string, url: URL
 ): Promise<Response> {
@@ -2213,7 +2326,22 @@ async function handleBotApi(
     "X-RateLimit-Remaining": String(auth.data.rate_remaining ?? ""),
     "X-RateLimit-Reset": String(auth.data.rate_reset ?? ""),
   };
-  const body: any = req.method === "POST" ? await readBody(req) : {};
+  let body: any = {};
+  let uploaded: File | null = null;
+  const reqContentType = req.headers.get("Content-Type") || "";
+  if (req.method === "POST" && reqContentType.includes("multipart/form-data")) {
+    const form = await req.formData();
+    for (const [k, v] of form.entries()) {
+      if (typeof v === "string") {
+        body[k] = /^-?\d+$/.test(v) ? Number(v) : v;
+      } else if (!uploaded) {
+        uploaded = v as File;
+        body.__file_field = k;
+      }
+    }
+  } else if (req.method === "POST") {
+    body = await readBody(req);
+  }
   const param = (name: string) => url.searchParams.get(name) ?? body[name];
   const permissions: Permissions = bot.permissions;
 
@@ -2326,6 +2454,126 @@ async function handleBotApi(
       const m = (data.messages || []).find((x: any) => String(x.id) === messageId);
       if (!m) return botErr("الرسالة غير موجودة في الغرفة", 404, rateHeaders);
       return botOk({ message_id: messageId, reactions: m.reactions || "", reaction_actors: m.reaction_actors || "" }, rateHeaders);
+    }
+    if (MEDIA_METHODS[method]) {
+      if (!permissions.send) return botErr("هذا البوت بلا صلاحية إرسال", 403, rateHeaders);
+      const spec = MEDIA_METHODS[method];
+      const room = await resolveRoom(env, body);
+      requireMembership(room, bot.id);
+      const caption = String(body.caption ?? "").slice(0, 4000);
+      const replyTo = String(body.reply_to_message_id ?? body.reply_to ?? "");
+      const rawValue = body[spec.field] ?? body.file ?? body.url ?? "";
+      let fileId = "";
+      let fileName = "";
+      let mime = "";
+      let size = 0;
+      let fileUrl = "";
+      const checkKind = (ext: string, givenMime: string) => {
+        if (spec.kind === "document") return;
+        if (ext && !spec.exts.includes(ext)) {
+          throw new HttpError(400, `${spec.label}: صيغة .${ext} غير مدعومة هنا. المدعوم: ${spec.exts.join("، ")} — أو أرسله بـ sendDocument`);
+        }
+        if (!ext && givenMime && !givenMime.startsWith(spec.kind === "photo" ? "image/" : spec.kind === "video" ? "video/" : "audio/")) {
+          throw new HttpError(400, `${spec.label}: نوع الملف ${givenMime} لا يناسب ${method}`);
+        }
+      };
+      if (uploaded) {
+        size = uploaded.size;
+        if (!size) return botErr("الملف المرفوع فارغ", 400, rateHeaders);
+        if (size > spec.maxBytes) {
+          return botErr(`${spec.label} أكبر من الحد ${Math.round(spec.maxBytes / 1048576)} ميغابايت`, 413, rateHeaders);
+        }
+        const ext = extOf(uploaded.name || "");
+        mime = uploaded.type || MIME_BY_EXT[ext] || "application/octet-stream";
+        checkKind(ext, mime);
+        fileName = safeFileName(uploaded.name || "", spec.kind, ext);
+        fileId = randomHex(16);
+        const created = await registryCall(env, "/internal/files", postJson({
+          id: fileId, bot_id: bot.id, kind: spec.kind, file_name: fileName, mime, size, url: "",
+        }));
+        if (!created.data.ok) return botErr("تعذر حفظ الملف في المحرك", 500, rateHeaders);
+        const bytes = new Uint8Array(await uploaded.arrayBuffer());
+        const CHUNK = 262144;
+        for (let i = 0, idx = 0; i < bytes.length; i += CHUNK, idx++) {
+          const res = await registryStub(env).fetch(
+            `https://registry/internal/files/${fileId}/chunk?idx=${idx}`,
+            { method: "POST", body: bytes.slice(i, i + CHUNK) }
+          );
+          if (!res.ok) return botErr("تعذر حفظ أجزاء الملف في المحرك", 500, rateHeaders);
+        }
+        fileUrl = `${url.origin}/file/${fileId}/${encodeURIComponent(fileName)}`;
+      } else if (typeof rawValue === "string" && /^https:\/\//i.test(rawValue.trim())) {
+        const link = rawValue.trim();
+        let parsed: URL;
+        try { parsed = new URL(link); } catch { return botErr("رابط الملف غير صالح", 400, rateHeaders); }
+        if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+          return botErr("رابط الملف يجب أن يكون https مباشرًا بلا بيانات اعتماد", 400, rateHeaders);
+        }
+        const ext = extOf(parsed.pathname);
+        checkKind(ext, "");
+        if (spec.kind !== "document" && !ext) {
+          return botErr(`${spec.label}: الرابط لا ينتهي بصيغة معروفة (${spec.exts.join("، ")}). أرسل رابطًا مباشرًا للملف أو ارفع الملف نفسه`, 400, rateHeaders);
+        }
+        fileName = safeFileName(parsed.pathname, spec.kind, ext);
+        mime = MIME_BY_EXT[ext] || "application/octet-stream";
+        fileId = randomHex(16);
+        const created = await registryCall(env, "/internal/files", postJson({
+          id: fileId, bot_id: bot.id, kind: spec.kind, file_name: fileName, mime, size: 0, url: link,
+        }));
+        if (!created.data.ok) return botErr("تعذر تسجيل رابط الملف في المحرك", 500, rateHeaders);
+        fileUrl = link;
+      } else if (typeof rawValue === "string" && /^[0-9a-f]{32}$/.test(rawValue.trim())) {
+        fileId = rawValue.trim();
+        const { data } = await registryCall(env, `/internal/files/${fileId}`);
+        if (!data.ok || !data.file) return botErr("file_id غير موجود في المحرك", 404, rateHeaders);
+        const f = data.file;
+        if (spec.kind !== "document" && f.kind !== spec.kind) {
+          return botErr(`هذا file_id من نوع ${f.kind} لا ${spec.kind}`, 400, rateHeaders);
+        }
+        fileName = String(f.file_name || "file");
+        mime = String(f.mime || "application/octet-stream");
+        size = Number(f.size || 0);
+        fileUrl = f.url ? String(f.url) : `${url.origin}/file/${fileId}/${encodeURIComponent(fileName)}`;
+      } else {
+        return botErr(
+          `${spec.field} مطلوب: رابط https مباشر، أو file_id سابق، أو رفع ملف multipart بحقل ${spec.field}. الحد ${Math.round(spec.maxBytes / 1048576)} ميغابايت`,
+          400, rateHeaders
+        );
+      }
+      const media = {
+        kind: spec.kind, file_id: fileId, file_name: fileName, mime, size,
+        url: fileUrl, caption,
+      };
+      // النص يحمل الكابشن والرابط حتى تظهر بطاقة الوسائط في التطبيق الحالي،
+      // وحقل media الوصفي يبقى للمستقبل وBot API.
+      const text = (caption ? caption + "\n" : "") + fileUrl;
+      const msg = await postToRoom(env, room, {
+        fromBotId: bot.id, fromName: bot.name, fromUsername: bot.username,
+        text: text.slice(0, MAX_TEXT_CHARS), buttons: sanitizeButtons(body),
+        replyTo, strictReply: Boolean(replyTo), media,
+      });
+      const out = formatRoomMessage(msg, room);
+      const fileObj = { file_id: fileId, file_unique_id: fileId, file_name: fileName, mime_type: mime, file_size: size, file_url: fileUrl };
+      out[spec.field] = spec.kind === "photo" ? [fileObj] : fileObj;
+      out.caption = caption;
+      return botOk(out, rateHeaders);
+    }
+    if (method === "getFile") {
+      if (!permissions.read && !permissions.mentions && !permissions.send) {
+        return botErr("هذا البوت بلا أي صلاحية", 403, rateHeaders);
+      }
+      const fileId = String(param("file_id") || "");
+      if (!/^[0-9a-f]{32}$/.test(fileId)) return botErr("file_id مطلوب", 400, rateHeaders);
+      const { data } = await registryCall(env, `/internal/files/${fileId}`);
+      if (!data.ok || !data.file) return botErr("الملف غير موجود في المحرك", 404, rateHeaders);
+      const f = data.file;
+      const fileUrl = f.url ? String(f.url)
+        : `${url.origin}/file/${fileId}/${encodeURIComponent(String(f.file_name || "file"))}`;
+      return botOk({
+        file_id: fileId, file_unique_id: fileId, kind: f.kind,
+        file_name: f.file_name, mime_type: f.mime, file_size: Number(f.size || 0),
+        file_path: fileUrl, file_url: fileUrl,
+      }, rateHeaders);
     }
     if (method === "answerCallbackQuery") {
       if (!permissions.read && !permissions.mentions && !permissions.send) {
@@ -2576,10 +2824,33 @@ export default {
           ok: true, service: "abd-bot-engine", version: VERSION,
           admin_configured: Boolean(env.ADMIN_TOKEN), connect: "/connect", botfather: "abd-independent",
           telegram_bridge: "/telegram/webhook/:botRef",
+          media_methods: ["sendPhoto", "sendVideo", "sendAudio", "sendVoice", "sendDocument", "getFile"],
         });
       }
       if (path === "/" && req.method === "GET") {
         return Response.redirect(`${url.origin}/connect`, 302);
+      }
+      const fileMatch = path.match(/^\/file\/([0-9a-f]{32})(?:\/.*)?$/);
+      if (fileMatch && req.method === "GET") {
+        const res = await registryStub(env).fetch(
+          `https://registry/internal/files/${fileMatch[1]}/content`
+        );
+        const ct = res.headers.get("Content-Type") || "";
+        if (ct.includes("application/json")) {
+          const data: any = await res.json().catch(() => ({}));
+          if (data.redirect) return Response.redirect(String(data.redirect), 302);
+          return err(data.description || "الملف غير موجود", res.status || 404);
+        }
+        if (!res.ok) return err("الملف غير موجود", res.status || 404);
+        const name = decodeURIComponent(res.headers.get("X-File-Name") || "file");
+        const kind = res.headers.get("X-File-Kind") || "document";
+        const headers = new Headers(res.headers);
+        headers.delete("X-File-Name"); headers.delete("X-File-Kind");
+        headers.set("Content-Disposition",
+          `${kind === "document" ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(name)}`);
+        headers.set("X-Content-Type-Options", "nosniff");
+        headers.set("Cache-Control", "private, max-age=86400");
+        return new Response(res.body, { status: 200, headers });
       }
       if (path === "/connect" && req.method === "GET") {
         return connectPageResponse();

@@ -1784,6 +1784,10 @@ curl "http://127.0.0.1:${data.settings.localApiPort}/botTOKEN/getUpdates?offset=
 curl -X POST http://127.0.0.1:${data.settings.localApiPort}/botTOKEN/sendMessage \
   -H 'Content-Type: application/json' \
   -d '{"chat_id":${exampleRoom?.chatId ?: 1001},"text":"مرحبًا من وكيل خارجي @${exampleBot?.username ?: "bot"}"}'
+curl -X POST http://127.0.0.1:${data.settings.localApiPort}/botTOKEN/sendPhoto \
+  -H 'Content-Type: application/json' \
+  -d '{"chat_id":${exampleRoom?.chatId ?: 1001},"photo":"https://example.com/pic.webp","caption":"صورة من البوت"}'
+# sendVideo/sendAudio/sendVoice/sendDocument بنفس النمط؛ الرفع وfile_id في المحرك المستضاف.
 # تأكيد الاستلام: مرر offset = آخر update_id + 1 في getUpdates التالية.
             """.trimIndent()
             Card(modifier = Modifier.fillMaxWidth()) {

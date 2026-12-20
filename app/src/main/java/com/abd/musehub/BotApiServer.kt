@@ -173,7 +173,7 @@ class BotApiService : Service() {
     private fun route(client: Socket, method: String, path: String, query: Map<String, String>, bodyText: String) {
         if (path == "/health") {
             return respond(client, 200, okJson(JSONObject().apply {
-                put("service", "abd-bot-engine"); put("version", "3.20"); put("local", true)
+                put("service", "abd-bot-engine"); put("version", "3.21"); put("local", true)
             }))
         }
         val match = Regex("^/bot([^/]+)/([A-Za-z]+)$").matchEntire(path)
@@ -276,6 +276,36 @@ class BotApiService : Service() {
                 // رد البوت الخارجي قد ينادي نماذج أخرى في الغرفة
                 Thread { EngineRunner.runRoom(this, room.id, msg.id) }.apply { isDaemon = true; start() }
             }
+            "sendPhoto", "sendVideo", "sendAudio", "sendVoice", "sendDocument" -> {
+                // v3.21 محليًا: رابط https مباشر + caption؛ الرفع وfile_id في المحرك المستضاف.
+                if (method != "POST") return respond(client, 405, errJson("استخدم POST"))
+                val field = when (apiMethod) {
+                    "sendPhoto" -> "photo"; "sendVideo" -> "video"
+                    "sendAudio" -> "audio"; "sendVoice" -> "voice"; else -> "document"
+                }
+                val chatId = body.optLong("chat_id", 0L)
+                val roomIdText = body.optString("room_id")
+                val room = data.chatRooms.firstOrNull { it.chatId == chatId || it.id == roomIdText }
+                    ?: return respond(client, 404, errJson("الغرفة غير موجودة: chat_id=$chatId"))
+                if (bot.id !in room.memberBotIds) {
+                    return respond(client, 403, errJson("هذا البوت ليس عضوًا في الغرفة «${room.name}»"))
+                }
+                val link = body.optString(field).ifBlank { body.optString("url") }.trim()
+                if (!link.startsWith("https://")) {
+                    return respond(client, 400, errJson("$field مطلوب رابط https مباشر محليًا؛ الرفع وfile_id عبر المحرك المستضاف"))
+                }
+                val caption = body.optString("caption").take(4000)
+                val text = (if (caption.isNotBlank()) caption + "\n" else "") + link
+                val (d2, msg) = data.postChatMessage(room, bot, text.take(8000))
+                Store.save(this, d2)
+                respond(client, 200, okJson(JSONObject().apply {
+                    put("message_id", msg.id)
+                    put("chat", JSONObject().apply { put("id", room.chatId); put("title", room.name) })
+                    put("caption", caption)
+                    put(field, JSONObject().apply { put("file_url", link) })
+                }))
+                Thread { EngineRunner.runRoom(this, room.id, msg.id) }.apply { isDaemon = true; start() }
+            }
             "answerCallbackQuery" -> {
                 val id = body.optString("callback_query_id")
                 val text = body.optString("text")
@@ -284,7 +314,7 @@ class BotApiService : Service() {
                 }
                 respond(client, 200, okJson(true))
             }
-            else -> respond(client, 404, errJson("طريقة غير مدعومة: $apiMethod. المدعوم: getMe/getUpdates/sendMessage/answerCallbackQuery"))
+            else -> respond(client, 404, errJson("طريقة غير مدعومة: $apiMethod. المدعوم: getMe/getUpdates/sendMessage/sendPhoto/sendVideo/sendAudio/sendVoice/sendDocument/answerCallbackQuery"))
         }
     }
 
