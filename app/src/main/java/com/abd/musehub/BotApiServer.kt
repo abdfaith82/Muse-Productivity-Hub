@@ -173,7 +173,7 @@ class BotApiService : Service() {
     private fun route(client: Socket, method: String, path: String, query: Map<String, String>, bodyText: String) {
         if (path == "/health") {
             return respond(client, 200, okJson(JSONObject().apply {
-                put("service", "abd-bot-engine"); put("version", "3.22"); put("local", true)
+                put("service", "abd-bot-engine"); put("version", "3.23"); put("local", true)
             }))
         }
         val match = Regex("^/bot([^/]+)/([A-Za-z]+)$").matchEntire(path)

@@ -46,7 +46,13 @@ internal data class TaskItem(
     val dependsOnId: String = "",
     val checklist: List<String> = emptyList(),
     val notes: String = "",
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    // v3.23: مصدر الاستخراج من غرفة + تذكير اختياري
+    val sourceRoomKey: String = "",
+    val sourceRoomName: String = "",
+    val sourceMsgId: String = "",
+    val sourceKind: String = "", // مهمة/قرار/موعد/سؤال معلق
+    val remindAt: Long = 0L
 )
 
 internal data class RoomMember(val accountId: String, val role: String)
@@ -191,7 +197,12 @@ internal data class AppData(
     val proxies: List<ProxyEntry> = emptyList(),
     val attachments: List<RoomAttachment> = emptyList(), // v3.11: لا تدخل النسخ الاحتياطي
     val polls: List<RoomPoll> = emptyList(), // v3.16
-    val hostedDrafts: List<RoomDraft> = emptyList() // v3.16: مسودات الغرف المستضافة
+    val hostedDrafts: List<RoomDraft> = emptyList(), // v3.16: مسودات الغرف المستضافة
+    // v3.23: حزمة الذكاء الأولى
+    val memoryFacts: List<MemoryFact> = emptyList(),
+    val roomSummaries: List<RoomSummary> = emptyList(),
+    val scheduledJobs: List<ScheduledJob> = emptyList(),
+    val pendingApprovals: List<PendingApproval> = emptyList()
 )
 
 /** مرفق غرفة لدراسة الفريق (v3.11): الأصل في filesDir، والنص المستخرج محلي. */
@@ -349,6 +360,60 @@ internal data class RoomPoll(
 
 /** مسودة/حالة غرفة مستضافة محفوظة محليًا (v3.16). */
 internal data class RoomDraft(val roomKey: String, val text: String = "")
+
+/** ذاكرة عبد والفريق (v3.23): حقيقة/تفضيل/قرار/قاعدة يوافق عليها عبد بنفسه.
+ *  لا حفظ تلقائي من محتوى غير موثوق أبدًا. roomKey فارغ = كل الغرف. */
+internal data class MemoryFact(
+    val id: String,
+    val kind: String = "حقيقة", // حقيقة/تفضيل/قرار/قاعدة
+    val text: String,
+    val roomKey: String = "",
+    val roomName: String = "",
+    val expiresAt: Long = 0L, // 0 = بلا انتهاء
+    val enabled: Boolean = true,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+/** ملخص حي لغرفة (v3.23): ضغط سياق قابل للتحرير، والأصل باقٍ للبحث. */
+internal data class RoomSummary(
+    val roomKey: String, // room.id محليًا أو hosted:<id>
+    val roomName: String = "",
+    val goal: String = "",
+    val decisions: String = "",
+    val openTasks: String = "",
+    val lastResults: String = "",
+    val msgCountAt: Int = 0,
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+/** مهمة/رسالة مجدولة بموافقة (v3.23). */
+internal data class ScheduledJob(
+    val id: String,
+    val title: String,
+    val kind: String = "رسالة", // رسالة/سير عمل
+    val roomKey: String = "", // room.id أو hosted:<id>
+    val roomName: String = "",
+    val text: String = "",
+    val steps: String = "", // خطوات سير العمل سطرًا سطرًا
+    val repeat: String = "مرة", // مرة/يوميًا/أسبوعيًا
+    val nextAt: Long = 0L,
+    val enabled: Boolean = true,
+    val requireApproval: Boolean = true,
+    val lastRunAt: Long = 0L,
+    val lastResult: String = "",
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+/** نقطة موافقة قبل إرسال/نشر خارجي (v3.23). */
+internal data class PendingApproval(
+    val id: String,
+    val jobId: String = "",
+    val title: String,
+    val text: String,
+    val roomKey: String = "",
+    val roomName: String = "",
+    val createdAt: Long = System.currentTimeMillis()
+)
 
 internal data class BotUpdate(
     val updateId: Long,
@@ -607,6 +672,9 @@ internal object Store {
                     put("accountId", t.accountId); put("dependsOnId", t.dependsOnId)
                     put("checklist", JSONArray(t.checklist)); put("notes", t.notes)
                     put("createdAt", t.createdAt)
+                    put("sourceRoomKey", t.sourceRoomKey); put("sourceRoomName", t.sourceRoomName)
+                    put("sourceMsgId", t.sourceMsgId); put("sourceKind", t.sourceKind)
+                    put("remindAt", t.remindAt)
                 })
             }
         })
@@ -817,6 +885,48 @@ internal object Store {
                 }
             })
         }
+        o.put("memoryFacts", JSONArray().apply {
+            d.memoryFacts.forEach { f ->
+                put(JSONObject().apply {
+                    put("id", f.id); put("kind", f.kind); put("text", f.text)
+                    put("roomKey", f.roomKey); put("roomName", f.roomName)
+                    put("expiresAt", f.expiresAt); put("enabled", f.enabled)
+                    put("createdAt", f.createdAt)
+                })
+            }
+        })
+        o.put("roomSummaries", JSONArray().apply {
+            d.roomSummaries.forEach { r ->
+                put(JSONObject().apply {
+                    put("roomKey", r.roomKey); put("roomName", r.roomName)
+                    put("goal", r.goal); put("decisions", r.decisions)
+                    put("openTasks", r.openTasks); put("lastResults", r.lastResults)
+                    put("msgCountAt", r.msgCountAt); put("updatedAt", r.updatedAt)
+                })
+            }
+        })
+        o.put("scheduledJobs", JSONArray().apply {
+            d.scheduledJobs.forEach { j ->
+                put(JSONObject().apply {
+                    put("id", j.id); put("title", j.title); put("kind", j.kind)
+                    put("roomKey", j.roomKey); put("roomName", j.roomName)
+                    put("text", j.text); put("steps", j.steps); put("repeat", j.repeat)
+                    put("nextAt", j.nextAt); put("enabled", j.enabled)
+                    put("requireApproval", j.requireApproval)
+                    put("lastRunAt", j.lastRunAt); put("lastResult", j.lastResult)
+                    put("createdAt", j.createdAt)
+                })
+            }
+        })
+        o.put("pendingApprovals", JSONArray().apply {
+            d.pendingApprovals.forEach { a ->
+                put(JSONObject().apply {
+                    put("id", a.id); put("jobId", a.jobId); put("title", a.title)
+                    put("text", a.text); put("roomKey", a.roomKey)
+                    put("roomName", a.roomName); put("createdAt", a.createdAt)
+                })
+            }
+        })
         o.put("nextUpdateId", d.nextUpdateId)
         o.put("nextChatId", d.nextChatId)
         o.put("mergeNote", d.mergeNote)
@@ -880,7 +990,12 @@ internal object Store {
                 goal = t.optString("goal"), priority = t.optString("priority", "متوسطة"),
                 due = t.optString("due"), status = t.optString("status", "قيد الانتظار"),
                 accountId = t.optString("accountId"), dependsOnId = t.optString("dependsOnId"),
-                checklist = cl, notes = t.optString("notes"), createdAt = t.optLong("createdAt", 0L)
+                checklist = cl, notes = t.optString("notes"), createdAt = t.optLong("createdAt", 0L),
+                sourceRoomKey = t.optString("sourceRoomKey"),
+                sourceRoomName = t.optString("sourceRoomName"),
+                sourceMsgId = t.optString("sourceMsgId"),
+                sourceKind = t.optString("sourceKind"),
+                remindAt = t.optLong("remindAt", 0L)
             )
         }
         val rooms = mutableListOf<Room>()
@@ -1170,7 +1285,57 @@ internal object Store {
             val dr = da.getJSONObject(i)
             hostedDrafts += RoomDraft(dr.optString("roomKey"), dr.optString("text"))
         }
+        val memoryFacts = mutableListOf<MemoryFact>()
+        val mfa = arr("memoryFacts")
+        for (i in 0 until mfa.length()) {
+            val f = mfa.getJSONObject(i)
+            memoryFacts += MemoryFact(
+                id = f.optString("id", newId()), kind = f.optString("kind", "حقيقة"),
+                text = f.optString("text"), roomKey = f.optString("roomKey"),
+                roomName = f.optString("roomName"), expiresAt = f.optLong("expiresAt", 0L),
+                enabled = f.optBoolean("enabled", true), createdAt = f.optLong("createdAt", 0L)
+            )
+        }
+        val roomSummaries = mutableListOf<RoomSummary>()
+        val rsa = arr("roomSummaries")
+        for (i in 0 until rsa.length()) {
+            val r = rsa.getJSONObject(i)
+            roomSummaries += RoomSummary(
+                roomKey = r.optString("roomKey"), roomName = r.optString("roomName"),
+                goal = r.optString("goal"), decisions = r.optString("decisions"),
+                openTasks = r.optString("openTasks"), lastResults = r.optString("lastResults"),
+                msgCountAt = r.optInt("msgCountAt", 0), updatedAt = r.optLong("updatedAt", 0L)
+            )
+        }
+        val scheduledJobs = mutableListOf<ScheduledJob>()
+        val sja = arr("scheduledJobs")
+        for (i in 0 until sja.length()) {
+            val j = sja.getJSONObject(i)
+            scheduledJobs += ScheduledJob(
+                id = j.optString("id", newId()), title = j.optString("title"),
+                kind = j.optString("kind", "رسالة"), roomKey = j.optString("roomKey"),
+                roomName = j.optString("roomName"), text = j.optString("text"),
+                steps = j.optString("steps"), repeat = j.optString("repeat", "مرة"),
+                nextAt = j.optLong("nextAt", 0L), enabled = j.optBoolean("enabled", true),
+                requireApproval = j.optBoolean("requireApproval", true),
+                lastRunAt = j.optLong("lastRunAt", 0L), lastResult = j.optString("lastResult"),
+                createdAt = j.optLong("createdAt", 0L)
+            )
+        }
+        val pendingApprovals = mutableListOf<PendingApproval>()
+        val paa = arr("pendingApprovals")
+        for (i in 0 until paa.length()) {
+            val a = paa.getJSONObject(i)
+            pendingApprovals += PendingApproval(
+                id = a.optString("id", newId()), jobId = a.optString("jobId"),
+                title = a.optString("title"), text = a.optString("text"),
+                roomKey = a.optString("roomKey"), roomName = a.optString("roomName"),
+                createdAt = a.optLong("createdAt", 0L)
+            )
+        }
         return AppData(
+            memoryFacts = memoryFacts, roomSummaries = roomSummaries,
+            scheduledJobs = scheduledJobs, pendingApprovals = pendingApprovals,
             polls = polls, hostedDrafts = hostedDrafts,
             attachments = attachments,
             proxies = proxies,

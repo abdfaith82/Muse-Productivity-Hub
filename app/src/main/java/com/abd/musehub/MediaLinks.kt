@@ -19,9 +19,14 @@ import android.os.Build
 import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
-import android.widget.MediaController
 import android.widget.Toast
-import android.widget.VideoView
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.PlayerView
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -441,36 +446,145 @@ private fun VideoLinkCard(link: MediaLink) {
         DownloadDirectButton(link)
     }
     if (play) {
-        Dialog(
-            onDismissRequest = { play = false },
-            properties = DialogProperties(usePlatformDefaultWidth = false)
-        ) {
-            Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-                AndroidView(
-                    factory = { c ->
-                        VideoView(c).apply {
-                            val mc = MediaController(c)
-                            mc.setAnchorView(this)
-                            setMediaController(mc)
-                            setVideoURI(Uri.parse(link.url))
-                            setOnPreparedListener { it.start() }
-                            setOnErrorListener { _, _, _ ->
-                                toast(c, "تعذر تشغيل هذا الفيديو داخل التطبيق، جرّب تنزيله مباشرة.")
-                                true
-                            }
+        VideoPlayerDialog(link = link, onClose = { play = false })
+    }
+}
+
+/** سبب خطأ تشغيل عربي واضح بدل شاشة سوداء صامتة (v3.23). */
+private fun playerErrorAr(e: PlaybackException): String = when (e.errorCode) {
+    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
+        "انقطع الاتصال أو بطيء جدًا. تحقق من الإنترنت ثم أعد المحاولة."
+    PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ->
+        "الخادم رفض الرابط أو انتهت صلاحيته. اطلب رابطًا جديدًا أو نزّله مباشرة."
+    PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ->
+        "الملف غير موجود على الرابط (404). اطلب إعادة إرساله."
+    PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+    PlaybackException.ERROR_CODE_DECODING_FAILED,
+    PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+    PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ->
+        "ترميز هذا الفيديو غير مدعوم في هاتفك داخل التطبيق. جرّب فتحه بمشغل الهاتف أو تنزيله."
+    PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+    PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+    PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+    PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED ->
+        "صيغة الملف غير مفهومة للمشغل (قد لا يكون فيديو حقيقيًا). نزّله وافتحه بمشغل الهاتف."
+    else -> "تعذر التشغيل: ${e.message ?: "سبب غير معروف"}. جرّب إعادة المحاولة أو التنزيل المباشر."
+}
+
+/** مشغل فيديو حديث ExoPlayer (v3.23): ترويسات وإعادة توجيه وتشغيل متدفق
+ *  Range لروابط المحرك والخارجية، مؤشر تحميل، وسبب خطأ عربي مع بدائل. */
+@Composable
+private fun VideoPlayerDialog(link: MediaLink, onClose: () -> Unit) {
+    val ctx = LocalContext.current
+    var buffering by remember(link.url) { mutableStateOf(true) }
+    var errorText by remember(link.url) { mutableStateOf("") }
+    var retryKey by remember(link.url) { mutableStateOf(0) }
+    val player = remember(link.url, retryKey) {
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setUserAgent("Mozilla/5.0 (Linux; Android) MuseProductivityHub/3.23")
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(20000)
+            .setReadTimeoutMs(30000)
+            .setDefaultRequestProperties(mapOf("Accept" to "video/*,*/*;q=0.8"))
+        ExoPlayer.Builder(ctx)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
+            .build().apply {
+                setMediaItem(MediaItem.fromUri(Uri.parse(link.url)))
+                playWhenReady = true
+                prepare()
+            }
+    }
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onPlaybackStateChanged(state: Int) {
+                buffering = state == Player.STATE_BUFFERING
+                if (state == Player.STATE_READY) errorText = ""
+            }
+            override fun onPlayerError(error: PlaybackException) {
+                buffering = false
+                errorText = playerErrorAr(error)
+            }
+        }
+        player.addListener(listener)
+        onDispose {
+            player.removeListener(listener)
+            player.release()
+        }
+    }
+    Dialog(
+        onDismissRequest = onClose,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+            AndroidView(
+                factory = { c ->
+                    PlayerView(c).apply {
+                        this.player = player
+                        useController = true
+                        setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS)
+                    }
+                },
+                update = { it.player = player },
+                modifier = Modifier.fillMaxSize()
+            )
+            if (buffering && errorText.isBlank()) {
+                Column(
+                    modifier = Modifier.align(Alignment.Center),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    CircularProgressIndicator(color = Color.White)
+                    Text("جارٍ تحميل الفيديو…", color = Color.White, fontSize = 14.sp)
+                }
+            }
+            if (errorText.isNotBlank()) {
+                Card(
+                    modifier = Modifier.align(Alignment.Center).padding(20.dp)
+                        .widthIn(max = 420.dp).fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Text("🎬 ${link.name}", fontWeight = FontWeight.Bold)
+                        Text(errorText, fontSize = 14.sp)
+                        Gap(8)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { errorText = ""; buffering = true; retryKey++ },
+                                modifier = Modifier.weight(1f)
+                            ) { Text("🔄 إعادة محاولة") }
+                            OutlinedButton(
+                                onClick = {
+                                    try {
+                                        ctx.startActivity(
+                                            Intent(Intent.ACTION_VIEW).apply {
+                                                setDataAndType(Uri.parse(link.url), "video/*")
+                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            }
+                                        )
+                                    } catch (e: Exception) {
+                                        toast(ctx, "لا مشغل فيديو آخر على الهاتف. نزّل الملف مباشرة.")
+                                    }
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) { Text("📱 مشغل الهاتف") }
                         }
-                    },
-                    modifier = Modifier.fillMaxSize()
+                        Gap(6)
+                        DownloadDirectButton(link)
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.align(Alignment.TopStart).padding(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(onClick = onClose) { Text("✖ إغلاق", color = Color.White) }
+                Text(
+                    link.name, color = Color.White, fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 6.dp)
                 )
-                TextButton(
-                    onClick = { play = false },
-                    modifier = Modifier.align(Alignment.TopStart).padding(8.dp)
-                ) { Text("✖ إغلاق", color = Color.White) }
             }
         }
     }
 }
-
 @Composable
 private fun AudioLinkCard(link: MediaLink) {
     val ctx = LocalContext.current

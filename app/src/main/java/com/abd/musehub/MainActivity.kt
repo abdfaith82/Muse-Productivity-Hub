@@ -86,7 +86,7 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.launch
 
-internal enum class Screen { DASHBOARD, BOT, ACCOUNTS, TASKS, ROOMS, MORE, RELAY, TELEGRAM, TEMPLATES, RESULTS, MEDIA, SETTINGS, BROWSER, CHATROOMS, BOTS, ENGINE, HOSTED, TGBRIDGE, BOTFATHER, READYTEMPLATES, READINESS }
+internal enum class Screen { DASHBOARD, BOT, ACCOUNTS, TASKS, ROOMS, MORE, RELAY, TELEGRAM, TEMPLATES, RESULTS, MEDIA, SETTINGS, BROWSER, CHATROOMS, BOTS, ENGINE, HOSTED, TGBRIDGE, BOTFATHER, READYTEMPLATES, READINESS, MEMORY, SCHEDULE }
 
 internal fun multiProfileSupported(): Boolean = try {
     WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
@@ -190,7 +190,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
         Screen.BROWSER -> Screen.ACCOUNTS
         Screen.ENGINE, Screen.HOSTED, Screen.TGBRIDGE, Screen.BOT, Screen.ROOMS, Screen.RELAY,
         Screen.TELEGRAM, Screen.TASKS, Screen.TEMPLATES, Screen.RESULTS,
-        Screen.MEDIA, Screen.SETTINGS, Screen.BOTS, Screen.READYTEMPLATES, Screen.READINESS -> Screen.BOTFATHER
+        Screen.MEDIA, Screen.SETTINGS, Screen.BOTS, Screen.READYTEMPLATES, Screen.READINESS, Screen.MEMORY, Screen.SCHEDULE -> Screen.BOTFATHER
         Screen.BOTFATHER -> Screen.DASHBOARD
         else -> Screen.DASHBOARD
     }
@@ -232,6 +232,15 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                 lastFileStamp = stamp
                 data = Store.load(ctx).syncQueueToMessages()
             }
+        }
+    }
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        // v3.23: مجدول وتذكيرات أثناء فتح التطبيق (الخلفية تتكفل بها عند تفعيلها)
+        while (true) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                try { Scheduler.tick(ctx) } catch (e: Exception) { }
+            }
+            kotlinx.coroutines.delay(30000)
         }
     }
     androidx.compose.runtime.LaunchedEffect(pendingShare) {
@@ -374,7 +383,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                 items.forEach { (s, icon, label) ->
                                     NavigationBarItem(
                                         selected = screen == s ||
-                                            (s == Screen.MORE && screen in listOf(Screen.BOT, Screen.ROOMS, Screen.TASKS, Screen.RELAY, Screen.TELEGRAM, Screen.TEMPLATES, Screen.RESULTS, Screen.MEDIA, Screen.SETTINGS, Screen.ENGINE, Screen.HOSTED, Screen.TGBRIDGE, Screen.BOTS, Screen.READYTEMPLATES, Screen.READINESS)),
+                                            (s == Screen.MORE && screen in listOf(Screen.BOT, Screen.ROOMS, Screen.TASKS, Screen.RELAY, Screen.TELEGRAM, Screen.TEMPLATES, Screen.RESULTS, Screen.MEDIA, Screen.SETTINGS, Screen.ENGINE, Screen.HOSTED, Screen.TGBRIDGE, Screen.BOTS, Screen.READYTEMPLATES, Screen.READINESS, Screen.MEMORY, Screen.SCHEDULE)),
                                         onClick = { navigate(s) },
                                         icon = { Text(icon, fontSize = 19.sp) },
                                         label = { Text(label, fontSize = 12.sp) }
@@ -417,6 +426,16 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                     update = { update(it) },
                                     showNotice = { notice = it },
                                     goRooms = { navigate(Screen.CHATROOMS) }
+                                )
+                                Screen.MEMORY -> MemoryScreen(
+                                    data = data,
+                                    update = { update(it) },
+                                    showNotice = { notice = it }
+                                )
+                                Screen.SCHEDULE -> ScheduleScreen(
+                                    data = data,
+                                    update = { update(it) },
+                                    showNotice = { notice = it }
                                 )
                                 Screen.READINESS -> ReadinessScreen(
                                     data = data,
@@ -576,6 +595,8 @@ private fun MoreScreen(go: (Screen) -> Unit) {
             Screen.BOTFATHER to ("BotFather عبد 👑" to "نظامك المستقل: أنشئ بوتاتك وأصدر توكناتها وأدرها بأوامر /newbot و/mybots دون أي حساب خارجي"),
             Screen.READYTEMPLATES to ("القوالب الجاهزة 🧩" to "فرق بوتات وبوتات وغرف ورسائل اختبار بضغطة واحدة، وقوالبك الخاصة بلا أسرار"),
             Screen.READINESS to ("جاهزية المنظومة ✅" to "فحص فعلي للحسابات والمفاتيح والنماذج والمحرك والجسر والميكروفون، مع زر إصلاح لكل نقص"),
+            Screen.MEMORY to ("ماذا يتذكر عني؟ 🧠" to "حقائق وتفضيلات وقرارات وقواعد وافقت عليها، تصل بوتات API مختصرة بحسب الغرفة"),
+            Screen.SCHEDULE to ("الجدولة والموافقات 🕐" to "رسائل ومهام فريق مجدولة وقوالب سير عمل، ونقطة موافقة قبل أي إرسال"),
             Screen.BOTS to ("بوتات النماذج" to "ضبط مزودي النماذج ومفاتيح API وWebhook لكل بوت"),
             Screen.ENGINE to ("لوحة محرك البوتات" to "حماية حلقات، Bot API محلي، سجل المحرك وإيقاف الكل"),
             Screen.HOSTED to ("المحرك المستضاف" to "نفس المحرك على Cloudflare: غرف لا تنام وBot API عبر الإنترنت"),
@@ -618,7 +639,7 @@ private fun DashboardScreen(data: AppData, update: (AppData) -> Unit, go: (Scree
     LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         item {
             Text("منظومة الإنتاجية", fontSize = 26.sp, fontWeight = FontWeight.Bold)
-            Text("Muse Productivity Hub v3.17 — غرف عالمية وعمل في الخلفية، والإرسال داخل حسابات Muse بيدك دائمًا", fontSize = 14.sp)
+            Text("Muse Productivity Hub v3.23 — ذاكرة وملخصات واستخراج وجدولة بموافقة، والإرسال داخل حسابات Muse بيدك دائمًا", fontSize = 14.sp)
             Gap(12)
             Row(modifier = Modifier.fillMaxWidth()) {
                 StatCard("حسابات", data.accounts.size.toString(), Modifier.weight(1f))
@@ -684,6 +705,12 @@ private fun DashboardScreen(data: AppData, update: (AppData) -> Unit, go: (Scree
                 onClick = { go(Screen.BOTFATHER) },
                 modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
             ) { Text("👑 BotFather عبد — أنشئ بوتاتك وتوكناتك بنظامك المستقل") }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { go(Screen.MEMORY) }, modifier = Modifier.weight(1f)) { Text("🧠 ماذا يتذكر عني؟") }
+                OutlinedButton(onClick = { go(Screen.SCHEDULE) }, modifier = Modifier.weight(1f)) {
+                    Text("🕐 الجدولة" + if (data.pendingApprovals.isNotEmpty()) " (⏳${data.pendingApprovals.size})" else "")
+                }
+            }
             OutlinedButton(
                 onClick = { go(Screen.READYTEMPLATES) },
                 modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)

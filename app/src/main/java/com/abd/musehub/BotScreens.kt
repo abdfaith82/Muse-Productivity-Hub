@@ -810,6 +810,7 @@ private fun ChatRoomDetail(
     var search by remember { mutableStateOf("") }
     var searchFilter by remember { mutableStateOf("الكل") }
     var showTools by remember { mutableStateOf(false) }
+    var showIntel by remember { mutableStateOf(false) }
     var showPollCreate by remember { mutableStateOf(false) }
     var editingMsg by remember { mutableStateOf<ChatMsg?>(null) }
     var editText by remember { mutableStateOf("") }
@@ -1557,6 +1558,7 @@ private fun ChatRoomDetail(
         ActionsSheetDialog(
             title = "🧰 أدوات غرفة ${room.name}",
             actions = listOf(
+                Triple("🧠", "ذكاء الغرفة — ملخص واستخراج وذاكرة") { showIntel = true },
                 Triple("📎", "ملفات الغرفة ($attCount) — إرفاق ودراسة") { showAttList = true },
                 Triple("📊", "استطلاع رأي") { showPollCreate = true },
                 Triple("📣", "بث للجميع /all") { input = "/all " },
@@ -1572,6 +1574,13 @@ private fun ChatRoomDetail(
                 }
             ),
             onDismiss = { showTools = false }
+        )
+    }
+    if (showIntel) {
+        RoomIntelDialog(
+            data = data, update = update, roomKey = room.id, roomName = room.name,
+            msgs = allMsgs.filter { !it.deleted }.map { Triple(it.id, it.fromName, it.text) },
+            showNotice = showNotice, onDismiss = { showIntel = false }
         )
     }
     if (showPollCreate) {
@@ -1864,6 +1873,7 @@ internal fun HostedRoomsPanel(
     var hostedFilter by remember { mutableStateOf("الكل") }
     var showHostedSearch by remember { mutableStateOf(false) }
     var showHostedTools by remember { mutableStateOf(false) }
+    var showHostedIntel by remember { mutableStateOf(false) }
     var showHostedWizard by remember { mutableStateOf(false) }
     var showHostedPoll by remember { mutableStateOf(false) }
     var hostedReplyTo by remember { mutableStateOf<HostedMsg?>(null) }
@@ -2210,7 +2220,8 @@ internal fun HostedRoomsPanel(
                 ActionsSheetDialog(
                     title = "☁️ ${room.name}",
                     actions = listOf(
-                        Triple("🔗", "اربط بوتًا الآن — معالج بضغطة") { showHostedWizard = true },
+                        Triple("🧠", "ذكاء الغرفة — ملخص واستخراج وذاكرة") { showHostedIntel = true },
+                    Triple("🔗", "اربط بوتًا الآن — معالج بضغطة") { showHostedWizard = true },
                         Triple("🧰", "لوحة أدوات الغرفة") { showHostedTools = true },
                         Triple("📎", "ملفات الغرفة ($attCount)") { showHostedAttList = true },
                         Triple("🔍", "بحث وفلاتر") { showHostedSearch = true },
@@ -2587,6 +2598,18 @@ internal fun HostedRoomsPanel(
                 ),
                 onDismiss = { showHostedTools = false }
             )
+        }
+        if (showHostedIntel) {
+            val room = selectedRoom
+            if (room != null) {
+                RoomIntelDialog(
+                    data = data, update = update, roomKey = "hosted:" + room.id,
+                    roomName = room.name,
+                    msgs = messages.filter { !it.deleted }
+                        .map { Triple(it.id, it.fromName, it.text) },
+                    showNotice = showNotice, onDismiss = { showHostedIntel = false }
+                )
+            } else showHostedIntel = false
         }
         if (showHostedWizard) {
             LinkWizardDialog(

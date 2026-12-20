@@ -124,6 +124,8 @@ internal object BridgeEngine {
                 // دورة فاشلة لا تقتل المحرك؛ التالية بعد مهلة
             }
             cycle++
+            // v3.23: مجدول وتذكيرات في الخلفية، خفيف وبلا شبكة إلا عند استحقاق
+            try { Scheduler.tick(ctx) } catch (e: Exception) { }
             if (cycle % 4 == 0) {
                 try { watchNewMessages(ctx) } catch (e: Exception) { }
                 try { dailyJobs(ctx) } catch (e: Exception) { }
@@ -281,6 +283,8 @@ internal object BridgeEngine {
                         val system = (localBot.systemPrompt.ifBlank {
                             "أنت ${localBot.name} ودورك ${localBot.role} في فريق عمل. التزم بدورك، وكن عمليًا ومختصرًا."
                         }) + "\nأنت بوت @${link.username} في غرفة مستضافة. رد باسمك على آخر رسالة، وإذا احتجت عضوًا آخر فاذكره بمنشن @username ليتابع. رد بالعربية ما لم يُطلب غير ذلك." +
+                            memoryContext(cur, "hosted:" + u.roomId) +
+                            summaryContext(cur, "hosted:" + u.roomId) +
                             "\nقاعدة المرفقات (v3.14): إذا طلب عبد وصف ملف أو فيديو أو صورة أو صوت، صِف فعليًا أولًا مما وصلك (إطارات/صوت/تحليل محلي من التطبيق/خلاصة زميل) ولا تكتفِ بخطة دراسة إلا إن طلب خطة. وإن لم تصلك الوسائط فلا تعتذر: أجب من التحليل المحلي وخلاصة من رأى/سمع."
                         val reply = when (localBot.kind) {
                                 "webhook" -> WebhookClient.call(

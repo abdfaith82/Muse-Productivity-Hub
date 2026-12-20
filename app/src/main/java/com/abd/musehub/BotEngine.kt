@@ -109,9 +109,13 @@ internal fun AppData.postCallbackUpdate(room: ChatRoomDef, targetBotId: String, 
 }
 
 internal fun roomTranscript(data: AppData, room: ChatRoomDef, limit: Int = 20): String {
-    val msgs = data.chatMsgs.filter { it.roomId == room.id }.takeLast(limit)
+    val all = data.chatMsgs.filter { it.roomId == room.id }
+    // v3.23: ضغط سياق — ملخص حي + آخر الرسائل بدل التاريخ الطويل
+    val summary = summaryContext(data, room.id)
+    val msgs = if (summary.isNotBlank() && all.size > limit) all.takeLast(12) else all.takeLast(limit)
     if (msgs.isEmpty()) return "(لا رسائل بعد)"
-    return msgs.joinToString("\n\n") { m ->
+    val header = if (summary.isNotBlank() && all.size > limit) summary.trim() + "\n\nآخر الرسائل:\n\n" else ""
+    return header + msgs.joinToString("\n\n") { m ->
         val bot = data.botById(m.fromBotId)
         val who = if (bot != null) "@${bot.username} (${bot.name}، ${bot.role})" else m.fromName
         val attNote = if (m.attachmentName.isNotBlank()) "\n📎 مرفق: «${m.attachmentName}»" else ""
@@ -131,6 +135,7 @@ $custom
 أنت بوت @${bot.username} داخل غرفة شات خاصة اسمها «${room.name}»${if (room.topic.isNotBlank()) " وموضوعها: ${room.topic}" else ""}.
 أعضاء الغرفة: $members، وعبد هو القائد.
 رد باسمك داخل الغرفة على آخر رسالة موجهة إليك أو على سياق النقاش. إذا احتجت عضوًا آخر فاذكره بمنشن @username في ردك ليتابع. لا تدّعِ أنك نفذت إجراءً خارجيًا لم يحدث. رد بالعربية ما لم يُطلب غير ذلك.
+${memoryContext(data, room.id)}
 قاعدة المرفقات (v3.14): إذا طلب عبد وصف ملف أو فيديو أو صورة أو صوت، صِف فعليًا أولًا مما وصلك (إطارات/صوت/تحليل محلي من التطبيق/خلاصة زميل رآه) ولا تكتفِ بخطة دراسة إلا إن طلب خطة. وإن لم تصلك الوسائط بصريًا أو سمعيًا فلا تعتذر ولا ترفض: أجب من «التحليل المحلي من التطبيق» وخلاصة من رأى/سمع في المحضر، واذكر باختصار أن اعتمادك عليهما.
 """.trim()
 }

@@ -19,7 +19,7 @@ export interface Env {
   ADMIN_TOKEN?: string;
 }
 
-const VERSION = "3.22";
+const VERSION = "3.23";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -2831,7 +2831,7 @@ export default {
         return Response.redirect(`${url.origin}/connect`, 302);
       }
       const fileMatch = path.match(/^\/file\/([0-9a-f]{32})(?:\/.*)?$/);
-      if (fileMatch && req.method === "GET") {
+      if (fileMatch && (req.method === "GET" || req.method === "HEAD")) {
         const res = await registryStub(env).fetch(
           `https://registry/internal/files/${fileMatch[1]}/content`
         );
@@ -2850,7 +2850,32 @@ export default {
           `${kind === "document" ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(name)}`);
         headers.set("X-Content-Type-Options", "nosniff");
         headers.set("Cache-Control", "private, max-age=86400");
-        return new Response(res.body, { status: 200, headers });
+        // v3.23: تشغيل متدفق — دعم Range حتى لا يعطي مشغل الفيديو شاشة سوداء
+        headers.set("Accept-Ranges", "bytes");
+        const buf = new Uint8Array(await res.arrayBuffer());
+        const range = req.headers.get("Range") || "";
+        const m = range.match(/^bytes=(\d*)-(\d*)$/);
+        if (m && buf.length > 0) {
+          let start = m[1] ? Number(m[1]) : 0;
+          let end = m[2] ? Number(m[2]) : buf.length - 1;
+          if (!m[1] && m[2]) { // suffix range: آخر N بايت
+            start = Math.max(0, buf.length - Number(m[2]));
+            end = buf.length - 1;
+          }
+          if (start > end || start >= buf.length) {
+            headers.set("Content-Range", `bytes */${buf.length}`);
+            return new Response(null, { status: 416, headers });
+          }
+          end = Math.min(end, buf.length - 1);
+          const slice = buf.slice(start, end + 1);
+          headers.set("Content-Range", `bytes ${start}-${end}/${buf.length}`);
+          headers.set("Content-Length", String(slice.length));
+          return new Response(req.method === "HEAD" ? null : slice,
+            { status: 206, headers });
+        }
+        headers.set("Content-Length", String(buf.length));
+        return new Response(req.method === "HEAD" ? null : buf,
+          { status: 200, headers });
       }
       if (path === "/connect" && req.method === "GET") {
         return connectPageResponse();

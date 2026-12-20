@@ -11,8 +11,8 @@ android {
         applicationId = "com.abd.musehub"
         minSdk = 26
         targetSdk = 34
-        versionCode = 25
-        versionName = "3.22"
+        versionCode = 26
+        versionName = "3.23"
     }
 
     signingConfigs {
@@ -61,4 +61,7 @@ dependencies {
     implementation("androidx.webkit:webkit:1.11.0")
     implementation("com.google.zxing:core:3.5.3") // v3.16: QR لصفحة الربط
     implementation("com.squareup.okhttp3:okhttp:4.12.0") // v3.22: WebSocket حي للغرف المستضافة
+    implementation("androidx.media3:media3-exoplayer:1.4.1") // v3.23: مشغل فيديو حديث
+    implementation("androidx.media3:media3-ui:1.4.1")
+    implementation("androidx.media3:media3-datasource-okhttp:1.4.1")
 }
