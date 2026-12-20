@@ -3,7 +3,9 @@ package com.abd.musehub
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,8 +13,11 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -468,8 +473,27 @@ internal fun ChatRoomsScreen(
     var templateName by remember { mutableStateOf("") }
     var showArchived by remember { mutableStateOf(false) }
     var showLinkWizard by remember { mutableStateOf(false) }
+    // v3.17: الغرفة المستضافة المفتوحة تُعرض شاشة محادثة مستقلة كاملة
+    var hostedRoomId by remember { mutableStateOf<String?>(null) }
     val room = data.chatRoomById(selectedRoomId ?: "")
     BackHandler(enabled = room != null) { selectedRoomId = null }
+    val hostedCtx = LocalContext.current
+    if (hostedRoomId != null && data.settings.hostedUrl.isNotBlank() &&
+        SecureStore.hasSecret(hostedCtx, "hosted-admin")) {
+        Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
+            HostedRoomsPanel(
+                data = data, update = update,
+                url = data.settings.hostedUrl,
+                token = { SecureStore.secret(hostedCtx, "hosted-admin") },
+                showNotice = showNotice,
+                autoLoad = true,
+                selectedRoomId = hostedRoomId,
+                onSelectedRoomIdChange = { hostedRoomId = it },
+                conversationOnly = true
+            )
+        }
+        return
+    }
     if (room != null) {
         ChatRoomDetail(
             data = data, room = room, update = update,
@@ -610,7 +634,9 @@ internal fun ChatRoomsScreen(
                 url = data.settings.hostedUrl,
                 token = { SecureStore.secret(ctx2, "hosted-admin") },
                 showNotice = showNotice,
-                autoLoad = true
+                autoLoad = true,
+                selectedRoomId = hostedRoomId,
+                onSelectedRoomIdChange = { hostedRoomId = it }
             )
         }
         Gap(24)
@@ -739,6 +765,7 @@ private fun ChatRoomFormDialog(
     )
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChatRoomDetail(
     data: AppData,
@@ -772,6 +799,7 @@ private fun ChatRoomDetail(
     var showAttList by remember { mutableStateOf(false) }
     var showSearch by remember { mutableStateOf(false) }
     var showRoomMenu by remember { mutableStateOf(false) }
+    var actionMsg by remember { mutableStateOf<ChatMsg?>(null) }
     val listState = rememberLazyListState()
     val allMsgs = data.chatMsgs.filter { it.roomId == room.id }
     val msgs = allMsgs
@@ -1020,12 +1048,16 @@ private fun ChatRoomDetail(
                     ) { Text("⬆️ عرض رسائل أقدم (${msgs.size - visibleCount} متبقية)") }
                 }
             }
-            items(msgs.takeLast(visibleCount), key = { it.id }) { msg ->
+            itemsIndexed(msgs.takeLast(visibleCount), key = { _, it -> it.id }) { idx, msg ->
+                val shownLocal = msgs.takeLast(visibleCount)
+                if (idx == 0 || fmtDayKey(shownLocal[idx - 1].createdAt) != fmtDayKey(msg.createdAt)) {
+                    DateDivider(msg.createdAt)
+                }
                 val bot = data.botById(msg.fromBotId)
                 val mine = msg.fromBotId.isBlank()
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
-                    horizontalArrangement = if (mine) Arrangement.End else Arrangement.Start
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp, vertical = 2.dp),
+                    horizontalArrangement = if (mine) Arrangement.Start else Arrangement.End
                 ) {
                     Card(
                         colors = CardDefaults.cardColors(
@@ -1035,20 +1067,27 @@ private fun ChatRoomDetail(
                                 else -> MaterialTheme.colorScheme.secondaryContainer
                             }
                         ),
-                        modifier = Modifier.fillMaxWidth(0.9f)
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.widthIn(max = 320.dp).wrapContentWidth()
+                            .combinedClickable(onClick = {}, onLongClick = { actionMsg = msg })
                     ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (bot != null) {
-                                    ColorDot(bot.colorHex, 14)
-                                    HGap(6)
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            if (!mine) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (bot != null) {
+                                        ColorDot(bot.colorHex, 12)
+                                        HGap(5)
+                                    }
+                                    Text(
+                                        if (bot != null) "${bot.icon} ${bot.name} @${bot.username}"
+                                        else msg.fromName,
+                                        fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
                                 }
-                                Text(
-                                    if (bot != null) "${bot.icon} ${bot.name} @${bot.username} • ${bot.role}"
-                                    else msg.fromName,
-                                    fontSize = 12.sp, fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
                             }
                             if (msg.replyToId.isNotBlank()) {
                                 val parent = data.chatMsgs.firstOrNull { it.id == msg.replyToId }
@@ -1062,7 +1101,7 @@ private fun ChatRoomDetail(
                             if (msg.deleted) {
                                 Text("🗑 حُذفت هذه الرسالة", fontSize = 13.sp)
                             } else {
-                                Text(msg.text, fontSize = 14.sp)
+                                Text(msg.text.trim(), fontSize = 15.sp)
                             }
                             if (msg.pollId.isNotBlank()) {
                                 data.polls.firstOrNull { it.id == msg.pollId }?.let { poll ->
@@ -1138,56 +1177,89 @@ private fun ChatRoomDetail(
                                     }
                                 )
                             }
-                            Row {
-                                Text(
-                                    fmtDate(msg.createdAt) +
-                                        (if (msg.tokens > 0) " • ${msg.tokens} tokens" else "") +
-                                        (if (msg.latencyMs > 0) " • ${msg.latencyMs}ms" else ""),
-                                    fontSize = 11.sp, modifier = Modifier.weight(1f)
-                                )
-                                TextButton(onClick = { replyTo = msg }) { Text("رد", fontSize = 12.sp) }
-                                TextButton(onClick = {
-                                    update(data.copy(chatRooms = data.chatRooms.map {
-                                        if (it.id == room.id) it.copy(pinnedMessageId = msg.id) else it
-                                    }))
-                                }) { Text("تثبيت", fontSize = 12.sp) }
-                                TextButton(onClick = { copyText(ctx, "message", msg.text) }) {
-                                    Text("نسخ", fontSize = 12.sp)
-                                }
-                                TextButton(onClick = { shareText(ctx, "رسالة غرفة ${room.name}", msg.text) }) {
-                                    Text("مشاركة", fontSize = 12.sp)
-                                }
-                                if (mine && !msg.deleted) {
-                                    TextButton(onClick = { editingMsg = msg; editText = msg.text }) {
-                                        Text("تعديل", fontSize = 12.sp)
-                                    }
-                                    TextButton(onClick = {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                ReactionBadge(
+                                    reactions = msg.reactions,
+                                    myReactions = myReactions.filter { it.startsWith(msg.id + "|") }
+                                        .map { it.substringAfter('|') }.toSet(),
+                                    onToggle = { emoji ->
+                                        val key = msg.id + "|" + emoji
+                                        val add = key !in myReactions
+                                        myReactions = if (add) myReactions + key else myReactions - key
                                         update(data.copy(chatMsgs = data.chatMsgs.map {
-                                            if (it.id == msg.id) it.copy(deleted = true, text = "") else it
+                                            if (it.id == msg.id) it.copy(
+                                                reactions = toggleReaction(it.reactions, emoji, add)
+                                            ) else it
                                         }))
-                                    }) { Text("حذف", fontSize = 12.sp) }
-                                }
+                                    }
+                                )
+                                Text(
+                                    fmtTime(msg.createdAt) +
+                                        (if (msg.editedAt > 0) " • ✏️" else "") +
+                                        (if (msg.tokens > 0) " • ${msg.tokens} tokens" else ""),
+                                    fontSize = 10.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    "⋯", fontSize = 15.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.clickable { actionMsg = msg }
+                                        .padding(horizontal = 4.dp)
+                                )
                             }
-                            if (msg.editedAt > 0) Text("✏️ عُدّلت", fontSize = 10.sp)
-                            ReactionRow(
-                                reactions = msg.reactions,
-                                myReactions = myReactions.filter { it.startsWith(msg.id + "|") }
-                                    .map { it.substringAfter('|') }.toSet(),
-                                onToggle = { emoji ->
-                                    val key = msg.id + "|" + emoji
-                                    val add = key !in myReactions
-                                    myReactions = if (add) myReactions + key else myReactions - key
-                                    update(data.copy(chatMsgs = data.chatMsgs.map {
-                                        if (it.id == msg.id) it.copy(
-                                            reactions = toggleReaction(it.reactions, emoji, add)
-                                        ) else it
-                                    }))
-                                }
-                            )
                         }
                     }
                 }
             }
+        }
+        if (listState.canScrollForward) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                IconActionButton("⬇", onClick = {
+                    scope.launch {
+                        if (msgs.isNotEmpty()) listState.animateScrollToItem(msgs.lastIndex)
+                    }
+                })
+            }
+        }
+        actionMsg?.let { msg ->
+            val mineMsg = msg.fromBotId.isBlank()
+            ActionsSheetDialog(
+                title = "رسالة ${msg.fromName}",
+                actions = buildList {
+                    REACTION_EMOJIS.forEach { emoji ->
+                        add(Triple(emoji, "تفاعل $emoji") {
+                            val key = msg.id + "|" + emoji
+                            val add = key !in myReactions
+                            myReactions = if (add) myReactions + key else myReactions - key
+                            update(data.copy(chatMsgs = data.chatMsgs.map {
+                                if (it.id == msg.id) it.copy(
+                                    reactions = toggleReaction(it.reactions, emoji, add)
+                                ) else it
+                            }))
+                        })
+                    }
+                    add(Triple("↩️", "رد") { replyTo = msg })
+                    add(Triple("📌", "تثبيت") {
+                        update(data.copy(chatRooms = data.chatRooms.map {
+                            if (it.id == room.id) it.copy(pinnedMessageId = msg.id) else it
+                        }))
+                    })
+                    add(Triple("📋", "نسخ") { copyText(ctx, "message", msg.text) })
+                    add(Triple("📤", "مشاركة") { shareText(ctx, "رسالة غرفة ${room.name}", msg.text) })
+                    if (mineMsg && !msg.deleted) {
+                        add(Triple("✏️", "تعديل") { editingMsg = msg; editText = msg.text })
+                        add(Triple("🗑", "حذف") {
+                            update(data.copy(chatMsgs = data.chatMsgs.map {
+                                if (it.id == msg.id) it.copy(deleted = true, text = "") else it
+                            }))
+                        })
+                    }
+                },
+                onDismiss = { actionMsg = null }
+            )
         }
         if (replyTo != null) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1658,6 +1730,7 @@ curl -X POST http://127.0.0.1:${data.settings.localApiPort}/botTOKEN/sendMessage
 
 // ---------- لوحة الغرف المستضافة (تُستخدم في تبويب الغرف وشاشة المحرك المستضاف) ----------
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun HostedRoomsPanel(
     data: AppData,
@@ -1665,12 +1738,22 @@ internal fun HostedRoomsPanel(
     url: String,
     token: () -> String,
     showNotice: (String) -> Unit,
-    autoLoad: Boolean = true
+    autoLoad: Boolean = true,
+    selectedRoomId: String? = null,
+    onSelectedRoomIdChange: (String?) -> Unit = {},
+    conversationOnly: Boolean = false
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var rooms by remember { mutableStateOf<List<HostedRoom>>(emptyList()) }
-    var selectedRoom by remember { mutableStateOf<HostedRoom?>(null) }
+    // v3.17: اختيار الغرفة مرفوع للأب حتى تُعرض المحادثة شاشة مستقلة كاملة
+    var selectedCache by remember { mutableStateOf<HostedRoom?>(null) }
+    val selectedRoom: HostedRoom? = rooms.firstOrNull { it.id == selectedRoomId }
+        ?: selectedCache?.takeIf { it.id == selectedRoomId }
+    fun selectRoom(room: HostedRoom?) {
+        selectedCache = room
+        onSelectedRoomIdChange(room?.id)
+    }
     var bridgeOn by remember { mutableStateOf(true) }
     var bridgeBusy by remember { mutableStateOf<String?>(null) }
     // روابط مستضافة ميتة (404): تُوقف عن الاستطلاع ويظهر زر إصلاح بدل تكرار التنبيه
@@ -1699,9 +1782,11 @@ internal fun HostedRoomsPanel(
     var hostedAttTask by remember { mutableStateOf("") }
     var showHostedAttList by remember { mutableStateOf(false) }
     var showHostedMenu by remember { mutableStateOf(false) }
+    var hostedActionMsg by remember { mutableStateOf<HostedMsg?>(null) }
+    val hostedListState = rememberLazyListState()
 
     BackHandler(enabled = selectedRoom != null) {
-        selectedRoom = null
+        selectRoom(null)
         messages = emptyList()
     }
 
@@ -1897,6 +1982,12 @@ internal fun HostedRoomsPanel(
     }
 
     LaunchedEffect(url) { if (autoLoad) refreshRooms() }
+    LaunchedEffect(selectedRoomId) {
+        if (selectedRoomId != null) refreshMessages()
+    }
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) hostedListState.animateScrollToItem(messages.lastIndex)
+    }
     // v3.16: مسودة كل غرفة مستضافة محفوظة محليًا
     LaunchedEffect(selectedRoom?.id) {
         val rid = selectedRoom?.id
@@ -1918,7 +2009,8 @@ internal fun HostedRoomsPanel(
         }
     }
 
-    Column(modifier = Modifier.fillMaxWidth()) {
+    Column(modifier = if (conversationOnly) Modifier.fillMaxSize() else Modifier.fillMaxWidth()) {
+        if (!conversationOnly) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(modifier = Modifier.weight(1f)) {
                 Field("اسم غرفة مستضافة جديدة", roomName, { roomName = it })
@@ -1929,7 +2021,7 @@ internal fun HostedRoomsPanel(
                 onClick = {
                     runAsync({
                         val created = HostedClient.createRoom(url, token(), roomName.trim(), "")
-                        selectedRoom = created
+                        selectRoom(created)
                         "أُنشئت غرفة «${created.name}» على المستضاف ✅"
                     }, after = { roomName = ""; refreshRooms(); refreshMessages() })
                 }
@@ -1956,7 +2048,7 @@ internal fun HostedRoomsPanel(
             Card(
                 modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
                     .clickable {
-                        selectedRoom = room
+                        selectRoom(room)
                         refreshMessages()
                     },
                 colors = CardDefaults.cardColors(
@@ -1971,13 +2063,15 @@ internal fun HostedRoomsPanel(
                 }
             }
         }
+        }
         selectedRoom?.let { room ->
-            Gap(8)
             Row(verticalAlignment = Alignment.CenterVertically) {
+                IconActionButton("→", onClick = { selectRoom(null); messages = emptyList() })
+                HGap(8)
                 Column(modifier = Modifier.weight(1f)) {
                     Text("☁️ ${room.name}", fontWeight = FontWeight.Bold, fontSize = 17.sp, maxLines = 1)
                     Text(
-                        "غرفة مستضافة • ${messages.size} رسالة" +
+                        "غرفة مستضافة • ${room.memberBotIds.size} بوت عضو • ${messages.size} رسالة" +
                             if (bridgeBusy != null) " • 🤖 $bridgeBusy يكتب الآن…" else "",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.primary, maxLines = 1
@@ -2050,33 +2144,49 @@ internal fun HostedRoomsPanel(
                         else -> true
                     }
                 }
-            if (shownMsgs.isEmpty()) EmptyHint("لا رسائل بعد في هذه الغرفة المستضافة.")
-            if (shownMsgs.size > hostedVisible) {
-                OutlinedButton(
-                    onClick = { hostedVisible += 100 },
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("⬆️ عرض رسائل أقدم (${shownMsgs.size - hostedVisible} متبقية)") }
+            LazyColumn(state = hostedListState, modifier = Modifier.weight(1f).fillMaxWidth()) {
+            if (shownMsgs.isEmpty()) {
+                item { EmptyHint("لا رسائل بعد في هذه الغرفة المستضافة.") }
             }
-            shownMsgs.takeLast(hostedVisible).forEach { msg ->
+            if (shownMsgs.size > hostedVisible) {
+                item {
+                    OutlinedButton(
+                        onClick = { hostedVisible += 100 },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("⬆️ عرض رسائل أقدم (${shownMsgs.size - hostedVisible} متبقية)") }
+                }
+            }
+            itemsIndexed(shownMsgs.takeLast(hostedVisible), key = { _, it -> it.id }) { idx, msg ->
+                val shownHosted = shownMsgs.takeLast(hostedVisible)
+                if (idx == 0 || fmtDayKey(shownHosted[idx - 1].created) != fmtDayKey(msg.created)) {
+                    DateDivider(msg.created)
+                }
                 val mine = msg.fromBotId.isBlank()
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
-                    horizontalArrangement = if (mine) Arrangement.End else Arrangement.Start
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp, vertical = 2.dp),
+                    horizontalArrangement = if (mine) Arrangement.Start else Arrangement.End
                 ) {
                     Card(
                         colors = CardDefaults.cardColors(
                             containerColor = if (mine) MaterialTheme.colorScheme.primaryContainer
                             else MaterialTheme.colorScheme.secondaryContainer
                         ),
-                        modifier = Modifier.fillMaxWidth(0.9f)
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.widthIn(max = 320.dp).wrapContentWidth()
+                            .combinedClickable(onClick = {}, onLongClick = { hostedActionMsg = msg })
                     ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Text(
-                                msg.fromName +
-                                    if (msg.fromUsername.isNotBlank()) " @${msg.fromUsername}" else "",
-                                fontSize = 12.sp, fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.primary
-                            )
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            if (!mine) {
+                                Text(
+                                    msg.fromName +
+                                        if (msg.fromUsername.isNotBlank()) " @${msg.fromUsername}" else "",
+                                    fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
                             if (msg.replyTo.isNotBlank()) {
                                 val parent = messages.firstOrNull { it.id == msg.replyTo }
                                 if (parent != null) {
@@ -2087,75 +2197,69 @@ internal fun HostedRoomsPanel(
                                 }
                             }
                             if (msg.deleted) Text("🗑 حُذفت هذه الرسالة", fontSize = 13.sp)
-                            else Text(msg.text, fontSize = 14.sp)
+                            else Text(msg.text.trim(), fontSize = 15.sp)
                             // معاينة مرفقات الدراسة المرفقة بهذه الرسالة
                             Regex("\\[مرفق #([^\\] ]+)").findAll(msg.text)
                                 .map { it.groupValues[1] }
                                 .mapNotNull { id -> data.attachments.firstOrNull { it.id == id } }
                                 .forEach { att -> AttachmentPreview(att) }
-                            Row {
-                                Text(
-                                    fmtDate(msg.created) + if (msg.edited > 0) " • ✏️ عُدّلت" else "",
-                                    fontSize = 11.sp, modifier = Modifier.weight(1f)
-                                )
-                                TextButton(onClick = { hostedReplyTo = msg }) {
-                                    Text("رد", fontSize = 12.sp)
-                                }
-                                TextButton(onClick = {
-                                    runAsync({
-                                        HostedClient.pinMessage(url, token(), room.id, msg.id)
-                                        "ثُبتت الرسالة 📌"
-                                    }, after = { refreshMessages() })
-                                }) { Text("تثبيت", fontSize = 12.sp) }
-                                TextButton(onClick = { copyText(ctx, "message", msg.text) }) {
-                                    Text("نسخ", fontSize = 12.sp)
-                                }
-                                TextButton(onClick = { shareText(ctx, "رسالة ${room.name}", msg.text) }) {
-                                    Text("مشاركة", fontSize = 12.sp)
-                                }
-                                if (mine && !msg.deleted) {
-                                    TextButton(onClick = {
-                                        hostedEditing = msg; hostedEditText = msg.text
-                                    }) { Text("تعديل", fontSize = 12.sp) }
-                                    TextButton(onClick = {
-                                        runAsync({
-                                            HostedClient.deleteMessage(url, token(), room.id, msg.id)
-                                            "حُذفت الرسالة 🗑"
-                                        }, after = { refreshMessages() })
-                                    }) { Text("حذف", fontSize = 12.sp) }
-                                }
-                            }
-                            ReactionRow(
-                                reactions = msg.reactions,
-                                myReactions = hostedMyReactions
-                                    .filter { it.startsWith(msg.id + "|") }
-                                    .map { it.substringAfter('|') }.toSet(),
-                                onToggle = { emoji ->
-                                    val key = msg.id + "|" + emoji
-                                    val add = key !in hostedMyReactions
-                                    hostedMyReactions =
-                                        if (add) hostedMyReactions + key else hostedMyReactions - key
-                                    messages = messages.map {
-                                        if (it.id == msg.id) it.copy(
-                                            reactions = toggleReaction(it.reactions, emoji, add)
-                                        ) else it
-                                    }
-                                    scope.launch(Dispatchers.IO) {
-                                        try {
-                                            HostedClient.reactMessage(
-                                                url, token(), room.id, msg.id, emoji, !add
-                                            )
-                                        } catch (e: Exception) {
-                                            withContext(Dispatchers.Main) {
-                                                showNotice(diagnoseLinkError(e))
-                                                refreshMessages()
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                ReactionBadge(
+                                    reactions = msg.reactions,
+                                    myReactions = hostedMyReactions
+                                        .filter { it.startsWith(msg.id + "|") }
+                                        .map { it.substringAfter('|') }.toSet(),
+                                    onToggle = { emoji ->
+                                        val key = msg.id + "|" + emoji
+                                        val add = key !in hostedMyReactions
+                                        hostedMyReactions =
+                                            if (add) hostedMyReactions + key else hostedMyReactions - key
+                                        messages = messages.map {
+                                            if (it.id == msg.id) it.copy(
+                                                reactions = toggleReaction(it.reactions, emoji, add)
+                                            ) else it
+                                        }
+                                        scope.launch(Dispatchers.IO) {
+                                            try {
+                                                HostedClient.reactMessage(
+                                                    url, token(), room.id, msg.id, emoji, !add
+                                                )
+                                            } catch (e: Exception) {
+                                                withContext(Dispatchers.Main) {
+                                                    showNotice(diagnoseLinkError(e))
+                                                    refreshMessages()
+                                                }
                                             }
                                         }
                                     }
-                                }
-                            )
+                                )
+                                Text(
+                                    fmtTime(msg.created) + if (msg.edited > 0) " • ✏️" else "",
+                                    fontSize = 10.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    "⋯", fontSize = 15.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.clickable { hostedActionMsg = msg }
+                                        .padding(horizontal = 4.dp)
+                                )
+                            }
                         }
                     }
+                }
+            }
+            }
+            if (hostedListState.canScrollForward) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    IconActionButton("⬇", onClick = {
+                        scope.launch {
+                            if (messages.isNotEmpty()) hostedListState.animateScrollToItem(messages.lastIndex)
+                        }
+                    })
                 }
             }
             Gap(6)
@@ -2446,6 +2550,61 @@ internal fun HostedRoomsPanel(
             )
         }
 
+        hostedActionMsg?.let { msg ->
+            val room = selectedRoom
+            val mineMsg = msg.fromBotId.isBlank()
+            ActionsSheetDialog(
+                title = "رسالة ${msg.fromName}",
+                actions = buildList {
+                    REACTION_EMOJIS.forEach { emoji ->
+                        add(Triple(emoji, "تفاعل $emoji") {
+                            if (room != null) {
+                                val key = msg.id + "|" + emoji
+                                val add = key !in hostedMyReactions
+                                hostedMyReactions =
+                                    if (add) hostedMyReactions + key else hostedMyReactions - key
+                                messages = messages.map {
+                                    if (it.id == msg.id) it.copy(
+                                        reactions = toggleReaction(it.reactions, emoji, add)
+                                    ) else it
+                                }
+                                scope.launch(Dispatchers.IO) {
+                                    try {
+                                        HostedClient.reactMessage(url, token(), room.id, msg.id, emoji, !add)
+                                    } catch (e: Exception) {
+                                        withContext(Dispatchers.Main) {
+                                            showNotice(diagnoseLinkError(e)); refreshMessages()
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                    }
+                    add(Triple("↩️", "رد") { hostedReplyTo = msg })
+                    add(Triple("📌", "تثبيت") {
+                        if (room != null) runAsync({
+                            HostedClient.pinMessage(url, token(), room.id, msg.id)
+                            "ثُبتت الرسالة 📌"
+                        }, after = { refreshMessages() })
+                    })
+                    add(Triple("📋", "نسخ") { copyText(ctx, "message", msg.text) })
+                    add(Triple("📤", "مشاركة") {
+                        shareText(ctx, "رسالة ${room?.name ?: "مستضافة"}", msg.text)
+                    })
+                    if (mineMsg && !msg.deleted) {
+                        add(Triple("✏️", "تعديل") { hostedEditing = msg; hostedEditText = msg.text })
+                        add(Triple("🗑", "حذف") {
+                            if (room != null) runAsync({
+                                HostedClient.deleteMessage(url, token(), room.id, msg.id)
+                                "حُذفت الرسالة 🗑"
+                            }, after = { refreshMessages() })
+                        })
+                    }
+                },
+                onDismiss = { hostedActionMsg = null }
+            )
+        }
+        if (!conversationOnly) {
         Gap(14)
         SectionTitle("جسر النماذج 🤖☁️")
         Text(
@@ -2595,6 +2754,7 @@ internal fun HostedRoomsPanel(
                 modifier = Modifier.fillMaxWidth()
             ) { Text("⛔ إيقاف فوري للجسر والمحرك") }
         }
+        }
     }
 }
 
@@ -2609,6 +2769,7 @@ internal fun HostedScreen(
     var url by remember { mutableStateOf(data.settings.hostedUrl) }
     var adminToken by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    var hostedRoomId by remember { mutableStateOf<String?>(null) }
 
     fun token(): String = adminToken.ifBlank { SecureStore.secret(ctx, "hosted-admin") }
     fun runAsync(block: () -> String, after: () -> Unit = {}) {
@@ -2629,6 +2790,18 @@ internal fun HostedScreen(
                 after()
             }
         }
+    }
+    if (hostedRoomId != null && url.isNotBlank()) {
+        Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
+            HostedRoomsPanel(
+                data = data, update = update, url = url, token = { token() },
+                showNotice = showNotice, autoLoad = true,
+                selectedRoomId = hostedRoomId,
+                onSelectedRoomIdChange = { hostedRoomId = it },
+                conversationOnly = true
+            )
+        }
+        return
     }
     LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         item {
@@ -2676,7 +2849,12 @@ internal fun HostedScreen(
             if (url.isBlank()) {
                 EmptyHint("احفظ رابط المحرك والتوكن أعلاه أولًا، ثم ستُجلب الغرف هنا وفي تبويب الغرف.")
             } else {
-                HostedRoomsPanel(data = data, update = update, url = url, token = { token() }, showNotice = showNotice, autoLoad = true)
+                HostedRoomsPanel(
+                    data = data, update = update, url = url, token = { token() },
+                    showNotice = showNotice, autoLoad = true,
+                    selectedRoomId = hostedRoomId,
+                    onSelectedRoomIdChange = { hostedRoomId = it }
+                )
             }
             Gap(24)
         }

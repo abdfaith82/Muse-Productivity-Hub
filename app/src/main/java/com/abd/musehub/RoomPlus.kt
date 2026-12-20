@@ -54,6 +54,60 @@ import kotlinx.coroutines.withContext
 
 internal val REACTION_EMOJIS = listOf("👍", "❤️", "🔥", "😂", "🤔", "✅")
 
+/** ساعة الرسالة فقط (v3.17) — التاريخ في فاصل اليوم لا داخل كل فقاعة. */
+internal fun fmtTime(ts: Long): String =
+    if (ts <= 0L) "" else java.text.SimpleDateFormat("HH:mm", java.util.Locale.US)
+        .format(java.util.Date(ts))
+
+/** مفتاح اليوم لفواصل التاريخ بين الرسائل (v3.17). */
+internal fun fmtDayKey(ts: Long): String =
+    if (ts <= 0L) "" else java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+        .format(java.util.Date(ts))
+
+/** فاصل تاريخ صغير وسط المحادثة (v3.17). */
+@Composable
+internal fun DateDivider(ts: Long) {
+    Box(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+        Box(
+            modifier = Modifier.clip(RoundedCornerShape(12.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .padding(horizontal = 12.dp, vertical = 4.dp)
+        ) { Text(fmtDayKey(ts), fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+    }
+}
+
+/** شارة تفاعلات صغيرة ملتصقة بالفقاعة (v3.17): تظهر فقط إن وجد تفاعل،
+ *  واختيار تفاعل جديد من قائمة الضغط المطول لا من صف دائم. */
+@Composable
+internal fun ReactionBadge(
+    reactions: String,
+    myReactions: Set<String>,
+    onToggle: (String) -> Unit
+) {
+    val parsed = parseReactions(reactions)
+    if (parsed.isEmpty()) return
+    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+        parsed.forEach { (emoji, count) ->
+            val mine = emoji in myReactions
+            Box(
+                modifier = Modifier.clip(RoundedCornerShape(11.dp))
+                    .background(
+                        if (mine) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.surfaceVariant
+                    )
+                    .clickable { onToggle(emoji) }
+                    .padding(horizontal = 7.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    "$emoji $count", fontSize = 12.sp,
+                    color = if (mine) MaterialTheme.colorScheme.onPrimary
+                    else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
 /** يحوّل "👍:2,❤️:1" إلى قائمة أزواج مرتبة. */
 internal fun parseReactions(raw: String): List<Pair<String, Int>> =
     raw.split(',').mapNotNull { part ->
