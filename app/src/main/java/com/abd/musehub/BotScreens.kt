@@ -60,8 +60,11 @@ internal fun BotsScreen(
     showNotice: (String) -> Unit
 ) {
     val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
     var editing by remember { mutableStateOf<BotDef?>(null) }
     var creating by remember { mutableStateOf(false) }
+    var changedBot by remember { mutableStateOf<BotDef?>(null) }
+    var testingChanged by remember { mutableStateOf(false) }
     var shownToken by remember { mutableStateOf<Pair<String, String>?>(null) }
     var confirmDelete by remember { mutableStateOf<BotDef?>(null) }
 
@@ -84,12 +87,57 @@ internal fun BotsScreen(
         }
         if (apiKey.isNotBlank()) SecureStore.saveSecret(ctx, "botkey:${saved.id}", cleanApiKey(apiKey))
         if (webhookSecret.isNotBlank()) SecureStore.saveSecret(ctx, "webhook:${saved.id}", webhookSecret)
-        val bots = if (data.bots.any { it.id == saved.id }) {
+        val old = data.bots.firstOrNull { it.id == saved.id }
+        val bots = if (old != null) {
             data.bots.map { if (it.id == saved.id) saved else it }
         } else data.bots + saved
         update(data.copy(bots = bots).logEngine("حُفظ بوت @${saved.username} (${botKindAr(saved.kind)})."))
         editing = null
         creating = false
+        // v3.24: تغيير نموذج/دور/تعليمات يستحق اختبارًا ثابتًا فوريًا
+        if (old != null && saved.kind == "api" && (
+                old.model != saved.model || old.role != saved.role ||
+                    old.systemPrompt != saved.systemPrompt || old.provider != saved.provider ||
+                    old.baseUrl != saved.baseUrl
+                )) {
+            changedBot = saved
+        }
+    }
+
+    changedBot?.let { bot ->
+        AlertDialog(
+            onDismissRequest = { if (!testingChanged) changedBot = null },
+            title = { Text("🧪 تغيّر نموذج أو دور @${bot.username}") },
+            text = {
+                Text(
+                    "شغّل الاختبار الثابت الآن (جاهزية + عربية وتلخيص + مقاومة حقن) " +
+                        "لاكتشاف أي تراجع مبكرًا، أو لاحقًا من «المزيد ← جودة وتكلفة البوتات».",
+                    fontSize = 14.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = !testingChanged,
+                    onClick = {
+                        testingChanged = true
+                        scope.launch(Dispatchers.IO) {
+                            val (current, result) = runFixedBotTest(ctx, bot, data.settings)
+                            withContext(Dispatchers.Main) {
+                                update(current)
+                                testingChanged = false
+                                changedBot = null
+                                showNotice(result)
+                            }
+                        }
+                    }
+                ) { Text(if (testingChanged) "جارٍ الاختبار…" else "تشغيل الاختبار الآن") }
+            },
+            dismissButton = {
+                TextButton(enabled = !testingChanged, onClick = { changedBot = null }) {
+                    Text("لاحقًا")
+                }
+            }
+        )
     }
 
     LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
@@ -487,13 +535,25 @@ internal fun ChatRoomsScreen(
     goHosted: () -> Unit = {},
     go: (Screen) -> Unit = {},
     initialRoomId: String? = null,
-    consumeInitialRoom: () -> Unit = {}
+    consumeInitialRoom: () -> Unit = {},
+    initialHostedRoomId: String? = null,
+    consumeInitialHostedRoom: () -> Unit = {},
+    initialSearch: String = "",
+    consumeInitialSearch: () -> Unit = {}
 ) {
     var selectedRoomId by remember { mutableStateOf<String?>(initialRoomId) }
-    LaunchedEffect(initialRoomId) {
+    var pendingSearch by remember { mutableStateOf(initialSearch) }
+    LaunchedEffect(initialRoomId, initialSearch) {
         if (initialRoomId != null) {
             selectedRoomId = initialRoomId
-            consumeInitialRoom()
+            pendingSearch = initialSearch
+            consumeInitialRoom(); consumeInitialSearch()
+        }
+    }
+    LaunchedEffect(initialHostedRoomId, initialSearch) {
+        if (initialHostedRoomId != null) {
+            pendingSearch = initialSearch
+            consumeInitialSearch()
         }
     }
     var creating by remember { mutableStateOf(false) }
@@ -501,7 +561,13 @@ internal fun ChatRoomsScreen(
     var showArchived by remember { mutableStateOf(false) }
     var showLinkWizard by remember { mutableStateOf(false) }
     // v3.17: الغرفة المستضافة المفتوحة تُعرض شاشة محادثة مستقلة كاملة
-    var hostedRoomId by remember { mutableStateOf<String?>(null) }
+    var hostedRoomId by remember { mutableStateOf<String?>(initialHostedRoomId) }
+    LaunchedEffect(initialHostedRoomId) {
+        if (initialHostedRoomId != null) {
+            hostedRoomId = initialHostedRoomId
+            consumeInitialHostedRoom()
+        }
+    }
     val room = data.chatRoomById(selectedRoomId ?: "")
     BackHandler(enabled = room != null) { selectedRoomId = null }
     val hostedCtx = LocalContext.current
@@ -516,7 +582,8 @@ internal fun ChatRoomsScreen(
                 autoLoad = true,
                 selectedRoomId = hostedRoomId,
                 onSelectedRoomIdChange = { hostedRoomId = it },
-                conversationOnly = true
+                conversationOnly = true,
+                initialSearch = pendingSearch
             )
         }
         return
@@ -526,7 +593,8 @@ internal fun ChatRoomsScreen(
             data = data, room = room, update = update,
             openAccount = openAccount, showNotice = showNotice,
             go = go,
-            onBack = { selectedRoomId = null }
+            initialSearch = pendingSearch,
+            onBack = { selectedRoomId = null; pendingSearch = "" }
         )
         return
     }
@@ -801,13 +869,14 @@ private fun ChatRoomDetail(
     openAccount: (Account) -> Unit,
     showNotice: (String) -> Unit,
     go: (Screen) -> Unit = {},
+    initialSearch: String = "",
     onBack: () -> Unit
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     // v3.16: مسودة محفوظة لكل غرفة تُستعاد عند العودة
     var input by remember(room.id) { mutableStateOf(room.draft) }
-    var search by remember { mutableStateOf("") }
+    var search by remember(room.id, initialSearch) { mutableStateOf(initialSearch) }
     var searchFilter by remember { mutableStateOf("الكل") }
     var showTools by remember { mutableStateOf(false) }
     var showIntel by remember { mutableStateOf(false) }
@@ -825,7 +894,7 @@ private fun ChatRoomDetail(
     var pendingAtts by remember { mutableStateOf<List<RoomAttachment>>(emptyList()) }
     var attTask by remember { mutableStateOf("") }
     var showAttList by remember { mutableStateOf(false) }
-    var showSearch by remember { mutableStateOf(false) }
+    var showSearch by remember(room.id, initialSearch) { mutableStateOf(initialSearch.isNotBlank()) }
     var showRoomMenu by remember { mutableStateOf(false) }
     var actionMsg by remember { mutableStateOf<ChatMsg?>(null) }
     var translatedText by remember { mutableStateOf<String?>(null) }
@@ -1284,6 +1353,22 @@ private fun ChatRoomDetail(
                         })
                     }
                     add(Triple("↩️", "رد") { replyTo = msg })
+                    if (msg.fromBotId.isNotBlank() && msg.fromBotId != "system" && !msg.deleted) {
+                        add(Triple("👍", "تقييم الرد: جيد 👍") {
+                            val bot = data.botById(msg.fromBotId)
+                            update(data.rateBotMessage(
+                                bot, bot?.username ?: msg.fromName, room.id, room.name, msg.id, 1
+                            ))
+                            showNotice("سُجل تقييمك 👍 في لوحة جودة البوتات.")
+                        })
+                        add(Triple("👎", "تقييم الرد: ضعيف 👎") {
+                            val bot = data.botById(msg.fromBotId)
+                            update(data.rateBotMessage(
+                                bot, bot?.username ?: msg.fromName, room.id, room.name, msg.id, -1
+                            ))
+                            showNotice("سُجل تقييمك 👎 في لوحة جودة البوتات.")
+                        })
+                    }
                     add(Triple("📌", "تثبيت") {
                         update(data.copy(chatRooms = data.chatRooms.map {
                             if (it.id == room.id) it.copy(pinnedMessageId = msg.id) else it
@@ -1300,8 +1385,9 @@ private fun ChatRoomDetail(
                                 val out = try {
                                     ProviderClient.call(
                                         ctx, bot,
-                                        "أنت مترجم دقيق. ترجم النص التالي إلى العربية إن لم يكن عربيًا، وإلى الإنجليزية إن كان عربيًا. أعد الترجمة فقط دون شرح.",
-                                        msg.text.take(4000)
+                                        "أنت مترجم دقيق. ترجم النص التالي إلى العربية إن لم يكن عربيًا، وإلى الإنجليزية إن كان عربيًا. أعد الترجمة فقط دون شرح." +
+                                            injectionSecurityRule(data.settings),
+                                        wrapUntrusted("رسالة للترجمة", msg.text.take(4000), data.settings)
                                     ).text
                                 } catch (e: Exception) { "تعذرت الترجمة: ${e.message}" }
                                 withContext(Dispatchers.Main) { translatedText = out }
@@ -1524,7 +1610,8 @@ private fun ChatRoomDetail(
                 input = ""
                 sendAsAbd(attTask, attachments = atts)
             },
-            onCancel = { pendingAtts = emptyList() }
+            onCancel = { pendingAtts = emptyList() },
+            settings = data.settings
         )
     }
     if (showAttList) {
@@ -1838,7 +1925,8 @@ internal fun HostedRoomsPanel(
     autoLoad: Boolean = true,
     selectedRoomId: String? = null,
     onSelectedRoomIdChange: (String?) -> Unit = {},
-    conversationOnly: Boolean = false
+    conversationOnly: Boolean = false,
+    initialSearch: String = ""
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1850,6 +1938,14 @@ internal fun HostedRoomsPanel(
     fun selectRoom(room: HostedRoom?) {
         selectedCache = room
         onSelectedRoomIdChange(room?.id)
+        // v3.24: فتح الغرفة يعلّمها مقروءة ويحفظ اسمها محليًا
+        if (room != null) {
+            val cur = Store.load(ctx)
+            val pref = cur.hostedPref(room.id)
+            update(cur.withHostedPref(pref.copy(
+                roomName = room.name, lastReadAt = System.currentTimeMillis()
+            )))
+        }
     }
     var bridgeOn by remember { mutableStateOf(true) }
     val dataState = androidx.compose.runtime.rememberUpdatedState(data)
@@ -1869,9 +1965,12 @@ internal fun HostedRoomsPanel(
     var messagesLoaded by remember(selectedRoomId) { mutableStateOf(false) }
     var messagesError by remember(selectedRoomId) { mutableStateOf<String?>(null) }
     var pinnedId by remember(selectedRoomId) { mutableStateOf(initialCache.pinnedId) }
-    var hostedSearch by remember { mutableStateOf("") }
+    var hostedSearch by remember(selectedRoomId, initialSearch) { mutableStateOf(initialSearch) }
     var hostedFilter by remember { mutableStateOf("الكل") }
-    var showHostedSearch by remember { mutableStateOf(false) }
+    var showHostedSearch by remember(selectedRoomId, initialSearch) {
+        mutableStateOf(initialSearch.isNotBlank())
+    }
+    var showHostedArchived by remember { mutableStateOf(false) }
     var showHostedTools by remember { mutableStateOf(false) }
     var showHostedIntel by remember { mutableStateOf(false) }
     var showHostedWizard by remember { mutableStateOf(false) }
@@ -1908,8 +2007,17 @@ internal fun HostedRoomsPanel(
         scope.launch(Dispatchers.IO) {
             try {
                 val list = HostedClient.listRooms(url, token())
+                // v3.24: أسماء الغرف في التفضيلات المحلية دون مسح كتم/أرشفة/قراءة
+                val cur = Store.load(ctx)
+                val named = list.fold(cur) { acc, room ->
+                    val pref = acc.hostedPref(room.id)
+                    if (pref.roomName == room.name) acc
+                    else acc.withHostedPref(pref.copy(roomName = room.name))
+                }
+                if (named != cur) Store.save(ctx, named)
                 withContext(Dispatchers.Main) {
                     rooms = list; loading = false; loadError = null; loadedOnce = true
+                    if (named != cur) update(named)
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
@@ -2071,7 +2179,7 @@ internal fun HostedRoomsPanel(
     LaunchedEffect(selectedRoom?.id, url) {
         val room = selectedRoom ?: return@LaunchedEffect
         if (url.isBlank()) return@LaunchedEffect
-        var backoffMs = 2000L
+        var backoffMs = if (dataState.value.settings.lowDataMode) 10000L else 2000L
         while (true) {
             val conn = LiveRoomConnection(url, token(), room.id,
                 onEvent = { ev -> scope.launch(Dispatchers.Main) { applyLiveEvent(ev) } },
@@ -2080,14 +2188,15 @@ internal fun HostedRoomsPanel(
             // انتظر حتى ينقطع الاتصال أو تُغادر الغرفة (إلغاء التأثير يغلقه)
             try {
                 while (true) {
-                    delay(4000)
+                    delay(if (dataState.value.settings.lowDataMode) 10000 else 4000)
                     if (liveState == LiveState.LIVE) {
-                        backoffMs = 2000L
+                        backoffMs = if (dataState.value.settings.lowDataMode) 10000L else 2000L
                     } else {
-                        // لا اتصال حي: استطلاع احتياطي قصير حتى يعود
+                        // لا اتصال حي: استطلاع احتياطي حتى يعود (أبطأ في البيانات الخفيفة)
                         refreshMessages()
                         delay(backoffMs)
-                        backoffMs = minOf(backoffMs * 2, 30000L)
+                        backoffMs = minOf(backoffMs * 2,
+                            if (dataState.value.settings.lowDataMode) 60000L else 30000L)
                         break
                     }
                 }
@@ -2171,7 +2280,18 @@ internal fun HostedRoomsPanel(
         } else if (loadedOnce && rooms.isEmpty() && !loading) {
             EmptyHint("لا غرف مستضافة بعد. أنشئ أول غرفة من الحقل أعلاه.")
         }
-        rooms.forEach { room ->
+        // v3.24: غير مقروء وكتم وأرشفة وتثبيت للغرف المستضافة أيضًا
+        val archivedCount = rooms.count { data.hostedPref(it.id).archived }
+        if (archivedCount > 0) {
+            TextButton(onClick = { showHostedArchived = !showHostedArchived }) {
+                Text(if (showHostedArchived) "النشطة" else "المؤرشفة ($archivedCount)")
+            }
+        }
+        rooms.filter { data.hostedPref(it.id).archived == showHostedArchived }
+            .sortedByDescending { data.hostedPref(it.id).pinned }
+            .forEach { room ->
+            val pref = data.hostedPref(room.id)
+            val unread = hostedUnread(ctx, data, room.id)
             Card(
                 modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
                     .clickable {
@@ -2185,8 +2305,32 @@ internal fun HostedRoomsPanel(
                 )
             ) {
                 Column(modifier = Modifier.padding(12.dp)) {
-                    Text("☁️ ${room.name}", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Text(
+                        (if (pref.pinned) "📌 " else "☁️ ") + room.name +
+                            (if (pref.muted) "  🔇" else "") +
+                            (if (unread > 0) "  •  $unread غير مقروءة 🔴" else ""),
+                        fontWeight = FontWeight.Bold, fontSize = 16.sp
+                    )
                     Text("مستضافة على Cloudflare • اضغط لفتح المحادثة", fontSize = 13.sp)
+                    SmallButtons(
+                        (if (pref.pinned) "📌 إلغاء التثبيت" else "📌 تثبيت") to {
+                            update(data.withHostedPref(pref.copy(
+                                roomName = room.name, pinned = !pref.pinned)))
+                        },
+                        (if (pref.muted) "🔔 إلغاء الكتم" else "🔇 كتم") to {
+                            update(data.withHostedPref(pref.copy(
+                                roomName = room.name, muted = !pref.muted)))
+                        },
+                        (if (pref.archived) "📤 إخراج من الأرشيف" else "🗄 أرشفة") to {
+                            update(data.withHostedPref(pref.copy(
+                                roomName = room.name, archived = !pref.archived)))
+                        },
+                        "✅ قرأتها" to {
+                            update(data.withHostedPref(pref.copy(
+                                roomName = room.name,
+                                lastReadAt = System.currentTimeMillis())))
+                        }
+                    )
                 }
             }
         }
@@ -2699,8 +2843,11 @@ internal fun HostedRoomsPanel(
                             "\n[مرفق #${it.id} «${it.fileName}»]"
                         }
                         val outlinePart = saved.filter { it.outline.isNotBlank() }
-                            .joinToString("\n") { "فهرس/وصف «${it.fileName}»:\n" + it.outline.take(800) }
-                            .let { if (it.isBlank()) "" else "\n" + it.take(2000) }
+                            .joinToString("\n") {
+                                wrapUntrusted("فهرس ملف " + it.fileName, it.outline.take(700),
+                                    dataState.value.settings)
+                            }
+                            .let { if (it.isBlank()) "" else "\n" + it.take(2200) }
                         val budget = (7600 - hostedAttTask.length - markers.length - outlinePart.length)
                             .coerceAtLeast(0)
                         val bodyPart = if (budget > 200) {
@@ -2709,7 +2856,11 @@ internal fun HostedRoomsPanel(
                                 it.kind !in listOf("image", "video", "audio") &&
                                     it.extractedText.isNotBlank()
                             }.joinToString("\n") {
-                                "\nنص «${it.fileName}» (بدايته):\n" + it.extractedText.take(per)
+                                "\n" + wrapUntrusted(
+                                    "محتوى ملف " + it.fileName,
+                                    it.extractedText.take((per - 220).coerceAtLeast(100)),
+                                    dataState.value.settings
+                                )
                             }
                         } else ""
                         val text = (hostedAttTask.trim() + markers + outlinePart + bodyPart).take(7900)
@@ -2720,7 +2871,8 @@ internal fun HostedRoomsPanel(
                         )
                     }
                 },
-                onCancel = { pendingHostedAtts = emptyList() }
+                onCancel = { pendingHostedAtts = emptyList() },
+                settings = data.settings
             )
         }
         if (showHostedAttList) {
@@ -2798,6 +2950,30 @@ internal fun HostedRoomsPanel(
                         })
                     }
                     add(Triple("↩️", "رد") { hostedReplyTo = msg })
+                    if (msg.fromBotId.isNotBlank() && !msg.deleted) {
+                        add(Triple("👍", "تقييم الرد: جيد 👍") {
+                            val bot = data.bots.firstOrNull {
+                                it.username == msg.fromUsername || it.name == msg.fromName
+                            }
+                            update(data.rateBotMessage(
+                                bot, msg.fromUsername.ifBlank { msg.fromName },
+                                "hosted:" + (room?.id ?: ""), room?.name ?: "غرفة مستضافة",
+                                msg.id, 1
+                            ))
+                            showNotice("سُجل تقييمك 👍 في لوحة جودة البوتات.")
+                        })
+                        add(Triple("👎", "تقييم الرد: ضعيف 👎") {
+                            val bot = data.bots.firstOrNull {
+                                it.username == msg.fromUsername || it.name == msg.fromName
+                            }
+                            update(data.rateBotMessage(
+                                bot, msg.fromUsername.ifBlank { msg.fromName },
+                                "hosted:" + (room?.id ?: ""), room?.name ?: "غرفة مستضافة",
+                                msg.id, -1
+                            ))
+                            showNotice("سُجل تقييمك 👎 في لوحة جودة البوتات.")
+                        })
+                    }
                     add(Triple("📌", "تثبيت") {
                         if (room != null) runAsync({
                             HostedClient.pinMessage(url, token(), room.id, msg.id)
@@ -2815,8 +2991,9 @@ internal fun HostedRoomsPanel(
                                 val out = try {
                                     ProviderClient.call(
                                         ctx, bot,
-                                        "أنت مترجم دقيق. ترجم النص التالي إلى العربية إن لم يكن عربيًا، وإلى الإنجليزية إن كان عربيًا. أعد الترجمة فقط دون شرح.",
-                                        msg.text.take(4000)
+                                        "أنت مترجم دقيق. ترجم النص التالي إلى العربية إن لم يكن عربيًا، وإلى الإنجليزية إن كان عربيًا. أعد الترجمة فقط دون شرح." +
+                                            injectionSecurityRule(data.settings),
+                                        wrapUntrusted("رسالة للترجمة", msg.text.take(4000), data.settings)
                                     ).text
                                 } catch (e: Exception) { "تعذرت الترجمة: ${e.message}" }
                                 withContext(Dispatchers.Main) { hostedTranslatedText = out }
@@ -3046,7 +3223,8 @@ internal fun HostedScreen(
                 showNotice = showNotice, autoLoad = true,
                 selectedRoomId = hostedRoomId,
                 onSelectedRoomIdChange = { hostedRoomId = it },
-                conversationOnly = true
+                conversationOnly = true,
+                initialSearch = pendingSearch
             )
         }
         return
@@ -3085,6 +3263,11 @@ internal fun HostedScreen(
             )
             if (busy) Text("جارٍ الاتصال…", fontSize = 13.sp)
             Gap(10)
+            // v3.24: عدّاد استهلاك محسوب داخل محرك عبد (لا عدّاد Cloudflare الرسمي)
+            if (url.isNotBlank()) {
+                EngineUsageCard(url = url.trim(), token = { token() })
+                Gap(10)
+            }
             if (url.isBlank()) {
                 SectionTitle("بوتات مستضافة بتوكن آمن 🔑")
                 EmptyHint("احفظ رابط المحرك وتوكن الإدارة أعلاه أولًا، ثم أنشئ بوتات بتوكن يظهر مرة واحدة بأسلوب BotFather.")

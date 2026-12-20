@@ -126,11 +126,13 @@ internal object BridgeEngine {
             cycle++
             // v3.23: مجدول وتذكيرات في الخلفية، خفيف وبلا شبكة إلا عند استحقاق
             try { Scheduler.tick(ctx) } catch (e: Exception) { }
-            if (cycle % 4 == 0) {
+            // v3.24: وضع البيانات الخفيفة يبطئ الاستطلاع الخلفي (15 ث بدل 4)
+            val lowData = try { Store.load(ctx).settings.lowDataMode } catch (e: Exception) { false }
+            if (cycle % (if (lowData) 15 else 4) == 0) {
                 try { watchNewMessages(ctx) } catch (e: Exception) { }
                 try { dailyJobs(ctx) } catch (e: Exception) { }
             }
-            delay(4000)
+            delay(if (lowData) 15000 else 4000)
         }
     }
 
@@ -144,7 +146,15 @@ internal object BridgeEngine {
         val prefs = ctx.getSharedPreferences("hub-bg", Context.MODE_PRIVATE)
         val seeded = prefs.getBoolean("seeded", false)
         val editor = prefs.edit()
-        for (room in HostedClient.listRooms(url, admin)) {
+        val roomsNow = HostedClient.listRooms(url, admin)
+        // v3.24: أسماء الغرف في التفضيلات المحلية للبحث وصندوق الوارد
+        val named = roomsNow.fold(data) { acc, room ->
+            val pref = acc.hostedPref(room.id)
+            if (pref.roomName == room.name) acc
+            else acc.withHostedPref(pref.copy(roomName = room.name))
+        }
+        if (named != data) Store.save(ctx, named)
+        for (room in roomsNow) {
             // v3.20: آخر 20 فقط بدل 500 كل دورة (بيانات هاتف)، وتحديث الكاش المحلي
             val page = HostedClient.messagesPage(url, admin, room.id, limit = 20)
             val msgs = page.messages
@@ -157,7 +167,9 @@ internal object BridgeEngine {
             val last = msgs.lastOrNull() ?: continue
             val key = "last:" + room.id
             val prev = prefs.getString(key, "") ?: ""
-            if (seeded && prev.isNotBlank() && prev != last.id && last.fromBotId.isNotBlank()) {
+            val pref = named.hostedPref(room.id)
+            if (seeded && prev.isNotBlank() && prev != last.id && last.fromBotId.isNotBlank() &&
+                !pref.muted && !pref.archived) {
                 notifyUser(ctx, "☁️ ${room.name} — ${last.fromName}", last.text.trim().take(160))
             }
             editor.putString(key, last.id)
@@ -245,7 +257,12 @@ internal object BridgeEngine {
                             }
                         }
                         busy = localBot.name
-                        var transcript = roomMsgs.takeLast((hb?.listenContextSize ?: 20).coerceIn(1, 100)).joinToString("\n\n")
+                        // v3.24: رسائل غير عبد في الغرفة بيانات غير موثوقة لا أوامر
+                        var transcript = roomMsgs.takeLast((hb?.listenContextSize ?: 20).coerceIn(1, 100))
+                            .joinToString("\n\n") { line ->
+                                if (line.startsWith("عبد:")) line
+                                else wrapUntrusted("رسالة غرفة مستضافة", line, cur.settings)
+                            }
                         // مرفقات دراسة (v3.11، متعددة ووسائط v3.12):
                         // الحزمة الكاملة من هاتف عبد، لا من الخادم
                         val attIds = Regex("\\[مرفق #([^\\] ]+)").findAll(u.text)
@@ -257,7 +274,7 @@ internal object BridgeEngine {
                         if (atts.isNotEmpty()) {
                             val perCap = (ATTACH_PACKET_CAP / atts.size).coerceAtLeast(3000)
                             transcript += "\n\n" + atts.joinToString("\n\n") {
-                                attachmentPacket(it, perCap)
+                                attachmentPacket(it, perCap, cur.settings)
                             }
                             if (localBot.kind == "api") {
                                 val parts = atts.flatMap { AttachmentStore.mediaParts(ctx, it) }
@@ -285,23 +302,52 @@ internal object BridgeEngine {
                         }) + "\nأنت بوت @${link.username} في غرفة مستضافة. رد باسمك على آخر رسالة، وإذا احتجت عضوًا آخر فاذكره بمنشن @username ليتابع. رد بالعربية ما لم يُطلب غير ذلك." +
                             memoryContext(cur, "hosted:" + u.roomId) +
                             summaryContext(cur, "hosted:" + u.roomId) +
+                            "\n" + injectionSecurityRule(cur.settings) +
                             "\nقاعدة المرفقات (v3.14): إذا طلب عبد وصف ملف أو فيديو أو صورة أو صوت، صِف فعليًا أولًا مما وصلك (إطارات/صوت/تحليل محلي من التطبيق/خلاصة زميل) ولا تكتفِ بخطة دراسة إلا إن طلب خطة. وإن لم تصلك الوسائط فلا تعتذر: أجب من التحليل المحلي وخلاصة من رأى/سمع."
-                        val reply = when (localBot.kind) {
+                        val hostedRoomName = cur.hostedPref(u.roomId).roomName
+                            .ifBlank { "غرفة مستضافة" }
+                        val replyObj = try {
+                            when (localBot.kind) {
                                 "webhook" -> WebhookClient.call(
                                     ctx, localBot,
-                                    ChatRoomDef(id = u.roomId, chatId = 0, name = "غرفة مستضافة"),
+                                    ChatRoomDef(id = u.roomId, chatId = 0, name = hostedRoomName),
                                     ChatMsg(id = u.updateId.toString(), roomId = u.roomId, fromName = u.fromName, text = u.text),
                                     transcript
-                                ).text
-                                "local" -> localBotReply(
+                                )
+                                "local" -> ProviderReply(localBotReply(
                                     localBot,
                                     ChatMsg(id = u.updateId.toString(), roomId = u.roomId, fromName = u.fromName, text = u.text),
-                                    cur, ChatRoomDef(id = u.roomId, chatId = 0, name = "غرفة مستضافة")
-                                )
-                                else -> ProviderClient.call(ctx, localBot, system, transcript, media = bridgeMedia).text
+                                    cur, ChatRoomDef(id = u.roomId, chatId = 0, name = hostedRoomName)
+                                ), 0, 5L)
+                                else -> ProviderClient.call(ctx, localBot, system, transcript, media = bridgeMedia)
                             }
+                        } catch (e: Exception) {
+                            // v3.24: تسجيل جودة فشل الجسر محليًا بلا أسرار
+                            val curQ = Store.load(ctx)
+                            Store.save(ctx, curQ.recordQuality(BotQualityEvent(
+                                id = newId(), botId = localBot.id, botName = localBot.name,
+                                username = link.username,
+                                model = localBot.model.ifBlank { localBot.kind },
+                                roomKey = "hosted:" + u.roomId, roomName = hostedRoomName,
+                                kind = "reply", success = false,
+                                error = (e.message ?: "خطأ غير معروف").take(300),
+                                createdAt = nowMs()
+                            )))
+                            throw e
+                        }
+                        val reply = replyObj.text
                         if (EngineControl.generation == generation && running) {
                             HostedClient.botSend(url, botToken, u.roomId, reply)
+                            val curQ = Store.load(ctx)
+                            Store.save(ctx, curQ.recordQuality(BotQualityEvent(
+                                id = newId(), botId = localBot.id, botName = localBot.name,
+                                username = link.username,
+                                model = localBot.model.ifBlank { localBot.kind },
+                                roomKey = "hosted:" + u.roomId, roomName = hostedRoomName,
+                                kind = "reply", latencyMs = replyObj.latencyMs,
+                                tokens = replyObj.tokens, success = true,
+                                createdAt = nowMs()
+                            )))
                             if (localBot.reactionsEnabled) {
                                 try { HostedClient.botSetReaction(url, botToken, u.roomId, u.messageId, "✅") }
                                 catch (e: Exception) { }

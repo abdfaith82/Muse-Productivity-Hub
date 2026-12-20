@@ -39,6 +39,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import android.app.Activity
 import android.view.WindowManager
 import androidx.compose.ui.Alignment
@@ -103,8 +105,10 @@ internal fun ChipRow(options: List<String>, selected: String, onSelect: (String)
             val isSel = opt == selected
             Box(
                 modifier = Modifier
+                    .heightIn(min = if (AccessibilityPrefs.largeTouchTargets) 48.dp else 36.dp)
                     .clip(RoundedCornerShape(16.dp))
                     .background(if (isSel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant)
+                    .semantics { contentDescription = opt }
                     .clickable { onSelect(opt) }
                     .padding(horizontal = 12.dp, vertical = 7.dp)
             ) {
@@ -180,7 +184,11 @@ internal fun SmallButtons(vararg buttons: Pair<String, () -> Unit>) {
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         buttons.forEach { (label, action) ->
-            OutlinedButton(onClick = action) { Text(label, fontSize = 13.sp) }
+            OutlinedButton(
+                onClick = action,
+                modifier = Modifier.heightIn(min = if (AccessibilityPrefs.largeTouchTargets) 48.dp else 40.dp)
+                    .semantics { contentDescription = label }
+            ) { Text(label, fontSize = 13.sp) }
         }
     }
 }
@@ -218,9 +226,17 @@ internal fun IconActionButton(
     danger: Boolean = false,
     sizeDp: Int = 44
 ) {
+    val effectiveSize = if (AccessibilityPrefs.largeTouchTargets) maxOf(sizeDp, 48) else sizeDp
+    val label = when (icon) {
+        "☰" -> "القائمة الجانبية"; "⋮" -> "قائمة الغرفة"; "→" -> "رجوع"
+        "✖" -> "إغلاق"; "⬇" -> "النزول لآخر رسالة"; "🧰" -> "أدوات الغرفة"
+        "📎" -> "إرفاق ملف"; "🎙" -> "تسجيل صوتي"; "⏹" -> "إيقاف التسجيل"
+        else -> icon
+    }
     Box(
-        modifier = Modifier.size(sizeDp.dp).clip(CircleShape)
+        modifier = Modifier.size(effectiveSize.dp).clip(CircleShape)
             .background(MaterialTheme.colorScheme.surfaceVariant)
+            .semantics { contentDescription = label }
             .clickable { onClick() },
         contentAlignment = Alignment.Center
     ) {
@@ -249,6 +265,8 @@ internal fun ActionsSheetDialog(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
+                            .heightIn(min = if (AccessibilityPrefs.largeTouchTargets) 52.dp else 44.dp)
+                            .semantics { contentDescription = label }
                             .clickable { onDismiss(); action() }
                             .padding(horizontal = 10.dp, vertical = 13.dp)
                     ) {

@@ -73,7 +73,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.LayoutDirection
@@ -86,7 +88,7 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.launch
 
-internal enum class Screen { DASHBOARD, BOT, ACCOUNTS, TASKS, ROOMS, MORE, RELAY, TELEGRAM, TEMPLATES, RESULTS, MEDIA, SETTINGS, BROWSER, CHATROOMS, BOTS, ENGINE, HOSTED, TGBRIDGE, BOTFATHER, READYTEMPLATES, READINESS, MEMORY, SCHEDULE }
+internal enum class Screen { DASHBOARD, BOT, ACCOUNTS, TASKS, ROOMS, MORE, RELAY, TELEGRAM, TEMPLATES, RESULTS, MEDIA, SETTINGS, BROWSER, CHATROOMS, BOTS, ENGINE, HOSTED, TGBRIDGE, BOTFATHER, READYTEMPLATES, READINESS, MEMORY, SCHEDULE, SEARCH, INBOX, QUALITY }
 
 internal fun multiProfileSupported(): Boolean = try {
     WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
@@ -173,6 +175,8 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
     var showImportProxies by remember { mutableStateOf(false) }
     var showAddAccount by remember { mutableStateOf(false) }
     var pendingChatRoomId by remember { mutableStateOf<String?>(null) }
+    var pendingHostedRoomId by remember { mutableStateOf<String?>(null) }
+    var pendingRoomSearch by remember { mutableStateOf("") }
     // v3.17: إعادة تشغيل خدمة الخلفية إن كانت مفعلة
     androidx.compose.runtime.LaunchedEffect(Unit) {
         if (data.settings.backgroundEnabled) {
@@ -190,7 +194,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
         Screen.BROWSER -> Screen.ACCOUNTS
         Screen.ENGINE, Screen.HOSTED, Screen.TGBRIDGE, Screen.BOT, Screen.ROOMS, Screen.RELAY,
         Screen.TELEGRAM, Screen.TASKS, Screen.TEMPLATES, Screen.RESULTS,
-        Screen.MEDIA, Screen.SETTINGS, Screen.BOTS, Screen.READYTEMPLATES, Screen.READINESS, Screen.MEMORY, Screen.SCHEDULE -> Screen.BOTFATHER
+        Screen.MEDIA, Screen.SETTINGS, Screen.BOTS, Screen.READYTEMPLATES, Screen.READINESS, Screen.MEMORY, Screen.SCHEDULE, Screen.SEARCH, Screen.INBOX, Screen.QUALITY -> Screen.BOTFATHER
         Screen.BOTFATHER -> Screen.DASHBOARD
         else -> Screen.DASHBOARD
     }
@@ -286,20 +290,49 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
         navigate(Screen.BROWSER)
     }
 
+    AccessibilityPrefs.apply(data.settings)
+    val baseDensity = LocalDensity.current
+    val effectiveDensity = if (data.settings.largeText) {
+        Density(baseDensity.density, baseDensity.fontScale * 1.18f)
+    } else baseDensity
     MaterialTheme(
-        colorScheme = if (dark) darkColorScheme(
-            primary = Color(0xFF4FD1B5), onPrimary = Color(0xFF00332A),
-            primaryContainer = Color(0xFF14532D), secondaryContainer = Color(0xFF2A2F3A),
-            surfaceVariant = Color(0xFF232833), background = Color(0xFF10131A),
-            surface = Color(0xFF171B24)
-        ) else lightColorScheme(
-            primary = Color(0xFF0E7C66), onPrimary = Color.White,
-            primaryContainer = Color(0xFFD9F2E8), secondaryContainer = Color(0xFFE8ECF5),
-            surfaceVariant = Color(0xFFF0F2F7), background = Color(0xFFF8F9FC),
-            surface = Color.White
-        )
+        colorScheme = when {
+            dark && data.settings.highContrast -> darkColorScheme(
+                primary = Color(0xFF7CFFDE), onPrimary = Color.Black,
+                primaryContainer = Color(0xFF005C46), onPrimaryContainer = Color.White,
+                secondaryContainer = Color(0xFF263238), onSecondaryContainer = Color.White,
+                surfaceVariant = Color(0xFF1C1C1C), onSurfaceVariant = Color.White,
+                background = Color.Black, onBackground = Color.White,
+                surface = Color(0xFF0A0A0A), onSurface = Color.White,
+                error = Color(0xFFFFB4AB), onError = Color.Black
+            )
+            dark -> darkColorScheme(
+                primary = Color(0xFF4FD1B5), onPrimary = Color(0xFF00332A),
+                primaryContainer = Color(0xFF14532D), secondaryContainer = Color(0xFF2A2F3A),
+                surfaceVariant = Color(0xFF232833), background = Color(0xFF10131A),
+                surface = Color(0xFF171B24)
+            )
+            data.settings.highContrast -> lightColorScheme(
+                primary = Color(0xFF004D3B), onPrimary = Color.White,
+                primaryContainer = Color(0xFFB9F2DF), onPrimaryContainer = Color.Black,
+                secondaryContainer = Color(0xFFDDE3F0), onSecondaryContainer = Color.Black,
+                surfaceVariant = Color(0xFFE2E2E2), onSurfaceVariant = Color.Black,
+                background = Color.White, onBackground = Color.Black,
+                surface = Color.White, onSurface = Color.Black,
+                error = Color(0xFF8C0000), onError = Color.White
+            )
+            else -> lightColorScheme(
+                primary = Color(0xFF0E7C66), onPrimary = Color.White,
+                primaryContainer = Color(0xFFD9F2E8), secondaryContainer = Color(0xFFE8ECF5),
+                surfaceVariant = Color(0xFFF0F2F7), background = Color(0xFFF8F9FC),
+                surface = Color.White
+            )
+        }
     ) {
-        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+        CompositionLocalProvider(
+            LocalLayoutDirection provides LayoutDirection.Rtl,
+            LocalDensity provides effectiveDensity
+        ) {
             Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                 BackHandler(enabled = unlocked) { handleBack() }
                 if (!unlocked) {
@@ -383,7 +416,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                 items.forEach { (s, icon, label) ->
                                     NavigationBarItem(
                                         selected = screen == s ||
-                                            (s == Screen.MORE && screen in listOf(Screen.BOT, Screen.ROOMS, Screen.TASKS, Screen.RELAY, Screen.TELEGRAM, Screen.TEMPLATES, Screen.RESULTS, Screen.MEDIA, Screen.SETTINGS, Screen.ENGINE, Screen.HOSTED, Screen.TGBRIDGE, Screen.BOTS, Screen.READYTEMPLATES, Screen.READINESS, Screen.MEMORY, Screen.SCHEDULE)),
+                                            (s == Screen.MORE && screen in listOf(Screen.BOT, Screen.ROOMS, Screen.TASKS, Screen.RELAY, Screen.TELEGRAM, Screen.TEMPLATES, Screen.RESULTS, Screen.MEDIA, Screen.SETTINGS, Screen.ENGINE, Screen.HOSTED, Screen.TGBRIDGE, Screen.BOTS, Screen.READYTEMPLATES, Screen.READINESS, Screen.MEMORY, Screen.SCHEDULE, Screen.SEARCH, Screen.INBOX, Screen.QUALITY)),
                                         onClick = { navigate(s) },
                                         icon = { Text(icon, fontSize = 19.sp) },
                                         label = { Text(label, fontSize = 12.sp) }
@@ -410,7 +443,11 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                     goHosted = { navigate(Screen.HOSTED) },
                                     go = { navigate(it) },
                                     initialRoomId = pendingChatRoomId,
-                                    consumeInitialRoom = { pendingChatRoomId = null }
+                                    consumeInitialRoom = { pendingChatRoomId = null },
+                                    initialHostedRoomId = pendingHostedRoomId,
+                                    consumeInitialHostedRoom = { pendingHostedRoomId = null },
+                                    initialSearch = pendingRoomSearch,
+                                    consumeInitialSearch = { pendingRoomSearch = "" }
                                 )
                                 Screen.BOTFATHER -> AbdBotFatherScreen(
                                     data = data,
@@ -433,6 +470,36 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                     showNotice = { notice = it }
                                 )
                                 Screen.SCHEDULE -> ScheduleScreen(
+                                    data = data,
+                                    update = { update(it) },
+                                    showNotice = { notice = it }
+                                )
+                                Screen.SEARCH -> HybridSearchScreen(
+                                    data = data,
+                                    openLocalRoom = { id, q ->
+                                        pendingChatRoomId = id; pendingRoomSearch = q
+                                        navigate(Screen.CHATROOMS)
+                                    },
+                                    openHostedRoom = { id, q ->
+                                        pendingHostedRoomId = id; pendingRoomSearch = q
+                                        navigate(Screen.CHATROOMS)
+                                    },
+                                    go = { navigate(it) }
+                                )
+                                Screen.INBOX -> UnifiedInboxScreen(
+                                    data = data,
+                                    update = { update(it) },
+                                    openLocalRoom = { id, q ->
+                                        pendingChatRoomId = id; pendingRoomSearch = q
+                                        navigate(Screen.CHATROOMS)
+                                    },
+                                    openHostedRoom = { id, q ->
+                                        pendingHostedRoomId = id; pendingRoomSearch = q
+                                        navigate(Screen.CHATROOMS)
+                                    },
+                                    go = { navigate(it) }
+                                )
+                                Screen.QUALITY -> BotQualityScreen(
                                     data = data,
                                     update = { update(it) },
                                     showNotice = { notice = it }
@@ -597,6 +664,9 @@ private fun MoreScreen(go: (Screen) -> Unit) {
             Screen.READINESS to ("جاهزية المنظومة ✅" to "فحص فعلي للحسابات والمفاتيح والنماذج والمحرك والجسر والميكروفون، مع زر إصلاح لكل نقص"),
             Screen.MEMORY to ("ماذا يتذكر عني؟ 🧠" to "حقائق وتفضيلات وقرارات وقواعد وافقت عليها، تصل بوتات API مختصرة بحسب الغرفة"),
             Screen.SCHEDULE to ("الجدولة والموافقات 🕐" to "رسائل ومهام فريق مجدولة وقوالب سير عمل، ونقطة موافقة قبل أي إرسال"),
+            Screen.INBOX to ("صندوق الوارد الموحد 📥" to "ما يحتاجك الآن: موافقات وأسئلة ومهام وأخطاء وغير مقروء مرتبًا بالأهمية"),
+            Screen.SEARCH to ("بحث هجين 🔎" to "بحث بالكلمات والمعنى التقريبي في الرسائل والملفات والذاكرة، محليًا في هاتفك"),
+            Screen.QUALITY to ("جودة وتكلفة البوتات 📊" to "زمن وتكلفة تقديرية وأخطاء وتقييمك واختبار ثابت لكل بوت ونموذج"),
             Screen.BOTS to ("بوتات النماذج" to "ضبط مزودي النماذج ومفاتيح API وWebhook لكل بوت"),
             Screen.ENGINE to ("لوحة محرك البوتات" to "حماية حلقات، Bot API محلي، سجل المحرك وإيقاف الكل"),
             Screen.HOSTED to ("المحرك المستضاف" to "نفس المحرك على Cloudflare: غرف لا تنام وBot API عبر الإنترنت"),
@@ -639,7 +709,7 @@ private fun DashboardScreen(data: AppData, update: (AppData) -> Unit, go: (Scree
     LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         item {
             Text("منظومة الإنتاجية", fontSize = 26.sp, fontWeight = FontWeight.Bold)
-            Text("Muse Productivity Hub v3.23 — ذاكرة وملخصات واستخراج وجدولة بموافقة، والإرسال داخل حسابات Muse بيدك دائمًا", fontSize = 14.sp)
+            Text("Muse Productivity Hub v3.24 — بحث هجين وصندوق وارد وجودة بوتات وحماية حقن ونسخ مشفر وعدّاد محرك، والإرسال داخل حسابات Muse بيدك دائمًا", fontSize = 14.sp)
             Gap(12)
             Row(modifier = Modifier.fillMaxWidth()) {
                 StatCard("حسابات", data.accounts.size.toString(), Modifier.weight(1f))
@@ -711,6 +781,14 @@ private fun DashboardScreen(data: AppData, update: (AppData) -> Unit, go: (Scree
                     Text("🕐 الجدولة" + if (data.pendingApprovals.isNotEmpty()) " (⏳${data.pendingApprovals.size})" else "")
                 }
             }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { go(Screen.INBOX) }, modifier = Modifier.weight(1f)) { Text("📥 صندوق الوارد") }
+                OutlinedButton(onClick = { go(Screen.SEARCH) }, modifier = Modifier.weight(1f)) { Text("🔎 بحث هجين") }
+            }
+            OutlinedButton(
+                onClick = { go(Screen.QUALITY) },
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+            ) { Text("📊 جودة وتكلفة البوتات — قياس واختبار ثابت") }
             OutlinedButton(
                 onClick = { go(Screen.READYTEMPLATES) },
                 modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)

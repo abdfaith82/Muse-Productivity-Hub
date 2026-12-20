@@ -169,7 +169,14 @@ internal data class Settings(
     val dndStartHour: Int = 23,
     val dndEndHour: Int = 7,
     val autoBackupEnabled: Boolean = true,
-    val dailySummaryEnabled: Boolean = true
+    val dailySummaryEnabled: Boolean = true,
+    // v3.24: حماية حقن الأوامر + إمكانية وصول + وضع بيانات خفيفة
+    val injectionGuardEnabled: Boolean = true,
+    val injectionSensitivity: String = "متوسطة", // منخفضة/متوسطة/عالية
+    val lowDataMode: Boolean = false,
+    val highContrast: Boolean = false,
+    val largeTouchTargets: Boolean = true,
+    val largeText: Boolean = false
 )
 
 internal data class AppData(
@@ -202,7 +209,11 @@ internal data class AppData(
     val memoryFacts: List<MemoryFact> = emptyList(),
     val roomSummaries: List<RoomSummary> = emptyList(),
     val scheduledJobs: List<ScheduledJob> = emptyList(),
-    val pendingApprovals: List<PendingApproval> = emptyList()
+    val pendingApprovals: List<PendingApproval> = emptyList(),
+    // v3.24: جودة البوتات + تفضيلات الغرف المستضافة + حالة صندوق الوارد
+    val botQuality: List<BotQualityEvent> = emptyList(),
+    val hostedRoomPrefs: List<HostedRoomPref> = emptyList(),
+    val inboxStates: List<InboxState> = emptyList()
 )
 
 /** مرفق غرفة لدراسة الفريق (v3.11): الأصل في filesDir، والنص المستخرج محلي. */
@@ -413,6 +424,42 @@ internal data class PendingApproval(
     val roomKey: String = "",
     val roomName: String = "",
     val createdAt: Long = System.currentTimeMillis()
+)
+
+/** حدث جودة بوت (v3.24): سجل محلي بلا أسرار ولا نص رد كامل. */
+internal data class BotQualityEvent(
+    val id: String,
+    val botId: String = "",
+    val botName: String = "",
+    val username: String = "",
+    val model: String = "",
+    val roomKey: String = "",
+    val roomName: String = "",
+    val messageId: String = "",
+    val kind: String = "reply", // reply/test/rating
+    val latencyMs: Long = 0L,
+    val tokens: Int = 0,
+    val success: Boolean = true,
+    val error: String = "",
+    val rating: Int = 0, // 1 = 👍، -1 = 👎، 0 = بلا تقييم
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+/** تفضيلات غرفة مستضافة محلية (v3.24): غير مقروء وكتم وأرشفة وتثبيت. */
+internal data class HostedRoomPref(
+    val roomId: String,
+    val roomName: String = "",
+    val muted: Boolean = false,
+    val archived: Boolean = false,
+    val pinned: Boolean = false,
+    val lastReadAt: Long = 0L
+)
+
+/** إخفاء/تأجيل بند صندوق وارد موحد (v3.24). */
+internal data class InboxState(
+    val itemId: String,
+    val dismissedAt: Long = 0L,
+    val snoozedUntil: Long = 0L
 )
 
 internal data class BotUpdate(
@@ -927,6 +974,36 @@ internal object Store {
                 })
             }
         })
+        o.put("botQuality", JSONArray().apply {
+            d.botQuality.takeLast(2000).forEach { q ->
+                put(JSONObject().apply {
+                    put("id", q.id); put("botId", q.botId); put("botName", q.botName)
+                    put("username", q.username); put("model", q.model)
+                    put("roomKey", q.roomKey); put("roomName", q.roomName)
+                    put("messageId", q.messageId); put("kind", q.kind)
+                    put("latencyMs", q.latencyMs); put("tokens", q.tokens)
+                    put("success", q.success); put("error", q.error.take(300))
+                    put("rating", q.rating); put("createdAt", q.createdAt)
+                })
+            }
+        })
+        o.put("hostedRoomPrefs", JSONArray().apply {
+            d.hostedRoomPrefs.forEach { r ->
+                put(JSONObject().apply {
+                    put("roomId", r.roomId); put("roomName", r.roomName)
+                    put("muted", r.muted); put("archived", r.archived)
+                    put("pinned", r.pinned); put("lastReadAt", r.lastReadAt)
+                })
+            }
+        })
+        o.put("inboxStates", JSONArray().apply {
+            d.inboxStates.takeLast(1000).forEach { i ->
+                put(JSONObject().apply {
+                    put("itemId", i.itemId); put("dismissedAt", i.dismissedAt)
+                    put("snoozedUntil", i.snoozedUntil)
+                })
+            }
+        })
         o.put("nextUpdateId", d.nextUpdateId)
         o.put("nextChatId", d.nextChatId)
         o.put("mergeNote", d.mergeNote)
@@ -954,6 +1031,12 @@ internal object Store {
             put("dndEndHour", d.settings.dndEndHour)
             put("autoBackupEnabled", d.settings.autoBackupEnabled)
             put("dailySummaryEnabled", d.settings.dailySummaryEnabled)
+            put("injectionGuardEnabled", d.settings.injectionGuardEnabled)
+            put("injectionSensitivity", d.settings.injectionSensitivity)
+            put("lowDataMode", d.settings.lowDataMode)
+            put("highContrast", d.settings.highContrast)
+            put("largeTouchTargets", d.settings.largeTouchTargets)
+            put("largeText", d.settings.largeText)
             if (includePin) put("pinHash", d.settings.pinHash)
         })
         return o
@@ -1097,7 +1180,13 @@ internal object Store {
             dndStartHour = so.optInt("dndStartHour", 23),
             dndEndHour = so.optInt("dndEndHour", 7),
             autoBackupEnabled = so.optBoolean("autoBackupEnabled", true),
-            dailySummaryEnabled = so.optBoolean("dailySummaryEnabled", true)
+            dailySummaryEnabled = so.optBoolean("dailySummaryEnabled", true),
+            injectionGuardEnabled = so.optBoolean("injectionGuardEnabled", true),
+            injectionSensitivity = so.optString("injectionSensitivity", "متوسطة").ifBlank { "متوسطة" },
+            lowDataMode = so.optBoolean("lowDataMode", false),
+            highContrast = so.optBoolean("highContrast", false),
+            largeTouchTargets = so.optBoolean("largeTouchTargets", true),
+            largeText = so.optBoolean("largeText", false)
         )
 
         val bots = mutableListOf<BotDef>()
@@ -1333,7 +1422,43 @@ internal object Store {
                 createdAt = a.optLong("createdAt", 0L)
             )
         }
+        val botQuality = mutableListOf<BotQualityEvent>()
+        val bqa = arr("botQuality")
+        for (i in 0 until bqa.length()) {
+            val q = bqa.getJSONObject(i)
+            botQuality += BotQualityEvent(
+                id = q.optString("id", newId()), botId = q.optString("botId"),
+                botName = q.optString("botName"), username = q.optString("username"),
+                model = q.optString("model"), roomKey = q.optString("roomKey"),
+                roomName = q.optString("roomName"), messageId = q.optString("messageId"),
+                kind = q.optString("kind", "reply"), latencyMs = q.optLong("latencyMs", 0L),
+                tokens = q.optInt("tokens", 0), success = q.optBoolean("success", true),
+                error = q.optString("error"), rating = q.optInt("rating", 0),
+                createdAt = q.optLong("createdAt", 0L)
+            )
+        }
+        val hostedRoomPrefs = mutableListOf<HostedRoomPref>()
+        val hrpa = arr("hostedRoomPrefs")
+        for (i in 0 until hrpa.length()) {
+            val r = hrpa.getJSONObject(i)
+            hostedRoomPrefs += HostedRoomPref(
+                roomId = r.optString("roomId"), roomName = r.optString("roomName"),
+                muted = r.optBoolean("muted", false), archived = r.optBoolean("archived", false),
+                pinned = r.optBoolean("pinned", false), lastReadAt = r.optLong("lastReadAt", 0L)
+            )
+        }
+        val inboxStates = mutableListOf<InboxState>()
+        val isa = arr("inboxStates")
+        for (i in 0 until isa.length()) {
+            val x = isa.getJSONObject(i)
+            inboxStates += InboxState(
+                itemId = x.optString("itemId"), dismissedAt = x.optLong("dismissedAt", 0L),
+                snoozedUntil = x.optLong("snoozedUntil", 0L)
+            )
+        }
         return AppData(
+            botQuality = botQuality, hostedRoomPrefs = hostedRoomPrefs,
+            inboxStates = inboxStates,
             memoryFacts = memoryFacts, roomSummaries = roomSummaries,
             scheduledJobs = scheduledJobs, pendingApprovals = pendingApprovals,
             polls = polls, hostedDrafts = hostedDrafts,

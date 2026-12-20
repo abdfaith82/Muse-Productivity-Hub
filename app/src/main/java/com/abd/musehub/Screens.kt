@@ -1217,6 +1217,9 @@ internal fun SettingsScreen(data: AppData, update: (AppData) -> Unit, replaceAll
             }
 
             Gap(14)
+            SmartSettingsCard(data = data, update = update)
+            EncryptedBackupCard(data = data, replaceAll = replaceAll)
+            Gap(14)
             Text("النسخ الاحتياطي", fontWeight = FontWeight.Bold, fontSize = 16.sp)
             Text(
                 "تصدير/استيراد JSON للبيانات الوصفية فقط: حسابات كتسميات، مهام، غرف، رسائل تراسل، قوالب، نتائج. لا كوكيز ولا جلسات ولا كلمات مرور ولا PIN ولا توكن تيليجرام.",

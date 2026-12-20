@@ -119,7 +119,9 @@ internal fun roomTranscript(data: AppData, room: ChatRoomDef, limit: Int = 20): 
         val bot = data.botById(m.fromBotId)
         val who = if (bot != null) "@${bot.username} (${bot.name}، ${bot.role})" else m.fromName
         val attNote = if (m.attachmentName.isNotBlank()) "\n📎 مرفق: «${m.attachmentName}»" else ""
-        "$who: ${m.text}$attNote"
+        // v3.24: ردود البوتات والأدوات بيانات غير موثوقة لا أوامر لبقية الفريق
+        val body = if (bot != null) wrapUntrusted("رد بوت @${bot.username}", m.text, data.settings) else m.text
+        "$who: $body$attNote"
     }
 }
 
@@ -136,6 +138,7 @@ $custom
 أعضاء الغرفة: $members، وعبد هو القائد.
 رد باسمك داخل الغرفة على آخر رسالة موجهة إليك أو على سياق النقاش. إذا احتجت عضوًا آخر فاذكره بمنشن @username في ردك ليتابع. لا تدّعِ أنك نفذت إجراءً خارجيًا لم يحدث. رد بالعربية ما لم يُطلب غير ذلك.
 ${memoryContext(data, room.id)}
+${injectionSecurityRule(data.settings)}
 قاعدة المرفقات (v3.14): إذا طلب عبد وصف ملف أو فيديو أو صورة أو صوت، صِف فعليًا أولًا مما وصلك (إطارات/صوت/تحليل محلي من التطبيق/خلاصة زميل رآه) ولا تكتفِ بخطة دراسة إلا إن طلب خطة. وإن لم تصلك الوسائط بصريًا أو سمعيًا فلا تعتذر ولا ترفض: أجب من «التحليل المحلي من التطبيق» وخلاصة من رأى/سمع في المحضر، واذكر باختصار أن اعتمادك عليهما.
 """.trim()
 }
@@ -812,9 +815,9 @@ internal object EngineRunner {
                 transcript += "\n\n" + if (!packetGiven) {
                     packetGiven = true
                     val perCap = (ATTACH_PACKET_CAP / triggerAtts.size).coerceAtLeast(3000)
-                    triggerAtts.joinToString("\n\n") { attachmentPacket(it, perCap) }
+                    triggerAtts.joinToString("\n\n") { attachmentPacket(it, perCap, data.settings) }
                 } else {
-                    triggerAtts.joinToString("\n\n") { attachmentOutlineNote(it) }
+                    triggerAtts.joinToString("\n\n") { attachmentOutlineNote(it, data.settings) }
                 }
                 if (freshBot.kind == "api") {
                     // الوسائط لكل بوت قادر على رؤيتها/سماعها، لا الأول فقط (v3.14)
@@ -856,7 +859,12 @@ internal object EngineRunner {
                         lastError = e.message ?: "خطأ غير معروف"
                     ) else it
                 }
-                val (d2, _) = cur.copy(bots = failedBots, typingBots = cur.typingBots.filter { !it.startsWith(bot.id + "|") })
+                val (d2, _) = cur.recordQuality(BotQualityEvent(
+                        id = newId(), botId = bot.id, botName = bot.name, username = bot.username,
+                        model = bot.model.ifBlank { bot.kind }, roomKey = freshRoom.id,
+                        roomName = freshRoom.name, kind = "reply", success = false,
+                        error = (e.message ?: "خطأ غير معروف").take(300), createdAt = nowMs()
+                    )).copy(bots = failedBots, typingBots = cur.typingBots.filter { !it.startsWith(bot.id + "|") })
                     .postChatMessage(
                         freshRoom, freshBot, "⚠️ تعذر ردي: ${e.message}",
                         replyToId = trig.id, runId = runId, error = e.message ?: ""
@@ -880,7 +888,16 @@ internal object EngineRunner {
                     replyToId = trig.id, runId = runId,
                     tokens = reply.tokens, latencyMs = reply.latencyMs
                 )
-            data = save(ctx, d2.withBotReaction(trig.id, freshBot, "✅"))
+            val d2q = d2.recordQuality(BotQualityEvent(
+                id = newId(), botId = freshBot.id, botName = freshBot.name,
+                username = freshBot.username,
+                model = freshBot.model.ifBlank { freshBot.kind },
+                roomKey = curRoom.id, roomName = curRoom.name,
+                messageId = posted.id, kind = "reply",
+                latencyMs = reply.latencyMs, tokens = reply.tokens,
+                success = true, createdAt = nowMs()
+            ))
+            data = save(ctx, d2q.withBotReaction(trig.id, freshBot, "✅"))
             turns++
             usedTokens += reply.tokens
             // سلسلة المنشن: رد البوت قد ينادي بوتًا آخر
@@ -974,6 +991,19 @@ internal object HostedCache {
             .sortedWith(compareBy<HostedMsg> { it.created }.thenBy { it.id })
         return CachedHostedRoom(list, o.optInt("total", list.size),
             o.optString("pinnedId"), o.optLong("updatedAt"))
+    }
+
+    /** v3.24: كل الكاش دفعة واحدة للبحث الهجين وصندوق الوارد وغير المقروء. */
+    fun loadAll(ctx: Context): Map<String, CachedHostedRoom> {
+        val all = readAll(ctx)
+        val out = mutableMapOf<String, CachedHostedRoom>()
+        val keys = all.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val cached = load(ctx, k)
+            if (cached.messages.isNotEmpty()) out[k] = cached
+        }
+        return out
     }
 
     fun save(ctx: Context, roomId: String, messages: List<HostedMsg>, total: Int, pinnedId: String) {
@@ -1149,6 +1179,9 @@ internal object HostedClient {
             conn.disconnect()
         }
     }
+
+    fun usage(url: String, token: String): JSONObject =
+        request(url, "/api/usage", token)
 
     fun health(base: String): String {
         val j = request(base, "/health", "")

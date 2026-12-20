@@ -4,6 +4,8 @@
 //   /bot<token>/getMe | getUpdates | sendMessage | answerCallbackQuery
 //   /bot<token>/sendChatAction | getRooms | getRoomMessages | setReaction
 //   /bot<token>/sendPhoto | sendVideo | sendAudio | sendVoice | sendDocument | getFile (v3.21)
+// v3.24: getUpdates بانتظار WebSocket داخلي موفر (فحص واحد + إيقاظ فوري، لا استطلاع كل ثانية)
+// وعدّاد «استهلاك محسوب داخل محرك عبد» على /api/usage بتوكن الإدارة الحالي فقط.
 //   أو /bot/<method> مع ترويسة Authorization: Bearer <token> (المفضلة: التوكن لا يظهر في الرابط)
 // التوكن الجديد: <botId>:abd_<سر عشوائي 32 بايت hex> يظهر مرة واحدة عند الإنشاء/التدوير،
 // ويُحفظ مجزأ SHA-256 فقط. التوكنات القديمة abd_<hex> تبقى صالحة (بحث بالتجزئة).
@@ -19,7 +21,7 @@ export interface Env {
   ADMIN_TOKEN?: string;
 }
 
-const VERSION = "3.23";
+const VERSION = "3.24";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -611,6 +613,13 @@ export class Registry {
       size INTEGER, url TEXT DEFAULT '', created INTEGER)`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS file_chunks(
       file_id TEXT, idx INTEGER, data BLOB, PRIMARY KEY(file_id, idx))`);
+    // v3.24: عدّاد استهلاك محسوب داخل المحرك — مجمعات يومية فقط،
+    // بلا أسرار ولا نصوص رسائل، وتاريخ 30 يومًا. ليس عدّاد Cloudflare الرسمي.
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS usage_daily(
+      day TEXT, metric TEXT, count INTEGER, PRIMARY KEY(day, metric))`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS usage_bot_daily(
+      day TEXT, bot_id TEXT, username TEXT, name TEXT, requests INTEGER,
+      PRIMARY KEY(day, bot_id))`);
     this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_updates_bot ON updates(bot_id, id)`);
     this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_bots_token_hash ON bots(token_hash)`);
   }
@@ -623,6 +632,86 @@ export class Registry {
         event, botId || "", detail.slice(0, 300), Date.now()
       );
     } catch { /* التدقيق لا يعطل العملية */ }
+  }
+  private usageDay(ts = Date.now()): string {
+    return new Date(ts).toISOString().slice(0, 10); // يوم UTC
+  }
+  /** عدّ مجمع داخل الاستدعاء الموجود نفسه: لا طلب DO ولا كتابة منفصلة لكل حدث خارجها. */
+  private bumpUsage(metric: string, n = 1) {
+    if (!n) return;
+    try {
+      this.sql.exec(
+        `INSERT INTO usage_daily(day,metric,count) VALUES(?,?,?)
+         ON CONFLICT(day,metric) DO UPDATE SET count=count+excluded.count`,
+        this.usageDay(), metric, Math.round(n)
+      );
+    } catch { /* العدّاد لا يعطل العملية */ }
+  }
+  private bumpBotUsage(bot: any) {
+    try {
+      this.sql.exec(
+        `INSERT INTO usage_bot_daily(day,bot_id,username,name,requests) VALUES(?,?,?,?,1)
+         ON CONFLICT(day,bot_id) DO UPDATE SET requests=requests+1,
+           username=excluded.username, name=excluded.name`,
+        this.usageDay(), String(bot.id || ""), String(bot.username || ""),
+        String(bot.name || "").slice(0, 80)
+      );
+    } catch { /* العدّاد لا يعطل العملية */ }
+  }
+  private usageReport(): Response {
+    const day = this.usageDay();
+    // تقليم التاريخ لأكثر من 30 يومًا عند قراءة العدّاد فقط (لا كلفة لكل حدث)
+    try {
+      this.sql.exec("DELETE FROM usage_daily WHERE day < date('now','-30 days')");
+      this.sql.exec("DELETE FROM usage_bot_daily WHERE day < date('now','-30 days')");
+    } catch { /* تجاهل */ }
+    const metrics = [
+      "bot_api_requests", "messages_sent", "messages_received",
+      "getupdates_full", "getupdates_empty", "webhook_deliveries",
+      "webhook_failures", "files_uploaded", "files_downloaded",
+      "bytes_up", "bytes_down",
+    ];
+    const today: Record<string, number> = {};
+    for (const m of metrics) today[m] = 0;
+    const rows = this.sql.exec(
+      "SELECT metric,count FROM usage_daily WHERE day=?", day
+    ).toArray() as any[];
+    for (const r of rows) today[String(r.metric)] = Number(r.count || 0);
+    const topBots = (this.sql.exec(
+      `SELECT username,name,requests FROM usage_bot_daily WHERE day=?
+       ORDER BY requests DESC LIMIT 10`, day
+    ).toArray() as any[]).map((r) => ({
+      username: String(r.username || ""), name: String(r.name || ""),
+      requests: Number(r.requests || 0),
+    }));
+    const history = (this.sql.exec(
+      `SELECT day,count FROM usage_daily WHERE metric='bot_api_requests'
+       ORDER BY day ASC LIMIT 30`
+    ).toArray() as any[]).map((r) => ({
+      day: String(r.day), bot_api_requests: Number(r.count || 0),
+    }));
+    // تخزين محسوب من بيانات السجل نفسه (قطع الملفات + نصوص التحديثات المعلقة
+    // + بيانات وصفية تقريبية). رسائل الغرف في Durable Objects مستقلة لا تُجمع
+    // هنا حتى لا نولد طلبًا لكل غرفة، فالرقم تقدير داخلي لا رقم Cloudflare.
+    const chunkRows = this.sql.exec(
+      "SELECT COALESCE(SUM(LENGTH(data)),0) AS b FROM file_chunks"
+    ).toArray() as any[];
+    const updateRows = this.sql.exec(
+      "SELECT COALESCE(SUM(LENGTH(text)),0) AS b, COUNT(*) AS c FROM updates"
+    ).toArray() as any[];
+    const fileRows = this.sql.exec("SELECT COUNT(*) AS c FROM files").toArray() as any[];
+    const storageBytes =
+      Number(chunkRows[0]?.b || 0) + Number(updateRows[0]?.b || 0) +
+      Number(updateRows[0]?.c || 0) * 128 + Number(fileRows[0]?.c || 0) * 256;
+    const reset = new Date(day + "T00:00:00.000Z").getTime() + 86400000;
+    return json({
+      ok: true, version: VERSION, day, today, top_bots: topBots, history,
+      storage_bytes: storageBytes,
+      storage_limit_bytes: 5 * 1024 * 1024 * 1024,
+      daily_request_limit: 100000,
+      reset_at_ms: reset,
+      note: "استهلاك محسوب داخل محرك عبد، لا عدّاد Cloudflare الرسمي",
+    });
   }
   private botRow(id: string): any | null {
     const rows = this.sql.exec("SELECT * FROM bots WHERE id=?", id).toArray() as any[];
@@ -718,7 +807,7 @@ export class Registry {
     return json({ ok: true, bot: publicBot(this.botRow(id), []), token });
   }
 
-  private async authBot(token: string): Promise<Response> {
+  private async authBot(token: string, method = ""): Promise<Response> {
     if (!token || token.length > 512) return err("توكن البوت غير صحيح", 401);
     const hash = await sha256Hex(token);
     let row: any | null = null;
@@ -741,6 +830,10 @@ export class Registry {
     if (row.expires_at && Number(row.expires_at) <= now) {
       return err("انتهت صلاحية توكن هذا البوت؛ دوّره من الإدارة", 403);
     }
+    // v3.24: طلب Bot API مصادق عليه يُعدّ هنا في استدعاء المصادقة الموجود نفسه
+    void method;
+    this.bumpUsage("bot_api_requests");
+    this.bumpBotUsage(row);
     // حد معدل لكل بوت: نافذة ثابتة دقيقة واحدة.
     const windowStart = Math.floor(now / 60000) * 60000;
     this.sql.exec(
@@ -936,13 +1029,14 @@ export class Registry {
           signal: (AbortSignal as any).timeout?.(5000),
         });
         lastStatus = res.status;
-        if (res.ok) return;
+        if (res.ok) { this.bumpUsage("webhook_deliveries"); return; }
         if (res.status < 500 && res.status !== 429) break; // خطأ عميل: لا إعادة
       } catch {
         lastStatus = 0;
       }
       if (attempt < 3) await sleep(attempt * 1000);
     }
+    this.bumpUsage("webhook_failures");
     this.audit("webhook_failed", botId, `${new URL(url).host} status=${lastStatus}`);
   }
 
@@ -958,6 +1052,7 @@ export class Registry {
       ? [String(body.target_bot_id)]
       : members.filter((m) => m !== body.from_bot_id);
     const deliveries: Promise<void>[] = [];
+    const deliveredBotIds: string[] = [];
     let delivered = 0;
     for (const memberId of recipients) {
       const bot = this.botRow(memberId);
@@ -987,6 +1082,7 @@ export class Registry {
       );
       const idRows = this.sql.exec("SELECT last_insert_rowid() AS id").toArray() as any[];
       delivered++;
+      deliveredBotIds.push(memberId);
       const expired = bot.expires_at && Number(bot.expires_at) <= created;
       if (bot.webhook_url && bot.webhook_secret_hash && !bot.disabled && !expired) {
         const payload = formatUpdate({
@@ -1005,6 +1101,10 @@ export class Registry {
         );
       }
     }
+    // v3.24: عدّ مجمع + إيقاظ منتظري getUpdates فورًا داخل الاستدعاء نفسه
+    if (kind === "message") this.bumpUsage("messages_sent");
+    this.bumpUsage("messages_received", delivered);
+    for (const botId of deliveredBotIds) this.wakeUpdateWaiter(botId);
     if (deliveries.length) {
       // لا نحجب إرسال الرسالة بانتظار webhook: waitUntil إن توفر.
       const all = Promise.allSettled(deliveries).then(() => undefined);
@@ -1015,21 +1115,20 @@ export class Registry {
     return json({ ok: true, delivered });
   }
 
-  private getUpdates(botId: string, offset: number, limit: number): Response {
-    const bot = this.botRow(botId);
-    if (!bot) return err("البوت غير موجود", 404);
+  /** التحديثات المرئية لبوت بعد تأكيد offset وفلترة الخصوصية/الاستماع. */
+  private visibleUpdates(bot: any, offset: number, limit: number): any[] {
     if (offset > 0) {
       // تأكيد الاستلام بأسلوب تيليجرام: offset = آخر update_id + 1 يحذف ما قبله.
-      this.sql.exec("DELETE FROM updates WHERE bot_id=? AND id<?", botId, offset);
+      this.sql.exec("DELETE FROM updates WHERE bot_id=? AND id<?", bot.id, offset);
     }
     const rows = this.sql.exec(
       `SELECT u.*, r.chat_id AS chat_id, r.name AS room_name
        FROM updates u LEFT JOIN rooms r ON r.id = u.room_id
        WHERE u.bot_id=? AND u.id>=? ORDER BY u.id LIMIT 500`,
-      botId, offset
+      bot.id, offset
     ).toArray() as any[];
     const profile = botProfileFromRow(bot);
-    const visible = rows
+    return rows
       .filter((u) =>
         updateVisibleToBot(profile, {
           kind: u.kind, text: u.text || "", reply_to_bot_id: u.reply_to_bot_id || "",
@@ -1038,9 +1137,116 @@ export class Registry {
         })
       )
       .slice(0, limit);
+  }
+
+  private getUpdates(botId: string, offset: number, limit: number, countResult = false): Response {
+    const bot = this.botRow(botId);
+    if (!bot) return err("البوت غير موجود", 404);
+    const visible = this.visibleUpdates(bot, offset, limit);
+    if (countResult) {
+      this.bumpUsage(visible.length ? "getupdates_full" : "getupdates_empty");
+    }
     return json({ ok: true, updates: visible });
   }
 
+  /**
+   * v3.24 انتظار getUpdates الموفر: فحص أول واحد داخل هذا الاستدعاء؛ إن وجدت
+   * تحديثات تُعاد فورًا، وإن فرغت وtimeout>0 يُفتح WebSocket داخلي مع
+   * hibernation يُوقظ من createUpdates عند update مرئي مطابق ثم تُرسل
+   * التحديثات نفسها. لا استطلاع كل ثانية ولا عشرات طلبات DO لانتظار فارغ.
+   * منتظر نشط واحد لكل بوت: الثاني يأخذ تعارضًا واضحًا 409 بدل حلقة استبدال.
+   */
+  private waitUpdates(req: Request, botId: string, offset: number, limit: number, timeoutSec: number): Response {
+    const bot = this.botRow(botId);
+    if (!bot) return err("البوت غير موجود", 404);
+    const visible = this.visibleUpdates(bot, offset, limit);
+    if (visible.length) {
+      this.bumpUsage("getupdates_full");
+      return json({ ok: true, updates: visible });
+    }
+    if (timeoutSec <= 0) {
+      this.bumpUsage("getupdates_empty");
+      return json({ ok: true, updates: [] });
+    }
+    const existing = this.ctx.getWebSockets("waiter:" + botId)
+      .filter((ws) => (ws as any).readyState === 1);
+    if (existing.length) {
+      return err(
+        "يوجد منتظر getUpdates نشط آخر لهذا البوت؛ أوقف أحدهما ثم أعد المحاولة (تعارض مقصود حتى لا يتبادل المنتظران الاستبدال)",
+        409
+      );
+    }
+    if (req.headers.get("Upgrade") !== "websocket") {
+      return err("يلزم ترقية WebSocket لانتظار getUpdates", 426);
+    }
+    const pair = new WebSocketPair();
+    this.ctx.acceptWebSocket(pair[1], ["waiter:" + botId]);
+    try {
+      (pair[1] as any).serializeAttachment?.({
+        bot_id: botId, offset, limit,
+        waiter_id: randomHex(8), created: Date.now(), counted: false,
+      });
+    } catch { /* المرفق لازم للإيقاظ؛ غيابه يعني انتهاء بالمهلة فقط */ }
+    return new Response(null, { status: 101, webSocket: pair[0] });
+  }
+
+  /** إيقاظ منتظر بوت واحد عند إدراج update مرئي له، مع التحديثات نفسها. */
+  private wakeUpdateWaiter(botId: string) {
+    let sockets: WebSocket[] = [];
+    try { sockets = this.ctx.getWebSockets("waiter:" + botId); } catch { return; }
+    for (const ws of sockets) {
+      try {
+        const att = (ws as any).deserializeAttachment?.() || {};
+        if (att.counted) continue;
+        const bot = this.botRow(botId);
+        if (!bot) continue;
+        const visible = this.visibleUpdates(
+          bot, Number(att.offset || 0), Number(att.limit || 100)
+        );
+        if (!visible.length) continue; // update لا يطابق offset/الفلترة: يبقى منتظرًا
+        this.bumpUsage("getupdates_full");
+        try {
+          (ws as any).serializeAttachment?.({ ...att, counted: true });
+        } catch { /* تجاهل */ }
+        ws.send(JSON.stringify({ type: "update", updates: visible }));
+        try { ws.close(1000, "update"); } catch { /* مغلق */ }
+      } catch { /* مقبس ميت يُنظف عند إغلاقه */ }
+    }
+  }
+
+  async webSocketMessage(_ws: WebSocket, _raw: string | ArrayBuffer) {
+    // رسائل المنتظر الداخلي ليست أوامر؛ الانتظار ينتهي بإيقاظ أو مهلة أو انقطاع.
+  }
+  async webSocketClose(ws: WebSocket, code: number) {
+    try {
+      const att = (ws as any).deserializeAttachment?.() || {};
+      // مهلة Worker (4000) أو انقطاع العميل (4002) أو إغلاق شاذ: انتظار فارغ واحد
+      if (!att.counted && att.bot_id && code !== 1000) {
+        this.bumpUsage("getupdates_empty");
+        try { (ws as any).serializeAttachment?.({ ...att, counted: true }); } catch { /* تجاهل */ }
+      }
+    } catch { /* تجاهل */ }
+    try { ws.close(code, "bye"); } catch { /* مغلق أصلًا */ }
+  }
+  async webSocketError(ws: WebSocket) {
+    try { ws.close(1011, "error"); } catch { /* مغلق أصلًا */ }
+  }
+
+  /** v3.24: تحديثات البوتات + ترحيل تيليجرام الصادر في طلب DO واحد بدل اثنين. */
+  private async messageFanout(body: any): Promise<Response> {
+    const updatesRes = this.createUpdates(body);
+    if (!updatesRes.ok) return updatesRes;
+    const data: any = await updatesRes.clone().json().catch(() => ({}));
+    let relayed = 0;
+    if (body.relay_telegram) {
+      try {
+        const relayRes = await this.relayOutTelegram(body);
+        const relayData: any = await relayRes.json().catch(() => ({}));
+        relayed = Number(relayData.relayed || 0);
+      } catch { /* فشل ترحيل تيليجرام لا يفشل إرسال الرسالة */ }
+    }
+    return json({ ok: true, delivered: Number(data.delivered || 0), relayed });
+  }
 
   // ---------- جسر تيليجرام ↔ الغرف المستضافة ----------
   private tgRateOk(key: string, limit = 30): boolean {
@@ -1512,7 +1718,7 @@ export class Registry {
       }
       if (path === "/internal/bot-auth" && req.method === "POST") {
         const body = await readBody(req);
-        return await this.authBot(String(body.token || ""));
+        return await this.authBot(String(body.token || ""), String(body.method || ""));
       }
       const botAction = path.match(/^\/internal\/bots\/([^/]+)\/(rotate|disable|webhook)$/);
       if (botAction) {
@@ -1619,6 +1825,22 @@ export class Registry {
         const r = rows[0];
         return json({ ok: true, room: { ...r, member_bot_ids: JSON.parse(r.member_bot_ids || "[]") } });
       }
+      if (path === "/internal/usage" && req.method === "GET") {
+        return this.usageReport();
+      }
+      if (path === "/internal/message-fanout" && req.method === "POST") {
+        return await this.messageFanout(await readBody(req));
+      }
+      if (path === "/internal/updates/wait" && req.method === "GET") {
+        const botId = url.searchParams.get("bot_id") || "";
+        const offset = Math.max(0, Number(url.searchParams.get("offset") || 0) || 0);
+        const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit") || 100) || 100));
+        const timeoutSec = Math.min(
+          MAX_LONG_POLL_SECONDS,
+          Math.max(0, Number(url.searchParams.get("timeout") || 0) || 0)
+        );
+        return this.waitUpdates(req, botId, offset, limit, timeoutSec);
+      }
       if (path === "/internal/updates" && req.method === "POST") {
         return this.createUpdates(await readBody(req));
       }
@@ -1626,7 +1848,7 @@ export class Registry {
         const botId = url.searchParams.get("bot_id") || "";
         const offset = Math.max(0, Number(url.searchParams.get("offset") || 0) || 0);
         const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit") || 100) || 100));
-        return this.getUpdates(botId, offset, limit);
+        return this.getUpdates(botId, offset, limit, url.searchParams.get("count") === "1");
       }
       if (path === "/internal/files" && req.method === "POST") {
         const b = await readBody(req);
@@ -1638,6 +1860,9 @@ export class Registry {
           String(b.file_name || "file").slice(0, 180), String(b.mime || "application/octet-stream").slice(0, 120),
           Number(b.size || 0) || 0, String(b.url || "").slice(0, 2048), Date.now()
         );
+        // عدّ الملف مرة عند إنشاء بياناته؛ البايتات من الحجم المعلن للرفع فقط
+        this.bumpUsage("files_uploaded");
+        if (!String(b.url || "")) this.bumpUsage("bytes_up", Number(b.size || 0) || 0);
         return json({ ok: true, file_id: id });
       }
       const fileChunk = path.match(/^\/internal\/files\/([0-9a-f]{32})\/chunk$/);
@@ -1667,6 +1892,24 @@ export class Registry {
         for (const c of chunks) {
           const part = c.data instanceof Uint8Array ? c.data : new Uint8Array(c.data);
           out.set(part, off); off += part.length;
+        }
+        // تنزيل محسوب: شريحة Range إن طلبها العميل، وHEAD لا يُعدّ تنزيلًا
+        if (url.searchParams.get("head") !== "1") {
+          let served = out.length;
+          const range = req.headers.get("Range") || "";
+          const rm = range.match(/^bytes=(\d*)-(\d*)$/);
+          if (rm && out.length > 0) {
+            let start = rm[1] ? Number(rm[1]) : 0;
+            let end = rm[2] ? Number(rm[2]) : out.length - 1;
+            if (!rm[1] && rm[2]) {
+              start = Math.max(0, out.length - Number(rm[2]));
+              end = out.length - 1;
+            }
+            served = start > end || start >= out.length
+              ? 0 : Math.min(end, out.length - 1) - start + 1;
+          }
+          this.bumpUsage("files_downloaded");
+          this.bumpUsage("bytes_down", served);
         }
         return new Response(out, {
           headers: {
@@ -1947,27 +2190,18 @@ export class ChatRoom {
       const msg = this.insertMessage(b);
       this.broadcast({ type: "message", message: msg });
       if (roomId) {
-        await registryStub(this.env).fetch("https://registry/internal/updates", {
+        // v3.24: طلب Registry واحد للتحديثات وترحيل تيليجرام معًا
+        await registryStub(this.env).fetch("https://registry/internal/message-fanout", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             room_id: roomId, message_id: msg.id, from_bot_id: msg.from_bot_id,
             from_name: msg.from_name, from_username: msg.from_username,
-            text: msg.text, kind: "message",
+            text: msg.text, kind: "message", buttons: msg.buttons,
             reply_to_message_id: msg.reply_to, reply_to_bot_id: msg.reply_to_bot_id,
+            relay_telegram: msg.source !== "telegram",
           }),
-        });
-        if (msg.source !== "telegram") {
-          await registryStub(this.env).fetch("https://registry/internal/telegram/relay-out", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              room_id: roomId, message_id: msg.id, from_bot_id: msg.from_bot_id,
-              from_name: msg.from_name, from_username: msg.from_username,
-              text: msg.text, buttons: msg.buttons,
-            }),
-          }).catch(() => undefined);
-        }
+        }).catch(() => undefined);
       }
     } catch { /* رسالة WebSocket غير صالحة تُتجاهل */ }
   }
@@ -2013,21 +2247,15 @@ async function postToRoom(
   const data: any = await res.json();
   if (!data.ok) throw new HttpError(res.status || 400, data.description || "تعذر النشر في الغرفة");
   const msg = data.message;
-  await registryCall(env, "/internal/updates", postJson({
+  // v3.24: طلب Registry واحد: تحديثات البوتات وإيقاظ منتظريها وترحيل تيليجرام
+  // الصادر معًا. فشل ترحيل تيليجرام لا يفشل الإرسال نفسه ويُسجل على الرابط.
+  await registryCall(env, "/internal/message-fanout", postJson({
     room_id: room.id, message_id: msg.id, from_bot_id: opts.fromBotId,
     from_name: opts.fromName, from_username: opts.fromUsername || "",
-    text: opts.text, kind: "message",
+    text: opts.text, kind: "message", buttons: msg.buttons || [],
     reply_to_message_id: msg.reply_to || "", reply_to_bot_id: msg.reply_to_bot_id || "",
-  }));
-  if ((opts.source || "") !== "telegram") {
-    // ترحيل صادر لمجموعات تيليجرام المربوطة بهذه الغرفة؛ فشله لا يفشل الإرسال
-    // نفسه، ويُسجل آخر خطأ على الرابط ليظهر في التطبيق.
-    await registryCall(env, "/internal/telegram/relay-out", postJson({
-      room_id: room.id, message_id: msg.id, from_bot_id: opts.fromBotId,
-      from_name: opts.fromName, from_username: opts.fromUsername || "",
-      text: opts.text, buttons: msg.buttons || [],
-    })).catch(() => undefined);
-  }
+    relay_telegram: (opts.source || "") !== "telegram",
+  })).catch(() => undefined);
   return msg;
 }
 async function resolveRoom(env: Env, body: any): Promise<any> {
@@ -2314,7 +2542,7 @@ async function handleBotApi(
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: BOT_CORS_HEADERS });
   }
-  const auth = await registryCall(env, "/internal/bot-auth", postJson({ token }));
+  const auth = await registryCall(env, "/internal/bot-auth", postJson({ token, method }));
   if (!auth.data.ok) {
     const extra: Record<string, string> = {};
     if (auth.data.retry_after) extra["Retry-After"] = String(auth.data.retry_after);
@@ -2366,17 +2594,59 @@ async function handleBotApi(
       const timeoutSec = Math.min(
         MAX_LONG_POLL_SECONDS, Math.max(0, Number(param("timeout") || 0) || 0)
       );
-      const deadline = Date.now() + timeoutSec * 1000;
-      for (;;) {
-        const { data } = await registryCall(
-          env, `/internal/updates?bot_id=${bot.id}&offset=${offset}&limit=${limit}`
+      // v3.24: فحص واحد + انتظار WebSocket داخلي إلى Registry مع hibernation.
+      // انتظار فارغ 25 ثانية = طلبا DO فقط (مصادقة + انتظار) بدل نحو 27،
+      // ورسالة جديدة توقظ المنتظر فورًا بالتحديثات نفسها.
+      const waitRes = await registryStub(env).fetch(
+        `https://registry/internal/updates/wait?bot_id=${bot.id}&offset=${offset}` +
+          `&limit=${limit}&timeout=${timeoutSec}`,
+        { headers: { Upgrade: "websocket" } }
+      );
+      if (waitRes.status === 409) {
+        const conflict: any = await waitRes.json().catch(() => ({}));
+        return botErr(
+          conflict.description || "يوجد منتظر getUpdates نشط آخر لهذا البوت",
+          409, rateHeaders
         );
-        const updates = (data.updates || []).map(formatUpdate);
-        if (updates.length || Date.now() >= deadline || req.signal?.aborted) {
-          return botOk(updates, rateHeaders);
-        }
-        await sleep(Math.min(1000, Math.max(50, deadline - Date.now())));
       }
+      if (waitRes.status !== 101 || !(waitRes as any).webSocket) {
+        const data: any = await waitRes.json().catch(() => ({}));
+        if (!waitRes.ok) {
+          return botErr(data.description || "تعذر جلب التحديثات", waitRes.status || 500, rateHeaders);
+        }
+        return botOk((data.updates || []).map(formatUpdate), rateHeaders);
+      }
+      const ws = (waitRes as any).webSocket as WebSocket;
+      ws.accept();
+      const waited = await new Promise<any[]>((resolve) => {
+        let done = false;
+        const finish = (updates: any[]) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          try { req.signal?.removeEventListener?.("abort", onAbort); } catch { /* تجاهل */ }
+          resolve(updates);
+        };
+        const timer = setTimeout(() => {
+          try { ws.close(4000, "timeout"); } catch { /* مغلق */ }
+          finish([]);
+        }, timeoutSec * 1000);
+        const onAbort = () => {
+          try { ws.close(4002, "client-aborted"); } catch { /* مغلق */ }
+          finish([]);
+        };
+        if (req.signal?.aborted) { onAbort(); return; }
+        try { req.signal?.addEventListener?.("abort", onAbort); } catch { /* تجاهل */ }
+        ws.addEventListener("message", (ev: any) => {
+          try {
+            const payload = JSON.parse(String(ev.data || "{}"));
+            finish(Array.isArray(payload.updates) ? payload.updates : []);
+          } catch { finish([]); }
+        });
+        ws.addEventListener("close", () => finish([]));
+        ws.addEventListener("error", () => finish([]));
+      });
+      return botOk(waited.map(formatUpdate), rateHeaders);
     }
     if (method === "getRooms") {
       const { data } = await registryCall(env, `/internal/bot-rooms?bot_id=${bot.id}`);
@@ -2632,6 +2902,10 @@ async function handleAdminApi(req: Request, env: Env, url: URL): Promise<Respons
   if (path === "/api/audit" && req.method === "GET") {
     return proxy("/internal/audit");
   }
+  if (path === "/api/usage" && req.method === "GET") {
+    // عدّاد استهلاك محسوب داخل محرك عبد — بتوكن الإدارة الحالي فقط
+    return proxy("/internal/usage");
+  }
   const botAction = path.match(/^\/api\/bots\/([^/]+)\/(rotate|disable|webhook)$/);
   if (botAction) {
     const id = encodeURIComponent(decodeURIComponent(botAction[1]));
@@ -2825,6 +3099,7 @@ export default {
           admin_configured: Boolean(env.ADMIN_TOKEN), connect: "/connect", botfather: "abd-independent",
           telegram_bridge: "/telegram/webhook/:botRef",
           media_methods: ["sendPhoto", "sendVideo", "sendAudio", "sendVoice", "sendDocument", "getFile"],
+          usage: "/api/usage", getupdates_wait: "websocket-hibernation",
         });
       }
       if (path === "/" && req.method === "GET") {
@@ -2833,7 +3108,9 @@ export default {
       const fileMatch = path.match(/^\/file\/([0-9a-f]{32})(?:\/.*)?$/);
       if (fileMatch && (req.method === "GET" || req.method === "HEAD")) {
         const res = await registryStub(env).fetch(
-          `https://registry/internal/files/${fileMatch[1]}/content`
+          `https://registry/internal/files/${fileMatch[1]}/content` +
+            (req.method === "HEAD" ? "?head=1" : ""),
+          { headers: req.headers.get("Range") ? { Range: req.headers.get("Range") as string } : {} }
         );
         const ct = res.headers.get("Content-Type") || "";
         if (ct.includes("application/json")) {

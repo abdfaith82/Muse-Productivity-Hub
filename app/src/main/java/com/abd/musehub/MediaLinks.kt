@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -288,7 +289,10 @@ private fun ImageLinkCard(link: MediaLink) {
     var bmp by remember(link.url) { mutableStateOf<Bitmap?>(null) }
     var error by remember(link.url) { mutableStateOf("") }
     var full by remember(link.url) { mutableStateOf(false) }
-    LaunchedEffect(link.url) {
+    // v3.24: وضع البيانات الخفيفة — الصورة لا تُحمّل إلا بضغطة عبد
+    var loadRequested by remember(link.url) { mutableStateOf(!AccessibilityPrefs.lowDataMode) }
+    LaunchedEffect(link.url, loadRequested) {
+        if (!loadRequested) return@LaunchedEffect
         try {
             val file = downloadToCache(ctx, link, 25L * 1024 * 1024)
             bmp = withContext(Dispatchers.IO) {
@@ -315,6 +319,10 @@ private fun ImageLinkCard(link: MediaLink) {
                 modifier = Modifier.widthIn(max = 300.dp).fillMaxWidth().height(220.dp)
                     .clip(RoundedCornerShape(12.dp)).clickable { full = true }
             )
+            !loadRequested -> OutlinedButton(
+                onClick = { loadRequested = true },
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+            ) { Text("🖼 ${link.name} — اضغط لتحميل الصورة (بيانات خفيفة)") }
             error.isNotBlank() -> Text("🖼 ${link.name}\n$error", fontSize = 13.sp)
             else -> Row(verticalAlignment = Alignment.CenterVertically) {
                 CircularProgressIndicator(modifier = Modifier.padding(6.dp))
@@ -482,7 +490,7 @@ private fun VideoPlayerDialog(link: MediaLink, onClose: () -> Unit) {
     var retryKey by remember(link.url) { mutableStateOf(0) }
     val player = remember(link.url, retryKey) {
         val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent("Mozilla/5.0 (Linux; Android) MuseProductivityHub/3.23")
+            .setUserAgent("Mozilla/5.0 (Linux; Android) MuseProductivityHub/3.24")
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(20000)
             .setReadTimeoutMs(30000)
