@@ -1817,8 +1817,20 @@ internal fun HostedRoomsPanel(
     val dataState = androidx.compose.runtime.rememberUpdatedState(data)
     var roomName by remember { mutableStateOf("") }
     // v3.16: رسائل مستضافة غنية بدل أسطر نصية
-    var messages by remember { mutableStateOf<List<HostedMsg>>(emptyList()) }
-    var pinnedId by remember { mutableStateOf("") }
+    // v3.20: ابدأ من النسخة المحلية فورًا حتى لا تظهر الغرفة فارغة عند العودة
+    val initialCache = remember(selectedRoomId) {
+        if (selectedRoomId.isNullOrBlank()) CachedHostedRoom()
+        else HostedCache.load(ctx, selectedRoomId)
+    }
+    var messages by remember(selectedRoomId) { mutableStateOf(initialCache.messages) }
+    var messagesTotal by remember(selectedRoomId) {
+        mutableStateOf(maxOf(initialCache.total, initialCache.messages.size))
+    }
+    var messagesHasMore by remember(selectedRoomId) { mutableStateOf(false) }
+    var messagesLoading by remember(selectedRoomId) { mutableStateOf(false) }
+    var messagesLoaded by remember(selectedRoomId) { mutableStateOf(false) }
+    var messagesError by remember(selectedRoomId) { mutableStateOf<String?>(null) }
+    var pinnedId by remember(selectedRoomId) { mutableStateOf(initialCache.pinnedId) }
     var hostedSearch by remember { mutableStateOf("") }
     var hostedFilter by remember { mutableStateOf("الكل") }
     var showHostedSearch by remember { mutableStateOf(false) }
@@ -1845,8 +1857,8 @@ internal fun HostedRoomsPanel(
     val hostedListState = rememberLazyListState()
 
     BackHandler(enabled = selectedRoom != null) {
+        // v3.20: لا نمسح الرسائل عند الرجوع؛ الكاش المحلي يبقيها للعودة
         selectRoom(null)
-        messages = emptyList()
     }
 
     fun refreshRooms() {
@@ -1867,17 +1879,62 @@ internal fun HostedRoomsPanel(
         }
     }
 
+    fun mergeHosted(incoming: List<HostedMsg>): List<HostedMsg> =
+        (messages + incoming).associateBy { it.id }.values
+            .sortedWith(compareBy<HostedMsg> { it.created }.thenBy { it.id })
+
     fun refreshMessages() {
         val room = selectedRoom ?: return
+        if (messagesLoading) return
+        messagesLoading = true
         scope.launch(Dispatchers.IO) {
             try {
-                val list = HostedClient.messagesRich(url, token(), room.id)
+                val page = HostedClient.messagesPage(url, token(), room.id, limit = 100)
                 val pin = try { HostedClient.pinnedMessage(url, token(), room.id) }
-                    catch (e: Exception) { "" }
-                withContext(Dispatchers.Main) { messages = list; pinnedId = pin }
+                    catch (e: Exception) { pinnedId }
+                withContext(Dispatchers.Main) {
+                    // نتيجة فارغة من الخادم لا تمسح كاشًا غير فارغ (حماية من رد مقطوع/عابر)
+                    if (page.messages.isNotEmpty() || messages.isEmpty()) {
+                        messages = mergeHosted(page.messages)
+                    }
+                    messagesTotal = maxOf(page.total, messages.size)
+                    messagesHasMore = page.hasMore || page.total > messages.size
+                    pinnedId = pin; messagesLoaded = true; messagesError = null
+                    messagesLoading = false
+                    HostedCache.save(ctx, room.id, messages, messagesTotal, pinnedId)
+                }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    showNotice("تعذر جلب الرسائل: " + diagnoseLinkError(e))
+                    messagesLoading = false; messagesLoaded = true
+                    messagesError = "تعذر تحديث الرسائل: " + diagnoseLinkError(e) +
+                        if (messages.isNotEmpty()) " — أعرض النسخة المحلية المحفوظة." else ""
+                }
+            }
+        }
+    }
+
+    fun loadOlderHosted() {
+        val room = selectedRoom ?: return
+        val oldest = messages.firstOrNull() ?: return
+        if (messagesLoading) return
+        messagesLoading = true
+        scope.launch(Dispatchers.IO) {
+            try {
+                val page = HostedClient.messagesPage(
+                    url, token(), room.id, limit = 100,
+                    before = oldest.created, beforeId = oldest.id
+                )
+                withContext(Dispatchers.Main) {
+                    messages = mergeHosted(page.messages)
+                    messagesTotal = maxOf(page.total, messages.size)
+                    messagesHasMore = page.hasMore
+                    messagesLoading = false; messagesError = null
+                    HostedCache.save(ctx, room.id, messages, messagesTotal, pinnedId)
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    messagesLoading = false
+                    messagesError = "تعذر جلب الرسائل الأقدم: " + diagnoseLinkError(e)
                 }
             }
         }
@@ -1917,8 +1974,10 @@ internal fun HostedRoomsPanel(
     }
 
     LaunchedEffect(url) { if (autoLoad) refreshRooms() }
-    LaunchedEffect(selectedRoomId) {
-        if (selectedRoomId != null) refreshMessages()
+    // v3.20 إصلاح جذري: في الشاشة المستقلة تصل قائمة الغرف بعد أول تركيب،
+    // فكان طلب الرسائل يبدأ وselectedRoom فارغ ثم لا يُعاد أبدًا فتظهر 0 رسالة.
+    LaunchedEffect(selectedRoom?.id) {
+        if (selectedRoom != null) refreshMessages()
     }
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) hostedListState.animateScrollToItem(messages.lastIndex)
@@ -2001,12 +2060,12 @@ internal fun HostedRoomsPanel(
         }
         selectedRoom?.let { room ->
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconActionButton("→", onClick = { selectRoom(null); messages = emptyList() })
+                IconActionButton("→", onClick = { selectRoom(null) }) // v3.20: الرسائل تبقى في الكاش
                 HGap(8)
                 Column(modifier = Modifier.weight(1f)) {
                     Text("☁️ ${room.name}", fontWeight = FontWeight.Bold, fontSize = 17.sp, maxLines = 1)
                     Text(
-                        "غرفة مستضافة • ${room.memberBotIds.size} بوت عضو • ${messages.size} رسالة" +
+                        "غرفة مستضافة • ${room.memberBotIds.size} بوت عضو • ${maxOf(messagesTotal, messages.size)} رسالة" +
                             if (BridgeEngine.busy != null) " • 🤖 $BridgeEngine.busy يكتب الآن…" else "",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.primary, maxLines = 1
@@ -2079,20 +2138,50 @@ internal fun HostedRoomsPanel(
                         else -> true
                     }
                 }
-            LazyColumn(state = hostedListState, modifier = Modifier.weight(1f).fillMaxWidth()) {
-            if (shownMsgs.isEmpty()) {
-                item { EmptyHint("لا رسائل بعد في هذه الغرفة المستضافة.") }
-            }
-            if (shownMsgs.size > hostedVisible) {
-                item {
-                    OutlinedButton(
-                        onClick = { hostedVisible += 100 },
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("⬆️ عرض رسائل أقدم (${shownMsgs.size - hostedVisible} متبقية)") }
+            if (messagesError != null) {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer
+                    ),
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(messagesError ?: "", fontSize = 12.sp, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { refreshMessages() }) { Text("إعادة المحاولة") }
+                    }
                 }
             }
-            itemsIndexed(shownMsgs.takeLast(hostedVisible), key = { _, it -> it.id }) { idx, msg ->
-                val shownHosted = shownMsgs.takeLast(hostedVisible)
+            LazyColumn(state = hostedListState, modifier = Modifier.weight(1f).fillMaxWidth()) {
+            if (shownMsgs.isEmpty()) {
+                item {
+                    EmptyHint(
+                        when {
+                            messagesLoading || !messagesLoaded -> "جارٍ جلب رسائل الغرفة…"
+                            messagesError != null -> "تعذر جلب الرسائل. اضغط إعادة المحاولة أعلاه."
+                            else -> "لا رسائل بعد في هذه الغرفة المستضافة."
+                        }
+                    )
+                }
+            }
+            if (messagesHasMore && hostedSearch.isBlank()) {
+                item {
+                    OutlinedButton(
+                        onClick = { loadOlderHosted() },
+                        enabled = !messagesLoading,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            if (messagesLoading) "جارٍ جلب الأقدم…"
+                            else "⬆️ جلب رسائل أقدم (${maxOf(messagesTotal - messages.size, 0)} متبقية)"
+                        )
+                    }
+                }
+            }
+            itemsIndexed(shownMsgs, key = { _, it -> it.id }) { idx, msg ->
+                val shownHosted = shownMsgs
                 if (idx == 0 || fmtDayKey(shownHosted[idx - 1].created) != fmtDayKey(msg.created)) {
                     DateDivider(msg.created)
                 }

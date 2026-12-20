@@ -160,7 +160,7 @@ private fun httpPostJsonOnce(urlStr: String, headers: Map<String, String>, body:
         conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
         val code = conn.responseCode
         val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-        val text = stream?.bufferedReader(Charsets.UTF_8)?.readText()?.take(200000) ?: ""
+        val text = stream?.bufferedReader(Charsets.UTF_8)?.readText()?.take(4000000) ?: "" // v3.20: حد 200 ألف كان يقطع JSON الرسائل
         return code to text
     } finally {
         conn.disconnect()
@@ -925,6 +925,84 @@ internal data class HostedMsg(
     val edited: Long = 0L,
     val deleted: Boolean = false
 )
+internal data class HostedMsgPage(
+    val messages: List<HostedMsg> = emptyList(),
+    val total: Int = 0,
+    val hasMore: Boolean = false
+)
+
+internal data class CachedHostedRoom(
+    val messages: List<HostedMsg> = emptyList(),
+    val total: Int = 0,
+    val pinnedId: String = "",
+    val updatedAt: Long = 0L
+)
+
+/** نسخة محلية لرسائل الغرف المستضافة (v3.20): تظهر فورًا حتى بلا إنترنت،
+ *  ولا تُمسح عند التنقل أو إغلاق التطبيق. ملف مستقل حتى لا تضخم النسخ الاحتياطي. */
+internal object HostedCache {
+    private fun file(ctx: Context) = java.io.File(ctx.filesDir, "hosted-room-cache.json")
+    private val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+    @Synchronized
+    private fun readAll(ctx: Context): JSONObject = try {
+        val f = file(ctx)
+        if (f.exists()) JSONObject(f.readText(Charsets.UTF_8)) else JSONObject()
+    } catch (e: Exception) { JSONObject() }
+
+    fun load(ctx: Context, roomId: String): CachedHostedRoom {
+        if (roomId.isBlank()) return CachedHostedRoom()
+        val o = readAll(ctx).optJSONObject(roomId) ?: return CachedHostedRoom()
+        val arr = o.optJSONArray("messages") ?: JSONArray()
+        val list = (0 until arr.length()).mapNotNull {
+            val m = arr.optJSONObject(it) ?: return@mapNotNull null
+            HostedMsg(
+                id = m.optString("id"), fromBotId = m.optString("fromBotId"),
+                fromName = m.optString("fromName", "عبد"),
+                fromUsername = m.optString("fromUsername"), text = m.optString("text"),
+                replyTo = m.optString("replyTo"), created = m.optLong("created"),
+                reactions = m.optString("reactions"),
+                reactionActors = m.optString("reactionActors"),
+                edited = m.optLong("edited"), deleted = m.optBoolean("deleted")
+            )
+        }.filter { it.id.isNotBlank() }
+            .sortedWith(compareBy<HostedMsg> { it.created }.thenBy { it.id })
+        return CachedHostedRoom(list, o.optInt("total", list.size),
+            o.optString("pinnedId"), o.optLong("updatedAt"))
+    }
+
+    fun save(ctx: Context, roomId: String, messages: List<HostedMsg>, total: Int, pinnedId: String) {
+        if (roomId.isBlank() || messages.isEmpty()) return // لا نمسح كاشًا غير فارغ بنتيجة فارغة
+        val appCtx = ctx.applicationContext
+        val snapshot = messages.distinctBy { it.id }
+            .sortedWith(compareBy<HostedMsg> { it.created }.thenBy { it.id }).takeLast(500)
+        executor.execute {
+            try {
+                val all = readAll(appCtx)
+                all.put(roomId, JSONObject().apply {
+                    put("total", maxOf(total, snapshot.size)); put("pinnedId", pinnedId)
+                    put("updatedAt", System.currentTimeMillis())
+                    put("messages", JSONArray().apply {
+                        snapshot.forEach { m -> put(JSONObject().apply {
+                            put("id", m.id); put("fromBotId", m.fromBotId)
+                            put("fromName", m.fromName); put("fromUsername", m.fromUsername)
+                            put("text", m.text); put("replyTo", m.replyTo)
+                            put("created", m.created); put("reactions", m.reactions)
+                            put("reactionActors", m.reactionActors); put("edited", m.edited)
+                            put("deleted", m.deleted)
+                        }) }
+                    })
+                })
+                val tmp = java.io.File(appCtx.filesDir, "hosted-room-cache.json.tmp")
+                tmp.writeText(all.toString(), Charsets.UTF_8)
+                if (!tmp.renameTo(file(appCtx))) {
+                    file(appCtx).writeText(all.toString(), Charsets.UTF_8); tmp.delete()
+                }
+            } catch (e: Exception) { /* الكاش اختياري؛ رسائل الخادم هي الأصل */ }
+        }
+    }
+}
+
 internal data class HostedUpdate(val updateId: Long, val roomId: String, val fromName: String, val text: String, val messageId: String = "")
 
 /** بوت مستضاف كما يعيده GET /api/bots — بلا أي توكن؛ التوكن يظهر مرة واحدة فقط عند الإنشاء/التدوير. */
@@ -1048,7 +1126,7 @@ internal object HostedClient {
             if (body != null) conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.bufferedReader(Charsets.UTF_8)?.readText()?.take(200000) ?: ""
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.readText()?.take(4000000) ?: "" // v3.20: حد 200 ألف كان يقطع JSON الرسائل
             val json = try { JSONObject(text) } catch (e: Exception) { JSONObject().put("raw", text) }
             if (code !in 200..299) {
                 throw HostedHttpException(code,
@@ -1146,10 +1224,17 @@ internal object HostedClient {
     }
 
     // ---------- v3.16: رسائل غنية وتفاعلات وتعديل وحذف وتثبيت ----------
-    fun messagesRich(base: String, adminToken: String, roomId: String): List<HostedMsg> {
-        val arr = request(base, "/api/rooms/$roomId/messages?limit=500", adminToken)
-            .optJSONArray("messages") ?: JSONArray()
-        return (0 until arr.length()).map {
+    /** صفحة رسائل مستضافة (v3.20): أحدث الرسائل افتراضيًا، وbefore يجلب الأقدم. */
+    fun messagesPage(
+        base: String, adminToken: String, roomId: String,
+        limit: Int = 100, before: Long = 0L, beforeId: String = ""
+    ): HostedMsgPage {
+        val q = "/api/rooms/$roomId/messages?limit=${limit.coerceIn(1, 500)}" +
+            if (before > 0) "&before=$before&before_id=" +
+                java.net.URLEncoder.encode(beforeId, "UTF-8") else ""
+        val j = request(base, q, adminToken)
+        val arr = j.optJSONArray("messages") ?: JSONArray()
+        val list = (0 until arr.length()).map {
             val m = arr.getJSONObject(it)
             HostedMsg(
                 id = m.optString("id"),
@@ -1164,8 +1249,16 @@ internal object HostedClient {
                 edited = m.optLong("edited", 0L),
                 deleted = m.optInt("deleted", 0) == 1
             )
-        }
+        }.sortedWith(compareBy<HostedMsg> { it.created }.thenBy { it.id })
+        return HostedMsgPage(
+            messages = list,
+            total = j.optInt("total", list.size),
+            hasMore = j.optBoolean("has_more", false)
+        )
     }
+
+    fun messagesRich(base: String, adminToken: String, roomId: String): List<HostedMsg> =
+        messagesPage(base, adminToken, roomId, limit = 500).messages
 
     fun sendReply(base: String, adminToken: String, roomId: String, text: String, replyToId: String) {
         request(base, "/api/rooms/$roomId/messages", adminToken, JSONObject().apply {

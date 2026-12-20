@@ -18,7 +18,7 @@ export interface Env {
   ADMIN_TOKEN?: string;
 }
 
-const VERSION = "3.19";
+const VERSION = "3.20";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -1746,14 +1746,41 @@ export class ChatRoom {
         return new Response(null, { status: 101, webSocket: pair[0] });
       }
       if (url.pathname === "/messages" && req.method === "GET") {
+        // v3.20: بلا after/before نعيد أحدث الرسائل (لا أقدمها)، وbefore يجلب الأقدم.
         const after = Number(url.searchParams.get("after") || 0) || 0;
+        const before = Number(url.searchParams.get("before") || 0) || 0;
+        const beforeId = String(url.searchParams.get("before_id") || "");
         const limit = Math.min(
           500, Math.max(1, Number(url.searchParams.get("limit") || 500) || 500)
         );
-        const rows = (this.sql.exec(
-          "SELECT * FROM messages WHERE created>? ORDER BY created LIMIT ?", after, limit
-        ).toArray() as any[]).map((m) => ({ ...m, buttons: JSON.parse(m.buttons || "[]") }));
-        return json({ ok: true, messages: rows });
+        const totalRow = this.sql.exec("SELECT COUNT(*) AS c FROM messages").toArray() as any[];
+        const total = totalRow.length ? Number(totalRow[0].c || 0) : 0;
+        let rows: any[];
+        if (after > 0) {
+          rows = this.sql.exec(
+            "SELECT * FROM messages WHERE created>? ORDER BY created ASC, id ASC LIMIT ?", after, limit
+          ).toArray() as any[];
+        } else if (before > 0) {
+          rows = (this.sql.exec(
+            "SELECT * FROM messages WHERE created<? OR (created=? AND id<?) ORDER BY created DESC, id DESC LIMIT ?",
+            before, before, beforeId, limit
+          ).toArray() as any[]).reverse();
+        } else {
+          rows = (this.sql.exec(
+            "SELECT * FROM messages ORDER BY created DESC, id DESC LIMIT ?", limit
+          ).toArray() as any[]).reverse();
+        }
+        const mapped = rows.map((m) => ({ ...m, buttons: JSON.parse(m.buttons || "[]") }));
+        let hasMore = false;
+        if (mapped.length) {
+          const first = mapped[0];
+          const older = this.sql.exec(
+            "SELECT COUNT(*) AS c FROM messages WHERE created<? OR (created=? AND id<?)",
+            first.created, first.created, String(first.id)
+          ).toArray() as any[];
+          hasMore = older.length ? Number(older[0].c || 0) > 0 : false;
+        }
+        return json({ ok: true, messages: mapped, total, has_more: hasMore });
       }
       if (url.pathname === "/messages" && req.method === "POST") {
         const b = await readBody(req);
@@ -2513,11 +2540,13 @@ async function handleAdminApi(req: Request, env: Env, url: URL): Promise<Respons
     }
     if (req.method === "GET") {
       const after = Number(url.searchParams.get("after") || 0) || 0;
+      const before = Number(url.searchParams.get("before") || 0) || 0;
+      const beforeId = encodeURIComponent(url.searchParams.get("before_id") || "");
       const limit = Math.min(
         500, Math.max(1, Number(url.searchParams.get("limit") || 500) || 500)
       );
       return roomStub(env, room.id).fetch(
-        `https://room/messages?after=${after}&limit=${limit}`
+        `https://room/messages?after=${after}&before=${before}&before_id=${beforeId}&limit=${limit}`
       );
     }
     if (req.method === "POST") {

@@ -143,7 +143,15 @@ internal object BridgeEngine {
         val seeded = prefs.getBoolean("seeded", false)
         val editor = prefs.edit()
         for (room in HostedClient.listRooms(url, admin)) {
-            val msgs = HostedClient.messagesRich(url, admin, room.id)
+            // v3.20: آخر 20 فقط بدل 500 كل دورة (بيانات هاتف)، وتحديث الكاش المحلي
+            val page = HostedClient.messagesPage(url, admin, room.id, limit = 20)
+            val msgs = page.messages
+            if (msgs.isNotEmpty()) {
+                val cached = HostedCache.load(ctx, room.id)
+                val merged = (cached.messages + msgs).associateBy { it.id }.values
+                    .sortedWith(compareBy<HostedMsg> { it.created }.thenBy { it.id })
+                HostedCache.save(ctx, room.id, merged, page.total, cached.pinnedId)
+            }
             val last = msgs.lastOrNull() ?: continue
             val key = "last:" + room.id
             val prev = prefs.getString(key, "") ?: ""

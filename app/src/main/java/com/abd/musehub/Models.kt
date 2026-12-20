@@ -538,6 +538,11 @@ internal object Store {
                 migrated
             } else loaded
         } catch (e: Exception) {
+            // v3.20: لا نضيع ملفًا تالفًا بصمت؛ نحفظ نسخة منه قبل أي حفظ جديد
+            try {
+                val bak = File(ctx.filesDir, "hub-data-corrupt-${System.currentTimeMillis()}.json")
+                f.copyTo(bak, overwrite = false)
+            } catch (ignored: Exception) { }
             AppData(templates = builtinTemplates())
         }
     }
@@ -555,7 +560,13 @@ internal object Store {
             val snapshot = pendingSave ?: return@execute
             pendingSave = null
             try {
-                file(appCtx).writeText(toJson(snapshot).toString(), Charsets.UTF_8)
+                // v3.20: كتابة ذرية حتى لا يفسد الملف إن قُتل التطبيق أثناء الحفظ
+                val tmp = File(appCtx.filesDir, "hub-data.json.tmp")
+                tmp.writeText(toJson(snapshot).toString(), Charsets.UTF_8)
+                if (!tmp.renameTo(file(appCtx))) {
+                    file(appCtx).writeText(toJson(snapshot).toString(), Charsets.UTF_8)
+                    tmp.delete()
+                }
             } catch (e: Exception) {
                 // الحفظ المحلي فشل؛ تبقى البيانات في الذاكرة لهذه الجلسة
             }
