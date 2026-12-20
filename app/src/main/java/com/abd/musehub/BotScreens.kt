@@ -286,6 +286,8 @@ private fun BotFormDialog(
     var commands by remember { mutableStateOf(initial?.commands ?: "/help - مساعدة\n/status - الحالة") }
     var canTrigger by remember { mutableStateOf(initial?.canTrigger ?: "") }
     var autoReply by remember { mutableStateOf(initial?.autoReply ?: true) }
+    var reactionsEnabled by remember { mutableStateOf(initial?.reactionsEnabled ?: true) }
+    var reactionStyle by remember { mutableStateOf(initial?.reactionStyle ?: "auto") }
     var apiKey by remember { mutableStateOf("") }
     var webhookSecret by remember { mutableStateOf("") }
     var testing by remember { mutableStateOf(false) }
@@ -301,6 +303,7 @@ private fun BotFormDialog(
         maxTokens = maxTokens.toIntOrNull()?.coerceIn(512, 32000) ?: 4096,
         webhookUrl = webhookUrl.trim(), localReply = localReply,
         commands = commands, canTrigger = canTrigger.trim(), autoReply = autoReply,
+        reactionsEnabled = reactionsEnabled, reactionStyle = reactionStyle,
         modelTestedAt = modelTestedAt
     )
 
@@ -323,6 +326,27 @@ private fun BotFormDialog(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("يرد تلقائيًا في الغرف", modifier = Modifier.weight(1f), fontSize = 14.sp)
                         Switch(checked = autoReply, onCheckedChange = { autoReply = it })
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("يتفاعل على الرسائل 👀✅❤️", modifier = Modifier.weight(1f), fontSize = 14.sp)
+                        Switch(checked = reactionsEnabled, onCheckedChange = { reactionsEnabled = it })
+                    }
+                    if (reactionsEnabled) {
+                        Text("أسلوب التفاعل", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        ChipRow(
+                            listOf("تلقائي", "مختصر ✅ فقط", "معبّر 🤔❤️"),
+                            when (reactionStyle) {
+                                "minimal" -> "مختصر ✅ فقط"
+                                "expressive" -> "معبّر 🤔❤️"
+                                else -> "تلقائي"
+                            }
+                        ) { label ->
+                            reactionStyle = when (label) {
+                                "مختصر ✅ فقط" -> "minimal"
+                                "معبّر 🤔❤️" -> "expressive"
+                                else -> "auto"
+                            }
+                        }
                     }
                     Field("يستطيع مناداته فقط (usernames بفواصل، فارغ=الكل)", canTrigger, { canTrigger = it })
                     when (kind) {
@@ -1184,6 +1208,7 @@ private fun ChatRoomDetail(
                             ) {
                                 ReactionBadge(
                                     reactions = msg.reactions,
+                                    reactionActors = msg.reactionActors,
                                     myReactions = myReactions.filter { it.startsWith(msg.id + "|") }
                                         .map { it.substringAfter('|') }.toSet(),
                                     onToggle = { emoji ->
@@ -1192,7 +1217,8 @@ private fun ChatRoomDetail(
                                         myReactions = if (add) myReactions + key else myReactions - key
                                         update(data.copy(chatMsgs = data.chatMsgs.map {
                                             if (it.id == msg.id) it.copy(
-                                                reactions = toggleReaction(it.reactions, emoji, add)
+                                                reactions = toggleReaction(it.reactions, emoji, add),
+                                                reactionActors = withReactionActor(it.reactionActors, emoji, "عبد", add)
                                             ) else it
                                         }))
                                     }
@@ -1237,7 +1263,8 @@ private fun ChatRoomDetail(
                             myReactions = if (add) myReactions + key else myReactions - key
                             update(data.copy(chatMsgs = data.chatMsgs.map {
                                 if (it.id == msg.id) it.copy(
-                                    reactions = toggleReaction(it.reactions, emoji, add)
+                                    reactions = toggleReaction(it.reactions, emoji, add),
+                                                reactionActors = withReactionActor(it.reactionActors, emoji, "عبد", add)
                                 ) else it
                             }))
                         })
@@ -1803,6 +1830,8 @@ internal fun HostedRoomsPanel(
     var hostedEditText by remember { mutableStateOf("") }
     var hostedVisible by remember { mutableStateOf(100) }
     var hostedMyReactions by remember { mutableStateOf<Set<String>>(emptySet()) }
+    // v3.19: فقاعات إرسال صامتة (نص، فشل؟) بدل حوار تنبيه
+    var pendingSend by remember { mutableStateOf<List<Pair<String, Boolean>>>(emptyList()) }
     var input by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
     var loadError by remember { mutableStateOf<String?>(null) }
@@ -1860,12 +1889,27 @@ internal fun HostedRoomsPanel(
             val result = try { block() } catch (e: Exception) { "خطأ: ${e.message}" }
             withContext(Dispatchers.Main) {
                 loading = false
-                showNotice(result)
+                if (result.isNotBlank()) showNotice(result)
                 after()
             }
         }
     }
 
+
+    fun sendHostedSilent(text: String, replyId: String) {
+        val room = selectedRoom ?: return
+        pendingSend = pendingSend + (text to false)
+        scope.launch(Dispatchers.IO) {
+            val ok = try {
+                HostedClient.sendReply(url, token(), room.id, text, replyId); true
+            } catch (e: Exception) { false }
+            withContext(Dispatchers.Main) {
+                pendingSend = if (ok) pendingSend - (text to false)
+                    else pendingSend.map { if (it.first == text && !it.second) text to true else it }
+                if (ok) refreshMessages()
+            }
+        }
+    }
 
     // v3.17: الجسر يعيش في BridgeEngine خارج الواجهة ليستمر في الخلفية
     LaunchedEffect(bridgeOn) {
@@ -2100,6 +2144,7 @@ internal fun HostedRoomsPanel(
                             ) {
                                 ReactionBadge(
                                     reactions = msg.reactions,
+                                    reactionActors = msg.reactionActors,
                                     myReactions = hostedMyReactions
                                         .filter { it.startsWith(msg.id + "|") }
                                         .map { it.substringAfter('|') }.toSet(),
@@ -2110,7 +2155,8 @@ internal fun HostedRoomsPanel(
                                             if (add) hostedMyReactions + key else hostedMyReactions - key
                                         messages = messages.map {
                                             if (it.id == msg.id) it.copy(
-                                                reactions = toggleReaction(it.reactions, emoji, add)
+                                                reactions = toggleReaction(it.reactions, emoji, add),
+                                                reactionActors = withReactionActor(it.reactionActors, emoji, "عبد", add)
                                             ) else it
                                         }
                                         scope.launch(Dispatchers.IO) {
@@ -2139,6 +2185,34 @@ internal fun HostedRoomsPanel(
                                         .padding(horizontal = 4.dp)
                                 )
                             }
+                        }
+                    }
+                }
+            }
+            items(pendingSend) { (pendingText, failed) ->
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.Start
+                ) {
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.primaryContainer
+                        ),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.widthIn(max = 320.dp).wrapContentWidth()
+                            .clickable(enabled = failed) {
+                                pendingSend = pendingSend - (pendingText to true)
+                                sendHostedSilent(pendingText, "")
+                            }
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)) {
+                            Text(pendingText, fontSize = 14.sp)
+                            Text(
+                                if (failed) "⚠️ فشل الإرسال — اضغط لإعادة المحاولة"
+                                else "🕐 جارٍ الإرسال…",
+                                fontSize = 10.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 }
@@ -2250,13 +2324,7 @@ internal fun HostedRoomsPanel(
                             } else raw
                             val replyId = hostedReplyTo?.id ?: ""
                             input = ""; hostedReplyTo = null
-                            runAsync(
-                                {
-                                    HostedClient.sendReply(url, token(), room.id, text, replyId)
-                                    "أُرسلت إلى الغرفة المستضافة ✅"
-                                },
-                                after = { refreshMessages() }
-                            )
+                            sendHostedSilent(text, replyId)
                         }
                     }
                 ) { Text("➤", fontSize = 17.sp) }
@@ -2309,7 +2377,7 @@ internal fun HostedRoomsPanel(
                         runAsync(
                             {
                                 HostedClient.send(url, token(), room.id, text)
-                                "نُشر الاستطلاع 📊"
+                                ""
                             },
                             after = { refreshMessages() }
                         )
@@ -2456,7 +2524,8 @@ internal fun HostedRoomsPanel(
                                     if (add) hostedMyReactions + key else hostedMyReactions - key
                                 messages = messages.map {
                                     if (it.id == msg.id) it.copy(
-                                        reactions = toggleReaction(it.reactions, emoji, add)
+                                        reactions = toggleReaction(it.reactions, emoji, add),
+                                                reactionActors = withReactionActor(it.reactionActors, emoji, "عبد", add)
                                     ) else it
                                 }
                                 scope.launch(Dispatchers.IO) {
@@ -2708,7 +2777,7 @@ internal fun HostedScreen(
             }
             withContext(Dispatchers.Main) {
                 busy = false
-                showNotice(result)
+                if (result.isNotBlank()) showNotice(result)
                 after()
             }
         }

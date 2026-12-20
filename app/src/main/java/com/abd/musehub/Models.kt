@@ -286,7 +286,10 @@ internal data class BotDef(
     val shortDescription: String = "",
     val privacyMode: Boolean = true,
     val allowJoinGroups: Boolean = true,
-    val modelTestedAt: Long = 0L // آخر اختبار نموذج ناجح (v3.10)
+    val modelTestedAt: Long = 0L, // آخر اختبار نموذج ناجح (v3.10)
+    // v3.19: تفاعلات البوت التلقائية على الرسائل
+    val reactionsEnabled: Boolean = true,
+    val reactionStyle: String = "auto" // auto/minimal/expressive
 )
 
 internal data class ChatRoomDef(
@@ -327,6 +330,7 @@ internal data class ChatMsg(
     val attachmentName: String = "",
     // v3.16: تفاعلات "👍:2,❤️:1" وتعديل وحذف ناعم واستطلاع
     val reactions: String = "",
+    val reactionActors: String = "", // v3.19 JSON {"👀":["@bot"]}
     val editedAt: Long = 0L,
     val deleted: Boolean = false,
     val pollId: String = ""
@@ -669,6 +673,7 @@ internal object Store {
                     put("localReply", b.localReply); put("commands", b.commands)
                     if (includePin) put("tokenHash", b.tokenHash)
                     put("enabled", b.enabled); put("autoReply", b.autoReply)
+                    put("reactionsEnabled", b.reactionsEnabled); put("reactionStyle", b.reactionStyle)
                     put("canTrigger", b.canTrigger); put("updateOffset", b.updateOffset)
                     put("createdAt", b.createdAt); put("msgCount", b.msgCount)
                     put("totalTokens", b.totalTokens); put("totalLatencyMs", b.totalLatencyMs)
@@ -699,7 +704,7 @@ internal object Store {
                     put("threadId", m.threadId); put("createdAt", m.createdAt); put("runId", m.runId)
                     put("tokens", m.tokens); put("latencyMs", m.latencyMs); put("error", m.error)
                     put("attachmentId", m.attachmentId); put("attachmentName", m.attachmentName)
-                    put("reactions", m.reactions); put("editedAt", m.editedAt)
+                    put("reactions", m.reactions); put("reactionActors", m.reactionActors); put("editedAt", m.editedAt)
                     put("deleted", m.deleted); put("pollId", m.pollId)
                     put("buttons", JSONArray().apply {
                         m.buttons.forEach { btn -> put(JSONObject().apply { put("label", btn.label); put("data", btn.data) }) }
@@ -985,6 +990,8 @@ internal object Store {
                 webhookUrl = b.optString("webhookUrl"), localReply = b.optString("localReply"),
                 commands = b.optString("commands"), tokenHash = b.optString("tokenHash"),
                 enabled = b.optBoolean("enabled", true), autoReply = b.optBoolean("autoReply", true),
+                reactionsEnabled = b.optBoolean("reactionsEnabled", true),
+                reactionStyle = b.optString("reactionStyle", "auto").ifBlank { "auto" },
                 canTrigger = b.optString("canTrigger"), updateOffset = b.optLong("updateOffset", 0L),
                 createdAt = b.optLong("createdAt", 0L), msgCount = b.optInt("msgCount", 0),
                 totalTokens = b.optLong("totalTokens", 0L), totalLatencyMs = b.optLong("totalLatencyMs", 0L),
@@ -1033,7 +1040,8 @@ internal object Store {
                 error = m.optString("error"),
                 attachmentId = m.optString("attachmentId"),
                 attachmentName = m.optString("attachmentName"),
-                reactions = m.optString("reactions"), editedAt = m.optLong("editedAt", 0L),
+                reactions = m.optString("reactions"), reactionActors = m.optString("reactionActors"),
+                editedAt = m.optLong("editedAt", 0L),
                 deleted = m.optBoolean("deleted", false), pollId = m.optString("pollId")
             )
         }

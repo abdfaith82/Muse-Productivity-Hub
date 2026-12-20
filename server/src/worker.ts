@@ -18,7 +18,7 @@ export interface Env {
   ADMIN_TOKEN?: string;
 }
 
-const VERSION = "3.18";
+const VERSION = "3.19";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -1680,6 +1680,8 @@ export class ChatRoom {
     addColumnIfMissing(this.sql, "messages", "source", "TEXT DEFAULT ''");
     // v3.16: تفاعلات وتعديل وحذف ناعم وتثبيت — أعمدة اختيارية بتوافق خلفي
     addColumnIfMissing(this.sql, "messages", "reactions", "TEXT DEFAULT ''");
+    // v3.19: أسماء المتفاعلين JSON {"👀":["@bot"]} بتوافق خلفي
+    addColumnIfMissing(this.sql, "messages", "reaction_actors", "TEXT DEFAULT ''");
     addColumnIfMissing(this.sql, "messages", "edited", "INTEGER DEFAULT 0");
     addColumnIfMissing(this.sql, "messages", "deleted", "INTEGER DEFAULT 0");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS room_meta(
@@ -1790,17 +1792,31 @@ export class ChatRoom {
         if (action === "react") {
           const emoji = String(b.emoji || "").slice(0, 8);
           if (!emoji) return err("emoji مطلوب");
+          const actor = String(b.actor_name || "").slice(0, 64);
           const map = new Map<string, number>();
           for (const part of String(rows[0].reactions || "").split(",")) {
             const i = part.lastIndexOf(":");
             if (i > 0) map.set(part.slice(0, i), Number(part.slice(i + 1)) || 0);
           }
-          const next = (map.get(emoji) || 0) + (b.remove ? -1 : 1);
+          let actors: Record<string, string[]> = {};
+          try { actors = JSON.parse(String(rows[0].reaction_actors || "{}")) || {}; } catch { actors = {}; }
+          const list: string[] = Array.isArray(actors[emoji]) ? actors[emoji] : [];
+          let delta = 0;
+          if (actor) {
+            const has = list.includes(actor);
+            if (b.remove && has) { actors[emoji] = list.filter((a) => a !== actor); delta = -1; }
+            else if (!b.remove && !has) { actors[emoji] = [...list, actor]; delta = 1; }
+            if (actors[emoji] && !actors[emoji].length) delete actors[emoji];
+          } else {
+            delta = b.remove ? -1 : 1;
+          }
+          const next = (map.get(emoji) || 0) + delta;
           if (next <= 0) map.delete(emoji); else map.set(emoji, next);
           const reactions = [...map.entries()].map(([e, c]) => `${e}:${c}`).join(",");
-          this.sql.exec("UPDATE messages SET reactions=? WHERE id=?", reactions, mid);
-          this.broadcast({ type: "react", message_id: mid, reactions });
-          return json({ ok: true, message_id: mid, reactions });
+          const reactionActors = JSON.stringify(actors);
+          this.sql.exec("UPDATE messages SET reactions=?, reaction_actors=? WHERE id=?", reactions, reactionActors, mid);
+          this.broadcast({ type: "react", message_id: mid, reactions, reaction_actors: reactionActors });
+          return json({ ok: true, message_id: mid, reactions, reaction_actors: reactionActors });
         }
         if (action === "edit") {
           const text = validateText(b.text);
@@ -1957,6 +1973,8 @@ function formatRoomMessage(m: any, room: any): any {
     from_name: m.from_name || "",
     from_username: m.from_username || "",
     text: m.text || "",
+    reactions: m.reactions || "",
+    reaction_actors: m.reaction_actors || "",
     reply_to_message_id: m.reply_to || null,
     buttons: m.buttons || [],
     source: m.source || "",
@@ -2255,6 +2273,32 @@ async function handleBotApi(
         },
       }));
       return botOk(true, rateHeaders);
+    }
+    if (method === "setReaction") {
+      if (!permissions.send) return botErr("هذا البوت بلا صلاحية إرسال", 403, rateHeaders);
+      const room = await resolveRoom(env, body);
+      requireMembership(room, bot.id);
+      const messageId = String(body.message_id ?? body.reply_to_message_id ?? "");
+      const emoji = String(body.emoji || "").slice(0, 8);
+      if (!messageId || !emoji) return botErr("message_id وemoji مطلوبان", 400, rateHeaders);
+      const res = await roomStub(env, room.id).fetch(
+        `https://room/messages/${encodeURIComponent(messageId)}/react`,
+        postJson({ emoji, remove: Boolean(body.remove), actor_name: "@" + bot.username })
+      );
+      const data: any = await res.json().catch(() => ({}));
+      if (!res.ok || data.ok === false) return botErr(data.error || "تعذر التفاعل", res.status || 400, rateHeaders);
+      return botOk({ message_id: messageId, reactions: data.reactions || "", reaction_actors: data.reaction_actors || "" }, rateHeaders);
+    }
+    if (method === "getReactions") {
+      if (!permissions.read && !permissions.mentions) return botErr("هذا البوت بلا صلاحية قراءة", 403, rateHeaders);
+      const room = await resolveRoom(env, { room_id: param("room_id"), chat_id: param("chat_id") });
+      requireMembership(room, bot.id);
+      const messageId = String(param("message_id") || "");
+      const res = await roomStub(env, room.id).fetch("https://room/messages?limit=500");
+      const data: any = await res.json();
+      const m = (data.messages || []).find((x: any) => String(x.id) === messageId);
+      if (!m) return botErr("الرسالة غير موجودة في الغرفة", 404, rateHeaders);
+      return botOk({ message_id: messageId, reactions: m.reactions || "", reaction_actors: m.reaction_actors || "" }, rateHeaders);
     }
     if (method === "answerCallbackQuery") {
       if (!permissions.read && !permissions.mentions && !permissions.send) {

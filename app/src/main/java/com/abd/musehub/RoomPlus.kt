@@ -52,7 +52,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-internal val REACTION_EMOJIS = listOf("👍", "❤️", "🔥", "😂", "🤔", "✅")
+internal val REACTION_EMOJIS = listOf("👍", "❤️", "🔥", "😂", "🤔", "✅", "👀", "⚠️")
 
 /** ساعة الرسالة فقط (v3.17) — التاريخ في فاصل اليوم لا داخل كل فقاعة. */
 internal fun fmtTime(ts: Long): String =
@@ -76,16 +76,108 @@ internal fun DateDivider(ts: Long) {
     }
 }
 
+
+/** v3.19: أسماء المتفاعلين من JSON {"👀":["@bot","عبد"]}. */
+internal fun parseReactionActors(raw: String): Map<String, List<String>> {
+    if (raw.isBlank()) return emptyMap()
+    return try {
+        val o = org.json.JSONObject(raw)
+        o.keys().asSequence().associateWith { k ->
+            val a = o.optJSONArray(k)
+            if (a == null) emptyList() else (0 until a.length()).map { a.optString(it) }.filter { it.isNotBlank() }
+        }.filterValues { it.isNotEmpty() }
+    } catch (e: Exception) { emptyMap() }
+}
+
+internal fun withReactionActor(raw: String, emoji: String, actor: String, add: Boolean): String {
+    val map = parseReactionActors(raw).mapValues { it.value.toMutableList() }.toMutableMap()
+    val list = map.getOrPut(emoji) { mutableListOf() }
+    if (add && actor !in list) list.add(actor)
+    if (!add) list.remove(actor)
+    if (list.isEmpty()) map.remove(emoji)
+    val o = org.json.JSONObject()
+    map.forEach { (e, names) -> o.put(e, org.json.JSONArray(names)) }
+    return o.toString()
+}
+
+/** إيموجي التفاعل التلقائي بحسب المرحلة وأسلوب البوت (v3.19).
+ *  phase: start/done/error. الأسلوب minimal: ✅/⚠️ فقط. */
+internal fun autoReactionEmoji(text: String, phase: String, style: String): String? {
+    val t = text.lowercase()
+    val thanks = listOf("شكرا", "شكرًا", "ممتاز", "رائع", "أحسنت", "احسنت", "جميل", "تمام", "👍", "❤️")
+        .any { t.contains(it) }
+    val question = t.contains("؟") || t.contains("?") ||
+        listOf("كيف", "لماذا", "متى", "أين", "هل ").any { t.contains(it) }
+    return when (phase) {
+        "error" -> "⚠️"
+        "done" -> "✅"
+        else -> when {
+            style == "minimal" -> null
+            thanks -> "❤️"
+            question && style == "expressive" -> "🤔"
+            question -> "👀"
+            else -> "👀"
+        }
+    }
+}
+
+/** يطبق تفاعل بوت على رسالة محلية مرة واحدة لكل إيموجي (حد معدل طبيعي). */
+internal fun AppData.withBotReaction(msgId: String, bot: BotDef, emoji: String): AppData {
+    if (!bot.reactionsEnabled) return this
+    val actor = "@" + bot.username
+    var changed = false
+    val msgs = chatMsgs.map { m ->
+        if (m.id != msgId) m
+        else {
+            val actors = parseReactionActors(m.reactionActors)
+            if (actor in (actors[emoji] ?: emptyList())) m
+            else {
+                changed = true
+                m.copy(
+                    reactions = toggleReaction(m.reactions, emoji, true),
+                    reactionActors = withReactionActor(m.reactionActors, emoji, actor, true)
+                )
+            }
+        }
+    }
+    return if (changed) copy(chatMsgs = msgs) else this
+}
+
 /** شارة تفاعلات صغيرة ملتصقة بالفقاعة (v3.17): تظهر فقط إن وجد تفاعل،
  *  واختيار تفاعل جديد من قائمة الضغط المطول لا من صف دائم. */
 @Composable
 internal fun ReactionBadge(
     reactions: String,
     myReactions: Set<String>,
-    onToggle: (String) -> Unit
+    onToggle: (String) -> Unit,
+    reactionActors: String = ""
 ) {
     val parsed = parseReactions(reactions)
     if (parsed.isEmpty()) return
+    var showActors by remember { mutableStateOf(false) }
+    val actors = parseReactionActors(reactionActors)
+    if (showActors) {
+        AlertDialog(
+            onDismissRequest = { showActors = false },
+            title = { Text("من تفاعل؟") },
+            text = {
+                Column {
+                    parsed.forEach { (emoji, count) ->
+                        val names = actors[emoji].orEmpty()
+                        Text(
+                            "$emoji $count" + if (names.isNotEmpty())
+                                " — " + names.joinToString("، ") else "",
+                            fontSize = 14.sp
+                        )
+                    }
+                    Text("اضغط مطولًا على الرسالة لتغيير تفاعلك.", fontSize = 12.sp)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showActors = false }) { Text("حسنًا") }
+            }
+        )
+    }
     Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
         parsed.forEach { (emoji, count) ->
             val mine = emoji in myReactions
@@ -95,7 +187,7 @@ internal fun ReactionBadge(
                         if (mine) MaterialTheme.colorScheme.primary
                         else MaterialTheme.colorScheme.surfaceVariant
                     )
-                    .clickable { onToggle(emoji) }
+                    .clickable { showActors = true }
                     .padding(horizontal = 7.dp, vertical = 2.dp)
             ) {
                 Text(

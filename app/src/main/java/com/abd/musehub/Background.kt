@@ -227,6 +227,13 @@ internal object BridgeEngine {
                                 "بلغ حد الأدوار (${cur.settings.engineMaxTurns}). اذكر بوتًا من جديد لبدء سلسلة جديدة.")
                             continue
                         }
+                        // v3.19: تفاعل البوت على رسالة عبد عند بدء العمل
+                        if (localBot.reactionsEnabled) {
+                            autoReactionEmoji(u.text, "start", localBot.reactionStyle)?.let { em ->
+                                try { HostedClient.botSetReaction(url, botToken, u.roomId, u.messageId, em) }
+                                catch (e: Exception) { }
+                            }
+                        }
                         busy = localBot.name
                         var transcript = roomMsgs.takeLast((hb?.listenContextSize ?: 20).coerceIn(1, 100)).joinToString("\n\n")
                         // مرفقات دراسة (v3.11، متعددة ووسائط v3.12):
@@ -283,6 +290,10 @@ internal object BridgeEngine {
                             }
                         if (EngineControl.generation == generation && running) {
                             HostedClient.botSend(url, botToken, u.roomId, reply)
+                            if (localBot.reactionsEnabled) {
+                                try { HostedClient.botSetReaction(url, botToken, u.roomId, u.messageId, "✅") }
+                                catch (e: Exception) { }
+                            }
                         }
                         busy = null
                         delay(cur.settings.engineCooldownSec * 1000L)

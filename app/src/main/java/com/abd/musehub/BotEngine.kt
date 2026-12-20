@@ -793,6 +793,10 @@ internal object EngineRunner {
             val freshBot = fresh.botById(bot.id) ?: continue
             if (!isAuto(freshBot)) continue
             val freshRoom = fresh.chatRoomById(roomId) ?: return
+            // v3.19: تفاعل تلقائي عند بدء العمل على رسالة المناداة
+            autoReactionEmoji(trig.text, "start", freshBot.reactionStyle)?.let { em ->
+                data = save(ctx, Store.load(ctx).withBotReaction(trig.id, freshBot, em))
+            }
             val typingKey = "${bot.id}|$roomId|${System.currentTimeMillis() + 120000}"
             data = save(ctx, fresh.copy(typingBots = fresh.typingBots.filter {
                 (it.substringAfterLast('|').toLongOrNull() ?: 0L) > System.currentTimeMillis()
@@ -852,7 +856,8 @@ internal object EngineRunner {
                         freshRoom, freshBot, "⚠️ تعذر ردي: ${e.message}",
                         replyToId = trig.id, runId = runId, error = e.message ?: ""
                     )
-                data = save(ctx, d2.logEngine("خطأ بوت @${bot.username} في «${room.name}»: ${e.message}", isError = true))
+                data = save(ctx, d2.withBotReaction(trig.id, freshBot, "⚠️")
+                    .logEngine("خطأ بوت @${bot.username} في «${room.name}»: ${e.message}", isError = true))
                 turns++
                 continue
             }
@@ -870,7 +875,7 @@ internal object EngineRunner {
                     replyToId = trig.id, runId = runId,
                     tokens = reply.tokens, latencyMs = reply.latencyMs
                 )
-            data = save(ctx, d2)
+            data = save(ctx, d2.withBotReaction(trig.id, freshBot, "✅"))
             turns++
             usedTokens += reply.tokens
             // سلسلة المنشن: رد البوت قد ينادي بوتًا آخر
@@ -916,10 +921,11 @@ internal data class HostedMsg(
     val replyTo: String = "",
     val created: Long = 0L,
     val reactions: String = "",
+    val reactionActors: String = "",
     val edited: Long = 0L,
     val deleted: Boolean = false
 )
-internal data class HostedUpdate(val updateId: Long, val roomId: String, val fromName: String, val text: String)
+internal data class HostedUpdate(val updateId: Long, val roomId: String, val fromName: String, val text: String, val messageId: String = "")
 
 /** بوت مستضاف كما يعيده GET /api/bots — بلا أي توكن؛ التوكن يظهر مرة واحدة فقط عند الإنشاء/التدوير. */
 internal data class HostedBot(
@@ -1111,7 +1117,8 @@ internal object HostedClient {
                 updateId = u.optLong("update_id"),
                 roomId = m.optJSONObject("chat")?.optString("id") ?: "",
                 fromName = m.optJSONObject("from")?.optString("username") ?: "?",
-                text = m.optString("text")
+                text = m.optString("text"),
+                messageId = m.optString("message_id")
             )
         }
     }
@@ -1135,7 +1142,7 @@ internal object HostedClient {
         request(base, "/api/rooms/$roomId/messages", adminToken, JSONObject().apply {
             put("text", text); put("from_name", "عبد")
         })
-        return "أُرسلت إلى الغرفة المستضافة ✅"
+        return "" // v3.19: إرسال صامت بلا حوار
     }
 
     // ---------- v3.16: رسائل غنية وتفاعلات وتعديل وحذف وتثبيت ----------
@@ -1153,6 +1160,7 @@ internal object HostedClient {
                 replyTo = m.optString("reply_to"),
                 created = m.optLong("created", 0L),
                 reactions = m.optString("reactions"),
+                reactionActors = m.optString("reaction_actors"),
                 edited = m.optLong("edited", 0L),
                 deleted = m.optInt("deleted", 0) == 1
             )
@@ -1168,9 +1176,18 @@ internal object HostedClient {
 
     fun reactMessage(base: String, adminToken: String, roomId: String, msgId: String, emoji: String, remove: Boolean): String {
         val j = request(base, "/api/rooms/$roomId/messages/$msgId/react", adminToken, JSONObject().apply {
-            put("emoji", emoji); put("remove", remove)
+            put("emoji", emoji); put("remove", remove); put("actor_name", "عبد")
         })
         return j.optString("reactions")
+    }
+
+    /** v3.19: بوت مستضاف/جسر يتفاعل على رسالة بتوكنه (Bot API setReaction). */
+    fun botSetReaction(base: String, botToken: String, roomId: String, messageId: String, emoji: String, remove: Boolean = false) {
+        if (messageId.isBlank() || emoji.isBlank()) return
+        request(base, "/bot$botToken/setReaction", "", JSONObject().apply {
+            put("room_id", roomId); put("message_id", messageId)
+            put("emoji", emoji); put("remove", remove)
+        })
     }
 
     fun editMessage(base: String, adminToken: String, roomId: String, msgId: String, text: String) {
