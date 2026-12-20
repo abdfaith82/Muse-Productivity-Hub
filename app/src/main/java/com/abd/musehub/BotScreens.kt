@@ -12,6 +12,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
@@ -1336,15 +1339,19 @@ private fun ChatRoomDetail(
             commands = ROOM_COMMANDS,
             onPick = { input = it }
         )
-        // شريط كتابة واحد مدمج (v3.13): أدوات وإرفاق وتسجيل وحقل وإرسال
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
-                .clip(RoundedCornerShape(26.dp))
+        // v3.20: مربع كتابة واسع بعرض الشاشة، والأيقونات والإرسال في صف مدمج أسفله
+        Column(
+            modifier = Modifier.fillMaxWidth().imePadding()
+                .clip(RoundedCornerShape(22.dp))
                 .background(MaterialTheme.colorScheme.surfaceVariant)
-                .padding(horizontal = 6.dp, vertical = 2.dp)
+                .padding(horizontal = 8.dp, vertical = 6.dp)
         ) {
-            IconActionButton("🧰", onClick = { showTools = true })
+            ComposerField(input) { input = it }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+            IconActionButton("🧰", onClick = { showTools = true }, sizeDp = 38)
             AttachFilesButton(compact = true) { uris ->
                 scope.launch(Dispatchers.IO) {
                     val imported = mutableListOf<RoomAttachment>()
@@ -1396,13 +1403,10 @@ private fun ChatRoomDetail(
                 },
                 onError = { showNotice(it) }
             )
-            HGap(4)
-            Box(modifier = Modifier.weight(1f)) {
-                Field("رسالة… اذكر @username", input, { input = it }, singleLine = false, minLines = 1)
-            }
-            HGap(6)
+            Spacer(modifier = Modifier.weight(1f))
             Button(onClick = { sendAsAbd(input) }, enabled = input.isNotBlank()) {
-                Text("➤", fontSize = 17.sp)
+                Text("إرسال ➤", fontSize = 15.sp)
+            }
             }
         }
     }
@@ -2332,15 +2336,19 @@ internal fun HostedRoomsPanel(
                 commands = ROOM_COMMANDS,
                 onPick = { input = it }
             )
-            // شريط كتابة واحد مدمج: أدوات وإرفاق وتسجيل وحقل وإرسال
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
-                    .clip(RoundedCornerShape(26.dp))
+            // v3.20: مربع كتابة واسع بعرض الشاشة، والأيقونات والإرسال في صف مدمج أسفله
+            Column(
+                modifier = Modifier.fillMaxWidth().imePadding()
+                    .clip(RoundedCornerShape(22.dp))
                     .background(MaterialTheme.colorScheme.surfaceVariant)
-                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                    .padding(horizontal = 8.dp, vertical = 6.dp)
             ) {
-                IconActionButton("🧰", onClick = { showHostedTools = true })
+                ComposerField(input) { input = it }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                IconActionButton("🧰", onClick = { showHostedTools = true }, sizeDp = 38)
                 AttachFilesButton(compact = true) { uris ->
                     scope.launch(Dispatchers.IO) {
                         val imported = mutableListOf<RoomAttachment>()
@@ -2392,11 +2400,7 @@ internal fun HostedRoomsPanel(
                     },
                     onError = { showNotice(it) }
                 )
-                HGap(4)
-                Box(modifier = Modifier.weight(1f)) {
-                    Field("رسالة… اذكر @username", input, { input = it }, singleLine = false)
-                }
-                HGap(6)
+                Spacer(modifier = Modifier.weight(1f))
                 Button(
                     enabled = input.isNotBlank() && !loading,
                     onClick = {
@@ -2416,7 +2420,8 @@ internal fun HostedRoomsPanel(
                             sendHostedSilent(text, replyId)
                         }
                     }
-                ) { Text("➤", fontSize = 17.sp) }
+                ) { Text("إرسال ➤", fontSize = 15.sp) }
+                }
             }
         }
         // v3.16: لوحة أدوات ومعالج ربط واستطلاع وتعديل للغرفة المستضافة

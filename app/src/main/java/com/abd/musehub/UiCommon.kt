@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -194,15 +195,31 @@ internal fun HGap(w: Int = 8) {
     Spacer(Modifier.width(w.dp))
 }
 
+/** مربع كتابة واسع (v3.20): بعرض الشاشة تقريبًا، ينمو حتى 5 أسطر ثم يمرر داخليًا،
+ *  حتى لا يلتف النص الطويل أسطرًا كثيرة في مربع ضيق يغطي المحادثة. */
+@Composable
+internal fun ComposerField(value: String, onChange: (String) -> Unit) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onChange,
+        placeholder = { Text("رسالة… اذكر @username") },
+        singleLine = false,
+        minLines = 1,
+        maxLines = 5,
+        modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp, max = 140.dp)
+    )
+}
+
 /** زر أيقونة دائري مدمج لشريط الغرفة والكتابة (v3.13) — هدف لمس 44dp. */
 @Composable
 internal fun IconActionButton(
     icon: String,
     onClick: () -> Unit,
-    danger: Boolean = false
+    danger: Boolean = false,
+    sizeDp: Int = 44
 ) {
     Box(
-        modifier = Modifier.size(44.dp).clip(CircleShape)
+        modifier = Modifier.size(sizeDp.dp).clip(CircleShape)
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .clickable { onClick() },
         contentAlignment = Alignment.Center

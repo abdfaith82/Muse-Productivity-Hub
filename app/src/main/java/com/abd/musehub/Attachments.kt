@@ -1151,7 +1151,7 @@ internal fun AttachFilesButton(
     ) { uris -> if (uris.isNotEmpty()) onPicked(uris.take(ATTACH_MAX_FILES)) }
     if (compact) {
         // أيقونة فقط داخل شريط الكتابة المدمج (v3.13)
-        IconActionButton("📎", onClick = { launcher.launch(arrayOf("*/*")) })
+        IconActionButton("📎", onClick = { launcher.launch(arrayOf("*/*")) }, sizeDp = 38)
     } else {
         OutlinedButton(onClick = { launcher.launch(arrayOf("*/*")) }) { Text(label, fontSize = 13.sp) }
     }
@@ -1225,7 +1225,7 @@ internal fun RecordAudioButton(
         else permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
     }
     if (compact) {
-        IconActionButton(if (recording) "⏹" else "🎙", onClick = toggle, danger = recording)
+        IconActionButton(if (recording) "⏹" else "🎙", onClick = toggle, danger = recording, sizeDp = 38)
     } else {
         OutlinedButton(onClick = toggle) {
             Text(if (recording) "⏹ إيقاف التسجيل" else "🎙 تسجيل صوتي", fontSize = 13.sp)
