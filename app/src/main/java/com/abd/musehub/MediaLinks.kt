@@ -692,10 +692,14 @@ private fun DownloadDirectButton(link: MediaLink) {
             if (total > 0) progress = (soFar * 100 / total).toInt()
             when (status) {
                 DownloadManager.STATUS_SUCCESSFUL -> {
-                    done = true; progress = 100; break
+                    done = true; progress = 100
+                    recordDownloadJob(ctx, link.name, "download_ready", "اكتمل في مجلد التنزيلات")
+                    break
                 }
                 DownloadManager.STATUS_FAILED -> {
-                    failed = "فشل التنزيل، تحقق من الاتصال ثم أعد المحاولة."; break
+                    failed = "فشل التنزيل، تحقق من الاتصال ثم أعد المحاولة."
+                    recordDownloadJob(ctx, link.name, "failed", failed)
+                    break
                 }
                 -1 -> break
             }
@@ -720,6 +724,7 @@ private fun DownloadDirectButton(link: MediaLink) {
                 .setAllowedOverMetered(true)
                 .setAllowedOverRoaming(true)
             downloadId = dm.enqueue(req)
+            recordDownloadJob(ctx, link.name, "running", "تنزيل مباشر إلى مجلد التنزيلات")
             done = false; failed = ""; progress = 0
             toast(ctx, "بدأ تنزيل «${link.name}» إلى مجلد التنزيلات ⬇")
         } catch (e: Exception) {

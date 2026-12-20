@@ -1183,6 +1183,12 @@ internal object HostedClient {
     fun usage(url: String, token: String): JSONObject =
         request(url, "/api/usage", token)
 
+    /** نداء إدارة عام (v3.25 MCP): نفس توكن الإدارة الحالي، بلا أسرار جديدة. */
+    fun adminJson(
+        base: String, path: String, adminToken: String,
+        body: JSONObject? = null, method: String? = null
+    ): JSONObject = request(base, path, adminToken, body, method)
+
     fun health(base: String): String {
         val j = request(base, "/health", "")
         return "يعمل ✅ ${j.optString("service", "abd-bot-engine")} — إصدار ${j.optString("version", "?")}"

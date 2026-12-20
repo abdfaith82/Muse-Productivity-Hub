@@ -88,7 +88,7 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.launch
 
-internal enum class Screen { DASHBOARD, BOT, ACCOUNTS, TASKS, ROOMS, MORE, RELAY, TELEGRAM, TEMPLATES, RESULTS, MEDIA, SETTINGS, BROWSER, CHATROOMS, BOTS, ENGINE, HOSTED, TGBRIDGE, BOTFATHER, READYTEMPLATES, READINESS, MEMORY, SCHEDULE, SEARCH, INBOX, QUALITY }
+internal enum class Screen { DASHBOARD, BOT, ACCOUNTS, TASKS, ROOMS, MORE, RELAY, TELEGRAM, TEMPLATES, RESULTS, MEDIA, SETTINGS, BROWSER, CHATROOMS, BOTS, ENGINE, HOSTED, TGBRIDGE, BOTFATHER, READYTEMPLATES, READINESS, MEMORY, SCHEDULE, SEARCH, INBOX, QUALITY, JOBS, STUDIO, MCP }
 
 internal fun multiProfileSupported(): Boolean = try {
     WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
@@ -194,7 +194,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
         Screen.BROWSER -> Screen.ACCOUNTS
         Screen.ENGINE, Screen.HOSTED, Screen.TGBRIDGE, Screen.BOT, Screen.ROOMS, Screen.RELAY,
         Screen.TELEGRAM, Screen.TASKS, Screen.TEMPLATES, Screen.RESULTS,
-        Screen.MEDIA, Screen.SETTINGS, Screen.BOTS, Screen.READYTEMPLATES, Screen.READINESS, Screen.MEMORY, Screen.SCHEDULE, Screen.SEARCH, Screen.INBOX, Screen.QUALITY -> Screen.BOTFATHER
+        Screen.MEDIA, Screen.SETTINGS, Screen.BOTS, Screen.READYTEMPLATES, Screen.READINESS, Screen.MEMORY, Screen.SCHEDULE, Screen.SEARCH, Screen.INBOX, Screen.QUALITY, Screen.JOBS, Screen.STUDIO, Screen.MCP -> Screen.BOTFATHER
         Screen.BOTFATHER -> Screen.DASHBOARD
         else -> Screen.DASHBOARD
     }
@@ -416,7 +416,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                 items.forEach { (s, icon, label) ->
                                     NavigationBarItem(
                                         selected = screen == s ||
-                                            (s == Screen.MORE && screen in listOf(Screen.BOT, Screen.ROOMS, Screen.TASKS, Screen.RELAY, Screen.TELEGRAM, Screen.TEMPLATES, Screen.RESULTS, Screen.MEDIA, Screen.SETTINGS, Screen.ENGINE, Screen.HOSTED, Screen.TGBRIDGE, Screen.BOTS, Screen.READYTEMPLATES, Screen.READINESS, Screen.MEMORY, Screen.SCHEDULE, Screen.SEARCH, Screen.INBOX, Screen.QUALITY)),
+                                            (s == Screen.MORE && screen in listOf(Screen.BOT, Screen.ROOMS, Screen.TASKS, Screen.RELAY, Screen.TELEGRAM, Screen.TEMPLATES, Screen.RESULTS, Screen.MEDIA, Screen.SETTINGS, Screen.ENGINE, Screen.HOSTED, Screen.TGBRIDGE, Screen.BOTS, Screen.READYTEMPLATES, Screen.READINESS, Screen.MEMORY, Screen.SCHEDULE, Screen.SEARCH, Screen.INBOX, Screen.QUALITY, Screen.JOBS, Screen.STUDIO, Screen.MCP)),
                                         onClick = { navigate(s) },
                                         icon = { Text(icon, fontSize = 19.sp) },
                                         label = { Text(label, fontSize = 12.sp) }
@@ -500,6 +500,23 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                     go = { navigate(it) }
                                 )
                                 Screen.QUALITY -> BotQualityScreen(
+                                    data = data,
+                                    update = { update(it) },
+                                    showNotice = { notice = it }
+                                )
+                                Screen.JOBS -> JobsBoardScreen(
+                                    data = data,
+                                    update = { update(it) },
+                                    go = { navigate(it) },
+                                    showNotice = { notice = it }
+                                )
+                                Screen.STUDIO -> StudioScreen(
+                                    data = data,
+                                    update = { update(it) },
+                                    showNotice = { notice = it },
+                                    go = { navigate(it) }
+                                )
+                                Screen.MCP -> McpScreen(
                                     data = data,
                                     update = { update(it) },
                                     showNotice = { notice = it }
@@ -667,6 +684,9 @@ private fun MoreScreen(go: (Screen) -> Unit) {
             Screen.INBOX to ("صندوق الوارد الموحد 📥" to "ما يحتاجك الآن: موافقات وأسئلة ومهام وأخطاء وغير مقروء مرتبًا بالأهمية"),
             Screen.SEARCH to ("بحث هجين 🔎" to "بحث بالكلمات والمعنى التقريبي في الرسائل والملفات والذاكرة، محليًا في هاتفك"),
             Screen.QUALITY to ("جودة وتكلفة البوتات 📊" to "زمن وتكلفة تقديرية وأخطاء وتقييمك واختبار ثابت لكل بوت ونموذج"),
+            Screen.JOBS to ("لوحة المهام الموحدة 🧾" to "كل عمل في مكان واحد: انتظار ويعمل واكتمل وفشل وتنزيل جاهز وموافقة، مع مصدره وإعادة محاولة"),
+            Screen.STUDIO to ("استوديو محتوى Arab AI Lab 🎬" to "شخصيات وأصوات وأساليب وقوالب ريلز وقصص ومنشورات، مسودات بمراجعتك وموافقتك بلا نشر تلقائي"),
+            Screen.MCP to ("MCP آمن خاص بنا 🔌" to "توكنات MCP مستقلة بقراءة فقط افتراضيًا، وموافقتك قبل أي كتابة، وسجل تدقيق"),
             Screen.BOTS to ("بوتات النماذج" to "ضبط مزودي النماذج ومفاتيح API وWebhook لكل بوت"),
             Screen.ENGINE to ("لوحة محرك البوتات" to "حماية حلقات، Bot API محلي، سجل المحرك وإيقاف الكل"),
             Screen.HOSTED to ("المحرك المستضاف" to "نفس المحرك على Cloudflare: غرف لا تنام وBot API عبر الإنترنت"),
@@ -709,7 +729,7 @@ private fun DashboardScreen(data: AppData, update: (AppData) -> Unit, go: (Scree
     LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         item {
             Text("منظومة الإنتاجية", fontSize = 26.sp, fontWeight = FontWeight.Bold)
-            Text("Muse Productivity Hub v3.24 — بحث هجين وصندوق وارد وجودة بوتات وحماية حقن ونسخ مشفر وعدّاد محرك، والإرسال داخل حسابات Muse بيدك دائمًا", fontSize = 14.sp)
+            Text("Muse Productivity Hub v3.25 — لوحة مهام موحدة وMCP آمن واستوديو محتوى Arab AI Lab، والإرسال داخل حسابات Muse بيدك دائمًا", fontSize = 14.sp)
             Gap(12)
             Row(modifier = Modifier.fillMaxWidth()) {
                 StatCard("حسابات", data.accounts.size.toString(), Modifier.weight(1f))
@@ -784,6 +804,19 @@ private fun DashboardScreen(data: AppData, update: (AppData) -> Unit, go: (Scree
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = { go(Screen.INBOX) }, modifier = Modifier.weight(1f)) { Text("📥 صندوق الوارد") }
                 OutlinedButton(onClick = { go(Screen.SEARCH) }, modifier = Modifier.weight(1f)) { Text("🔎 بحث هجين") }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { go(Screen.JOBS) }, modifier = Modifier.weight(1f)) {
+                    val jc = jobCounts(data)
+                    Text("🧾 المهام" + if ((jc["approval"] ?: 0) + (jc["failed"] ?: 0) > 0)
+                        " (🖐${jc["approval"] ?: 0} ⚠️${jc["failed"] ?: 0})" else "")
+                }
+                OutlinedButton(onClick = { go(Screen.STUDIO) }, modifier = Modifier.weight(1f)) {
+                    Text("🎬 الاستوديو")
+                }
+                OutlinedButton(onClick = { go(Screen.MCP) }, modifier = Modifier.weight(1f)) {
+                    Text("🔌 MCP")
+                }
             }
             OutlinedButton(
                 onClick = { go(Screen.QUALITY) },

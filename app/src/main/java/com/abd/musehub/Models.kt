@@ -213,7 +213,11 @@ internal data class AppData(
     // v3.24: جودة البوتات + تفضيلات الغرف المستضافة + حالة صندوق الوارد
     val botQuality: List<BotQualityEvent> = emptyList(),
     val hostedRoomPrefs: List<HostedRoomPref> = emptyList(),
-    val inboxStates: List<InboxState> = emptyList()
+    val inboxStates: List<InboxState> = emptyList(),
+    // v3.25: لوحة مهام موحدة + استوديو محتوى Arab AI Lab
+    val jobRecords: List<JobRecord> = emptyList(),
+    val studioItems: List<StudioItem> = emptyList(),
+    val contentDrafts: List<ContentDraft> = emptyList()
 )
 
 /** مرفق غرفة لدراسة الفريق (v3.11): الأصل في filesDir، والنص المستخرج محلي. */
@@ -460,6 +464,52 @@ internal data class InboxState(
     val itemId: String,
     val dismissedAt: Long = 0L,
     val snoozedUntil: Long = 0L
+)
+
+/** سجل عمل في لوحة المهام الموحدة (v3.25): تنزيل/توليد استوديو/عمل خارجي.
+ *  status: queued/running/done/failed/download_ready/approval/cancelled */
+internal data class JobRecord(
+    val id: String,
+    val title: String,
+    val kind: String = "عمل", // تنزيل/استوديو/MCP/يدوي
+    val status: String = "queued",
+    val detail: String = "",
+    val sourceScreen: String = "", // JOBS/STUDIO/MEDIA/HOSTED...
+    val sourceId: String = "",
+    val roomKey: String = "",
+    val retryText: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+/** عنصر استوديو محتوى (v3.25): شخصية/صوت/أسلوب/قالب UGC قابل للتحرير. */
+internal data class StudioItem(
+    val id: String,
+    val kind: String = "شخصية", // شخصية/صوت/أسلوب/قالب
+    val title: String,
+    val body: String = "",
+    val botId: String = "",
+    val roomKey: String = "",
+    val roomName: String = "",
+    val builtin: Boolean = false,
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+/** مسودة محتوى استوديو (v3.25): مراجعة وموافقة عبد قبل أي نشر، بلا نشر تلقائي. */
+internal data class ContentDraft(
+    val id: String,
+    val title: String,
+    val topic: String = "",
+    val templateId: String = "",
+    val personaId: String = "",
+    val body: String = "",
+    val history: String = "", // نسخ سابقة مفصولة بـ \n---نسخة---\n
+    val status: String = "مسودة", // مسودة/معتمدة/مرفوضة
+    val botId: String = "",
+    val roomKey: String = "",
+    val roomName: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
 )
 
 internal data class BotUpdate(
@@ -1004,6 +1054,39 @@ internal object Store {
                 })
             }
         })
+        o.put("jobRecords", JSONArray().apply {
+            d.jobRecords.takeLast(500).forEach { j ->
+                put(JSONObject().apply {
+                    put("id", j.id); put("title", j.title); put("kind", j.kind)
+                    put("status", j.status); put("detail", j.detail.take(500))
+                    put("sourceScreen", j.sourceScreen); put("sourceId", j.sourceId)
+                    put("roomKey", j.roomKey); put("retryText", j.retryText.take(4000))
+                    put("createdAt", j.createdAt); put("updatedAt", j.updatedAt)
+                })
+            }
+        })
+        o.put("studioItems", JSONArray().apply {
+            d.studioItems.forEach { x ->
+                put(JSONObject().apply {
+                    put("id", x.id); put("kind", x.kind); put("title", x.title)
+                    put("body", x.body); put("botId", x.botId)
+                    put("roomKey", x.roomKey); put("roomName", x.roomName)
+                    put("builtin", x.builtin); put("updatedAt", x.updatedAt)
+                })
+            }
+        })
+        o.put("contentDrafts", JSONArray().apply {
+            d.contentDrafts.takeLast(200).forEach { x ->
+                put(JSONObject().apply {
+                    put("id", x.id); put("title", x.title); put("topic", x.topic)
+                    put("templateId", x.templateId); put("personaId", x.personaId)
+                    put("body", x.body); put("history", x.history.take(30000))
+                    put("status", x.status); put("botId", x.botId)
+                    put("roomKey", x.roomKey); put("roomName", x.roomName)
+                    put("createdAt", x.createdAt); put("updatedAt", x.updatedAt)
+                })
+            }
+        })
         o.put("nextUpdateId", d.nextUpdateId)
         o.put("nextChatId", d.nextChatId)
         o.put("mergeNote", d.mergeNote)
@@ -1456,7 +1539,48 @@ internal object Store {
                 snoozedUntil = x.optLong("snoozedUntil", 0L)
             )
         }
+        val jobRecords = mutableListOf<JobRecord>()
+        val jra = arr("jobRecords")
+        for (i in 0 until jra.length()) {
+            val j = jra.getJSONObject(i)
+            jobRecords += JobRecord(
+                id = j.optString("id", newId()), title = j.optString("title"),
+                kind = j.optString("kind", "عمل"), status = j.optString("status", "queued"),
+                detail = j.optString("detail"), sourceScreen = j.optString("sourceScreen"),
+                sourceId = j.optString("sourceId"), roomKey = j.optString("roomKey"),
+                retryText = j.optString("retryText"),
+                createdAt = j.optLong("createdAt", 0L), updatedAt = j.optLong("updatedAt", 0L)
+            )
+        }
+        val studioItems = mutableListOf<StudioItem>()
+        val sia = arr("studioItems")
+        for (i in 0 until sia.length()) {
+            val x = sia.getJSONObject(i)
+            studioItems += StudioItem(
+                id = x.optString("id", newId()), kind = x.optString("kind", "شخصية"),
+                title = x.optString("title"), body = x.optString("body"),
+                botId = x.optString("botId"), roomKey = x.optString("roomKey"),
+                roomName = x.optString("roomName"), builtin = x.optBoolean("builtin", false),
+                updatedAt = x.optLong("updatedAt", 0L)
+            )
+        }
+        val contentDrafts = mutableListOf<ContentDraft>()
+        val cda = arr("contentDrafts")
+        for (i in 0 until cda.length()) {
+            val x = cda.getJSONObject(i)
+            contentDrafts += ContentDraft(
+                id = x.optString("id", newId()), title = x.optString("title"),
+                topic = x.optString("topic"), templateId = x.optString("templateId"),
+                personaId = x.optString("personaId"), body = x.optString("body"),
+                history = x.optString("history"), status = x.optString("status", "مسودة"),
+                botId = x.optString("botId"), roomKey = x.optString("roomKey"),
+                roomName = x.optString("roomName"),
+                createdAt = x.optLong("createdAt", 0L), updatedAt = x.optLong("updatedAt", 0L)
+            )
+        }
         return AppData(
+            jobRecords = jobRecords, studioItems = studioItems,
+            contentDrafts = contentDrafts,
             botQuality = botQuality, hostedRoomPrefs = hostedRoomPrefs,
             inboxStates = inboxStates,
             memoryFacts = memoryFacts, roomSummaries = roomSummaries,

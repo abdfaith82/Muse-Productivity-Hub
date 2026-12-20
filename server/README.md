@@ -398,3 +398,29 @@ const expected = "sha256=" +
   telegram لا تُرحّل. حد 30 رسالة/دقيقة لكل رابط واتجاه، وآخر ترحيل/خطأ
   يظهر في التطبيق. تغيير ADMIN_TOKEN يعني إعادة إدخال توكن تيليجرام لأن
   مفتاح التشفير مشتق منه.
+
+
+## MCP آمن (v3.25)
+
+نقطة `POST /mcp` ببروتوكول MCP قياسي JSON-RPC. التوكن ينشئه عبد من التطبيق
+بـ`ADMIN_TOKEN` الحالي عبر `/api/mcp/tokens`، يظهر مرة واحدة، يُحفظ مجزأ
+SHA-256، ويُلغى فورًا. الصلاحيات `read` افتراضيًا أو `read,write`، وحد
+60 طلبًا/دقيقة لكل توكن.
+
+الأدوات: `list_rooms`، `read_messages`، `search`، `read_memory`،
+`list_tasks`، `list_files` (قراءة)، و`create_task`، `send_message`
+(كتابة تنتظر موافقة عبد داخل التطبيق قبل التنفيذ). الذاكرة والمهام وبيانات
+الملفات الوصفية لقطة يزامنها التطبيق عبر `/api/mcp/sync`؛ لا نصوص مرفقات
+كاملة. محتوى الغرف والبحث مغلف `<untrusted_data>` مع كشف حقن، وسجل
+التدقيق على `/api/mcp/audit` بتوكن الإدارة فقط، بلا أسرار أو نصوص رسائل.
+
+```json
+{
+  "mcpServers": {
+    "abd-engine": {
+      "url": "https://abd-bot-engine.abdfaith84.workers.dev/mcp",
+      "headers": { "Authorization": "Bearer <MCP_TOKEN>" }
+    }
+  }
+}
+```
