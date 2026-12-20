@@ -1093,6 +1093,103 @@ internal fun SettingsScreen(data: AppData, update: (AppData) -> Unit, replaceAll
             }
 
             Gap(14)
+            Text("🌙 العمل في الخلفية", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            Text(
+                "خدمة أمامية بإشعار ثابت تبقي جسر النماذج وردود بوتات API وإشعارات الغرف عاملة عند إغلاق الشاشة أو تصغير التطبيق. الحد الصادق: أندرويد قد يوقفها عند قتل التطبيق قسرًا أو توفير بطارية صارم، وحسابات Muse على الويب تبقى بيدك دائمًا.",
+                fontSize = 13.sp
+            )
+            val notifLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.RequestPermission()
+            ) { }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("تشغيل في الخلفية", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text(if (data.settings.backgroundEnabled) "يعمل الآن — الإشعار الثابت ظاهر" else "متوقف", fontSize = 13.sp)
+                }
+                Switch(
+                    checked = data.settings.backgroundEnabled,
+                    onCheckedChange = { on ->
+                        update(data.copy(settings = data.settings.copy(backgroundEnabled = on)))
+                        if (on) {
+                            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                                notifLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                            HubBackgroundService.start(ctx)
+                        } else {
+                            HubBackgroundService.stop(ctx)
+                        }
+                    }
+                )
+            }
+            OutlinedButton(
+                onClick = {
+                    try {
+                        val pm = ctx.getSystemService(android.content.Context.POWER_SERVICE)
+                            as android.os.PowerManager
+                        if (!pm.isIgnoringBatteryOptimizations(ctx.packageName)) {
+                            ctx.startActivity(
+                                Intent(
+                                    android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                    Uri.parse("package:" + ctx.packageName)
+                                )
+                            )
+                        } else {
+                            Toast.makeText(ctx, "التطبيق مستثنى من توفير البطارية أصلًا ✅", Toast.LENGTH_LONG).show()
+                        }
+                    } catch (e: Exception) {
+                        Toast.makeText(ctx, "افتح إعدادات الهاتف ← البطارية ← استثنِ منظومة الإنتاجية يدويًا", Toast.LENGTH_LONG).show()
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("🔋 استثناء من توفير البطارية (حتى لا يقتل النظام الخدمة)") }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("🔕 عدم الإزعاج ليلًا", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text("من ${data.settings.dndStartHour}:00 إلى ${data.settings.dndEndHour}:00 — لا إشعارات رسائل، والجسر يعمل بصمت.", fontSize = 13.sp)
+                }
+                Switch(
+                    checked = data.settings.dndEnabled,
+                    onCheckedChange = { on ->
+                        update(data.copy(settings = data.settings.copy(dndEnabled = on)))
+                    }
+                )
+            }
+            if (data.settings.dndEnabled) {
+                Text("يبدأ:", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                ChipRow(listOf("21", "22", "23", "0"), data.settings.dndStartHour.toString()) { picked ->
+                    update(data.copy(settings = data.settings.copy(dndStartHour = picked.toInt())))
+                }
+                Text("ينتهي:", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                ChipRow(listOf("5", "6", "7", "8"), data.settings.dndEndHour.toString()) { picked ->
+                    update(data.copy(settings = data.settings.copy(dndEndHour = picked.toInt())))
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("💾 نسخ احتياطي مجدول يوميًا", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text("نسخة JSON يومية داخل الهاتف (آخر 7 نسخ)، دون جلسات أو أسرار.", fontSize = 13.sp)
+                }
+                Switch(
+                    checked = data.settings.autoBackupEnabled,
+                    onCheckedChange = { on ->
+                        update(data.copy(settings = data.settings.copy(autoBackupEnabled = on)))
+                    }
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("🌅 ملخص يومي", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text("إشعار صباحي برسائل اليوم والمهام وغير المقروء، وبطاقة في اللوحة.", fontSize = 13.sp)
+                }
+                Switch(
+                    checked = data.settings.dailySummaryEnabled,
+                    onCheckedChange = { on ->
+                        update(data.copy(settings = data.settings.copy(dailySummaryEnabled = on)))
+                    }
+                )
+            }
+
+            Gap(14)
             Text("قفل PIN", fontWeight = FontWeight.Bold, fontSize = 16.sp)
             Text(
                 if (data.settings.pinHash.isEmpty())

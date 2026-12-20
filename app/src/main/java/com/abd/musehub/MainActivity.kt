@@ -173,6 +173,12 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
     var showImportProxies by remember { mutableStateOf(false) }
     var showAddAccount by remember { mutableStateOf(false) }
     var pendingChatRoomId by remember { mutableStateOf<String?>(null) }
+    // v3.17: إعادة تشغيل خدمة الخلفية إن كانت مفعلة
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        if (data.settings.backgroundEnabled) {
+            try { HubBackgroundService.start(ctx) } catch (e: Exception) { }
+        }
+    }
 
     fun navigate(to: Screen) {
         if (to == screen) return
@@ -612,7 +618,7 @@ private fun DashboardScreen(data: AppData, update: (AppData) -> Unit, go: (Scree
     LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         item {
             Text("منظومة الإنتاجية", fontSize = 26.sp, fontWeight = FontWeight.Bold)
-            Text("Muse Productivity Hub v3.9 — قائد صوتي وتجربة جافة وفحص جاهزية، والإرسال داخل حسابات Muse بيدك دائمًا", fontSize = 14.sp)
+            Text("Muse Productivity Hub v3.17 — غرف عالمية وعمل في الخلفية، والإرسال داخل حسابات Muse بيدك دائمًا", fontSize = 14.sp)
             Gap(12)
             Row(modifier = Modifier.fillMaxWidth()) {
                 StatCard("حسابات", data.accounts.size.toString(), Modifier.weight(1f))
@@ -625,6 +631,22 @@ private fun DashboardScreen(data: AppData, update: (AppData) -> Unit, go: (Scree
                     progress = completion / 100f,
                     modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
                 )
+            }
+            if (data.settings.dailySummaryEnabled) {
+                Card(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer)
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Text("🌅 ملخص اليوم", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        Text(dailySummaryText(data), fontSize = 14.sp)
+                        Text(
+                            if (data.settings.backgroundEnabled) "🌙 العمل في الخلفية مفعّل — الجسر والإشعارات يعملان والشاشة مغلقة."
+                            else "🌙 العمل في الخلفية متوقف — فعّله من الإعدادات ليرد الفريق والشاشة مغلقة.",
+                            fontSize = 13.sp
+                        )
+                    }
+                }
             }
             val waitingCount = data.messages.count { it.status == "waiting" }
             val queuedCount = data.messages.count { it.status in listOf("queued", "copied", "opened") }
@@ -671,7 +693,7 @@ private fun DashboardScreen(data: AppData, update: (AppData) -> Unit, go: (Scree
                 OutlinedButton(onClick = { go(Screen.RELAY) }, modifier = Modifier.weight(1f)) { Text("🔗 التراسل") }
             }
             Gap(8)
-            Field("بحث شامل: حساب، مهمة، قالب، نتيجة", query, { query = it })
+            Field("بحث شامل: حساب، بوت، غرفة، رسالة، مهمة، قالب، نتيجة", query, { query = it })
         }
 
         if (query.isNotBlank()) {
@@ -680,8 +702,11 @@ private fun DashboardScreen(data: AppData, update: (AppData) -> Unit, go: (Scree
             val foundTasks = data.tasks.filter { it.title.contains(q, true) || it.goal.contains(q, true) }
             val foundTemplates = data.templates.filter { it.title.contains(q, true) || it.body.contains(q, true) }
             val foundResults = data.results.filter { it.title.contains(q, true) || it.body.contains(q, true) || it.tags.contains(q, true) }
+            val foundBots = data.bots.filter { it.name.contains(q, true) || it.username.contains(q, true) || it.role.contains(q, true) }
+            val foundRooms = data.chatRooms.filter { it.name.contains(q, true) || it.topic.contains(q, true) }
+            val foundMsgs = data.chatMsgs.filter { it.text.contains(q, true) }.takeLast(20).reversed()
             item { SectionTitle("نتائج البحث") }
-            if (foundAccounts.isEmpty() && foundTasks.isEmpty() && foundTemplates.isEmpty() && foundResults.isEmpty()) {
+            if (foundAccounts.isEmpty() && foundTasks.isEmpty() && foundTemplates.isEmpty() && foundResults.isEmpty() && foundBots.isEmpty() && foundRooms.isEmpty() && foundMsgs.isEmpty()) {
                 item { EmptyHint("لا نتائج مطابقة لـ «$q»") }
             }
             items(foundAccounts) { a ->
@@ -692,6 +717,30 @@ private fun DashboardScreen(data: AppData, update: (AppData) -> Unit, go: (Scree
                             Text("حساب: ${a.name}", fontWeight = FontWeight.Bold)
                             Text("${a.role} • ${a.group} • اضغط للفتح", fontSize = 13.sp)
                         }
+                    }
+                }
+            }
+            items(foundBots) { b ->
+                Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).clickable { go(Screen.BOTFATHER) }) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text("بوت: ${b.icon} ${b.name} @${b.username}", fontWeight = FontWeight.Bold)
+                        Text("${b.role} • ${b.kind}", fontSize = 13.sp)
+                    }
+                }
+            }
+            items(foundRooms) { r ->
+                Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).clickable { openRoom(r.id) }) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text("غرفة: 💬 ${r.name}", fontWeight = FontWeight.Bold)
+                        Text("${r.mode} • اضغط لفتح المحادثة", fontSize = 13.sp)
+                    }
+                }
+            }
+            items(foundMsgs) { m ->
+                Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).clickable { openRoom(m.roomId) }) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text("رسالة من ${m.fromName}", fontWeight = FontWeight.Bold)
+                        Text(m.text.take(140), fontSize = 13.sp)
                     }
                 }
             }

@@ -800,6 +800,7 @@ private fun ChatRoomDetail(
     var showSearch by remember { mutableStateOf(false) }
     var showRoomMenu by remember { mutableStateOf(false) }
     var actionMsg by remember { mutableStateOf<ChatMsg?>(null) }
+    var translatedText by remember { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
     val allMsgs = data.chatMsgs.filter { it.roomId == room.id }
     val msgs = allMsgs
@@ -1248,6 +1249,24 @@ private fun ChatRoomDetail(
                         }))
                     })
                     add(Triple("📋", "نسخ") { copyText(ctx, "message", msg.text) })
+                    add(Triple("🌐", "ترجمة") {
+                        val bot = data.bots.firstOrNull { it.kind == "api" && it.enabled }
+                        if (bot == null) {
+                            showNotice("للترجمة تحتاج بوت API واحدًا على الأقل بمفتاحه.")
+                        } else {
+                            translatedText = "جارٍ الترجمة…"
+                            scope.launch(Dispatchers.IO) {
+                                val out = try {
+                                    ProviderClient.call(
+                                        ctx, bot,
+                                        "أنت مترجم دقيق. ترجم النص التالي إلى العربية إن لم يكن عربيًا، وإلى الإنجليزية إن كان عربيًا. أعد الترجمة فقط دون شرح.",
+                                        msg.text.take(4000)
+                                    ).text
+                                } catch (e: Exception) { "تعذرت الترجمة: ${e.message}" }
+                                withContext(Dispatchers.Main) { translatedText = out }
+                            }
+                        }
+                    })
                     add(Triple("📤", "مشاركة") { shareText(ctx, "رسالة غرفة ${room.name}", msg.text) })
                     if (mineMsg && !msg.deleted) {
                         add(Triple("✏️", "تعديل") { editingMsg = msg; editText = msg.text })
@@ -1259,6 +1278,19 @@ private fun ChatRoomDetail(
                     }
                 },
                 onDismiss = { actionMsg = null }
+            )
+        }
+        translatedText?.let { txt ->
+            AlertDialog(
+                onDismissRequest = { translatedText = null },
+                title = { Text("🌐 الترجمة") },
+                text = { Text(txt) },
+                confirmButton = {
+                    TextButton(onClick = { copyText(ctx, "translation", txt) }) { Text("نسخ") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { translatedText = null }) { Text("إغلاق") }
+                }
             )
         }
         if (replyTo != null) {
@@ -1755,9 +1787,6 @@ internal fun HostedRoomsPanel(
         onSelectedRoomIdChange(room?.id)
     }
     var bridgeOn by remember { mutableStateOf(true) }
-    var bridgeBusy by remember { mutableStateOf<String?>(null) }
-    // روابط مستضافة ميتة (404): تُوقف عن الاستطلاع ويظهر زر إصلاح بدل تكرار التنبيه
-    var brokenLinks by remember { mutableStateOf<Set<String>>(emptySet()) }
     val dataState = androidx.compose.runtime.rememberUpdatedState(data)
     var roomName by remember { mutableStateOf("") }
     // v3.16: رسائل مستضافة غنية بدل أسطر نصية
@@ -1783,6 +1812,7 @@ internal fun HostedRoomsPanel(
     var showHostedAttList by remember { mutableStateOf(false) }
     var showHostedMenu by remember { mutableStateOf(false) }
     var hostedActionMsg by remember { mutableStateOf<HostedMsg?>(null) }
+    var hostedTranslatedText by remember { mutableStateOf<String?>(null) }
     val hostedListState = rememberLazyListState()
 
     BackHandler(enabled = selectedRoom != null) {
@@ -1837,148 +1867,9 @@ internal fun HostedRoomsPanel(
     }
 
 
-    // جسر النماذج: أثناء فتح التطبيق، منشن بوت مرتبط في غرفة مستضافة يشغّل نموذجه
-    // المحلي (المفتاح في الهاتف فقط) وينشر رده باسم البوت المستضاف.
-    LaunchedEffect(bridgeOn, url, data.hostedLinks.size) {
-        if (!bridgeOn || url.isBlank()) return@LaunchedEffect
-        val generation = EngineControl.generation
-        while (bridgeOn && EngineControl.generation == generation) {
-            val cur = dataState.value
-            // إعدادات البوتات المستضافة (الخصوصية والاستماع الذكي) من الخادم
-            val hostedBots = try {
-                withContext(Dispatchers.IO) { HostedClient.listBots(url, token()) }
-            } catch (e: Exception) { emptyList() }
-            for (link in cur.hostedLinks) {
-                if (!bridgeOn || EngineControl.generation != generation) break
-                if (link.localBotId in brokenLinks) continue
-                val localBot = cur.botById(link.localBotId) ?: continue
-                if (!localBot.enabled || !localBot.autoReply) continue
-                val botToken = SecureStore.secret(ctx, "hostedbot:${link.localBotId}")
-                if (botToken.isBlank()) continue
-                try {
-                    val updates = withContext(Dispatchers.IO) {
-                        HostedClient.botUpdates(url, botToken, link.offset)
-                    }
-                    val hb = hostedBots.firstOrNull { it.id == link.hostedBotId }
-                    for (u in updates) {
-                        val mentioned = u.text.lowercase().contains("@" + link.username.lowercase()) ||
-                            u.text.trim().startsWith("/all")
-                        // قراءة ذكية: الخادم سلّم التحديث بحسب الخصوصية ووضع
-                        // الاستماع؛ الجسر يقرر الرد: منشن دائمًا، وauto يرد على
-                        // كل ما يصله، وkeywords على كلماته/الأسئلة، وsummary/silent
-                        // عند المناداة فقط مع سياق كامل.
-                        val mode = hb?.listenMode ?: "mention"
-                        val keywordHit = hb?.listenKeywords?.any {
-                            it.isNotBlank() && u.text.lowercase().contains(it.lowercase())
-                        } == true
-                        val shouldReply = mentioned || when (mode) {
-                            "auto" -> hb?.privacyMode == false
-                            "keywords" -> keywordHit || u.text.contains("؟") || u.text.contains("?")
-                            else -> false
-                        }
-                        val nextOffset = u.updateId + 1
-                        withContext(Dispatchers.Main) {
-                            val d = dataState.value
-                            update(d.copy(hostedLinks = d.hostedLinks.map {
-                                if (it.localBotId == link.localBotId) it.copy(offset = nextOffset) else it
-                            }))
-                        }
-                        if (!shouldReply || u.fromName == localBot.name || u.fromName == link.username) continue
-                        // حماية حلقات: رسائل بوتات متتالية منذ آخر رسالة من عبد
-                        val roomMsgs = withContext(Dispatchers.IO) {
-                            HostedClient.messages(url, token(), u.roomId)
-                        }
-                        val trailingBots = roomMsgs.asReversed()
-                            .takeWhile { !it.startsWith("عبد:") }.size
-                        if (trailingBots >= cur.settings.engineMaxTurns) {
-                            withContext(Dispatchers.Main) {
-                                showNotice("توقف جسر «${localBot.name}» عند حد الأدوار (${cur.settings.engineMaxTurns}). اذكر بوتًا من جديد لبدء سلسلة جديدة.")
-                            }
-                            continue
-                        }
-                        withContext(Dispatchers.Main) { bridgeBusy = localBot.name }
-                        var transcript = roomMsgs.takeLast((hb?.listenContextSize ?: 20).coerceIn(1, 100)).joinToString("\n\n")
-                        // مرفقات دراسة (v3.11، متعددة ووسائط v3.12):
-                        // الحزمة الكاملة من هاتف عبد، لا من الخادم
-                        val attIds = Regex("\\[مرفق #([^\\] ]+)").findAll(u.text)
-                            .map { it.groupValues[1] }.toList()
-                        val atts = attIds.mapNotNull { id ->
-                            cur.attachments.firstOrNull { it.id == id }
-                        }
-                        var bridgeMedia: List<MediaPart> = emptyList()
-                        if (atts.isNotEmpty()) {
-                            val perCap = (ATTACH_PACKET_CAP / atts.size).coerceAtLeast(3000)
-                            transcript += "\n\n" + atts.joinToString("\n\n") {
-                                attachmentPacket(it, perCap)
-                            }
-                            if (localBot.kind == "api") {
-                                val parts = atts.flatMap { AttachmentStore.mediaParts(ctx, it) }
-                                val images = parts.filter { !it.isAudio }
-                                val audios = parts.filter { it.isAudio }
-                                val kept = mutableListOf<MediaPart>()
-                                if (images.isNotEmpty()) {
-                                    if (ProviderClient.canSeeImages(localBot)) kept += images.take(10)
-                                    else transcript += "\n⚠️ الإطارات لم تصلك بصريًا لأن نموذجك (${localBot.model}) نصي على الأرجح؛ لا تعتذر ولا ترفض — أجب من «التحليل المحلي من التطبيق» في الحزمة وخلاصة من رآها في المحضر."
-                                }
-                                if (audios.isNotEmpty()) {
-                                    if (ProviderClient.canHearAudio(localBot)) kept += audios.take(3)
-                                    else transcript += "\n⚠️ الصوت لم يصلك سمعيًا لأن نموذجك (${localBot.model}) لا يسمع على الأرجح؛ لا تعتذر — أجب من قياسات الصوت في «التحليل المحلي من التطبيق» وخلاصة من سمعه."
-                                }
-                                bridgeMedia = kept
-                                val sentImages = kept.count { !it.isAudio }
-                                val sentAudios = kept.count { it.isAudio }
-                                transcript += "\n📦 ما أُرسل إليك فعلًا في هذا النداء: $sentImages إطار/صورة و$sentAudios مقطع صوت" +
-                                    if (kept.isEmpty()) " — مرجعك التحليل المحلي النصي وخلاصات الفريق."
-                                    else " مرفقة مع هذه الرسالة؛ صِف ما تراه/تسمعه فعليًا."
-                            }
-                        }
-                        val system = (localBot.systemPrompt.ifBlank {
-                            "أنت ${localBot.name} ودورك ${localBot.role} في فريق عمل. التزم بدورك، وكن عمليًا ومختصرًا."
-                        }) + "\nأنت بوت @${link.username} في غرفة مستضافة. رد باسمك على آخر رسالة، وإذا احتجت عضوًا آخر فاذكره بمنشن @username ليتابع. رد بالعربية ما لم يُطلب غير ذلك." +
-                            "\nقاعدة المرفقات (v3.14): إذا طلب عبد وصف ملف أو فيديو أو صورة أو صوت، صِف فعليًا أولًا مما وصلك (إطارات/صوت/تحليل محلي من التطبيق/خلاصة زميل) ولا تكتفِ بخطة دراسة إلا إن طلب خطة. وإن لم تصلك الوسائط فلا تعتذر: أجب من التحليل المحلي وخلاصة من رأى/سمع."
-                        val reply = withContext(Dispatchers.IO) {
-                            when (localBot.kind) {
-                                "webhook" -> WebhookClient.call(
-                                    ctx, localBot,
-                                    ChatRoomDef(id = u.roomId, chatId = 0, name = "غرفة مستضافة"),
-                                    ChatMsg(id = u.updateId.toString(), roomId = u.roomId, fromName = u.fromName, text = u.text),
-                                    transcript
-                                ).text
-                                "local" -> localBotReply(
-                                    localBot,
-                                    ChatMsg(id = u.updateId.toString(), roomId = u.roomId, fromName = u.fromName, text = u.text),
-                                    cur, ChatRoomDef(id = u.roomId, chatId = 0, name = "غرفة مستضافة")
-                                )
-                                else -> ProviderClient.call(ctx, localBot, system, transcript, media = bridgeMedia).text
-                            }
-                        }
-                        if (EngineControl.generation == generation && bridgeOn) {
-                            withContext(Dispatchers.IO) { HostedClient.botSend(url, botToken, u.roomId, reply) }
-                            withContext(Dispatchers.Main) {
-                                if (selectedRoom?.id == u.roomId) refreshMessages()
-                            }
-                        }
-                        withContext(Dispatchers.Main) { bridgeBusy = null }
-                        delay(cur.settings.engineCooldownSec * 1000L)
-                    }
-                } catch (e: Exception) {
-                    val dead = e is HostedHttpException && e.code == 404
-                    withContext(Dispatchers.Main) {
-                        bridgeBusy = null
-                        if (dead) {
-                            // مرجع قديم ميت: أوقف استطلاعه واعرض إصلاحًا بضغطة بدل تنبيه خام متكرر
-                            if (localBot.id !in brokenLinks) {
-                                brokenLinks = brokenLinks + localBot.id
-                                showNotice("ربط «${localBot.name}» بالمستضاف لم يعد موجودًا على المحرك، فأوقفت استطلاعه. اضغط «إصلاح الربط» بجانبه في قسم جسر النماذج ليعيد إنشاءه وربطه تلقائيًا.")
-                            }
-                        } else {
-                            showNotice("جسر «${localBot.name}»: ${hostedErrorAr(e)}")
-                        }
-                    }
-                }
-            }
-            delay(4000)
-        }
+    // v3.17: الجسر يعيش في BridgeEngine خارج الواجهة ليستمر في الخلفية
+    LaunchedEffect(bridgeOn) {
+        if (bridgeOn) BridgeEngine.start(ctx)
     }
 
     LaunchedEffect(url) { if (autoLoad) refreshRooms() }
@@ -2072,7 +1963,7 @@ internal fun HostedRoomsPanel(
                     Text("☁️ ${room.name}", fontWeight = FontWeight.Bold, fontSize = 17.sp, maxLines = 1)
                     Text(
                         "غرفة مستضافة • ${room.memberBotIds.size} بوت عضو • ${messages.size} رسالة" +
-                            if (bridgeBusy != null) " • 🤖 $bridgeBusy يكتب الآن…" else "",
+                            if (BridgeEngine.busy != null) " • 🤖 $BridgeEngine.busy يكتب الآن…" else "",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.primary, maxLines = 1
                     )
@@ -2388,7 +2279,7 @@ internal fun HostedRoomsPanel(
                     Triple("🔄", "تحديث الرسائل") { refreshMessages() },
                     Triple("📤", "تصدير محضر الدراسة") { showHostedAttList = true },
                     Triple("⏹", "إيقاف فوري للجسر والمحرك") {
-                        EngineControl.stopAll(); bridgeOn = false; bridgeBusy = null
+                        EngineControl.stopAll(); bridgeOn = false; BridgeEngine.busy = null
                         showNotice("أُوقف الجسر وكل تشغيل فورًا.")
                     }
                 ),
@@ -2588,6 +2479,24 @@ internal fun HostedRoomsPanel(
                         }, after = { refreshMessages() })
                     })
                     add(Triple("📋", "نسخ") { copyText(ctx, "message", msg.text) })
+                    add(Triple("🌐", "ترجمة") {
+                        val bot = data.bots.firstOrNull { it.kind == "api" && it.enabled }
+                        if (bot == null) {
+                            showNotice("للترجمة تحتاج بوت API واحدًا على الأقل بمفتاحه.")
+                        } else {
+                            hostedTranslatedText = "جارٍ الترجمة…"
+                            scope.launch(Dispatchers.IO) {
+                                val out = try {
+                                    ProviderClient.call(
+                                        ctx, bot,
+                                        "أنت مترجم دقيق. ترجم النص التالي إلى العربية إن لم يكن عربيًا، وإلى الإنجليزية إن كان عربيًا. أعد الترجمة فقط دون شرح.",
+                                        msg.text.take(4000)
+                                    ).text
+                                } catch (e: Exception) { "تعذرت الترجمة: ${e.message}" }
+                                withContext(Dispatchers.Main) { hostedTranslatedText = out }
+                            }
+                        }
+                    })
                     add(Triple("📤", "مشاركة") {
                         shareText(ctx, "رسالة ${room?.name ?: "مستضافة"}", msg.text)
                     })
@@ -2602,6 +2511,19 @@ internal fun HostedRoomsPanel(
                     }
                 },
                 onDismiss = { hostedActionMsg = null }
+            )
+        }
+        hostedTranslatedText?.let { txt ->
+            AlertDialog(
+                onDismissRequest = { hostedTranslatedText = null },
+                title = { Text("🌐 الترجمة") },
+                text = { Text(txt) },
+                confirmButton = {
+                    TextButton(onClick = { copyText(ctx, "translation", txt) }) { Text("نسخ") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { hostedTranslatedText = null }) { Text("إغلاق") }
+                }
             )
         }
         if (!conversationOnly) {
@@ -2623,12 +2545,12 @@ internal fun HostedRoomsPanel(
                     Text(
                         when {
                             link == null -> "غير مرتبط بعد"
-                            bot.id in brokenLinks -> "⚠️ ربطه المستضاف @${link.username} لم يعد موجودًا على المحرك"
+                            bot.id in BridgeEngine.brokenLinks -> "⚠️ ربطه المستضاف @${link.username} لم يعد موجودًا على المحرك"
                             else -> "مرتبط ببوت مستضاف @${link.username} ✅"
                         },
                         fontSize = 13.sp
                     )
-                    if (link != null && bot.id in brokenLinks) {
+                    if (link != null && bot.id in BridgeEngine.brokenLinks) {
                         OutlinedButton(
                             enabled = !loading,
                             onClick = {
@@ -2677,7 +2599,7 @@ internal fun HostedRoomsPanel(
                                         }
                                         withContext(Dispatchers.Main) {
                                             loading = false
-                                            brokenLinks = brokenLinks - bot.id
+                                            BridgeEngine.brokenLinks = BridgeEngine.brokenLinks - bot.id
                                             val d = dataState.value
                                             update(d.copy(hostedLinks = d.hostedLinks.map {
                                                 if (it.localBotId == bot.id) HostedBotLink(bot.id, hb.id, hb.username) else it
@@ -2748,9 +2670,9 @@ internal fun HostedRoomsPanel(
                 Text("الجسر يعمل أثناء فتح التطبيق", modifier = Modifier.weight(1f), fontSize = 14.sp)
                 Switch(checked = bridgeOn, onCheckedChange = { bridgeOn = it })
             }
-            if (bridgeBusy != null) Text("🤖 ${bridgeBusy} يفكر الآن…", fontSize = 13.sp)
+            if (BridgeEngine.busy != null) Text("🤖 ${BridgeEngine.busy} يفكر الآن…", fontSize = 13.sp)
             OutlinedButton(
-                onClick = { EngineControl.stopAll(); bridgeOn = false; bridgeBusy = null },
+                onClick = { EngineControl.stopAll(); bridgeOn = false; BridgeEngine.busy = null },
                 modifier = Modifier.fillMaxWidth()
             ) { Text("⛔ إيقاف فوري للجسر والمحرك") }
         }

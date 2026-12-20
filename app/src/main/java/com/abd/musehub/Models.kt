@@ -156,7 +156,14 @@ internal data class Settings(
     val dryRunEnabled: Boolean = true,
     val voiceFastBotId: String = "",
     // v3.15: وضع أداء يخفف الرسوم والحركات لتصفح أخف
-    val performanceMode: Boolean = false
+    val performanceMode: Boolean = false,
+    // v3.17: عمل في الخلفية + عدم إزعاج + نسخ احتياطي مجدول + ملخص يومي
+    val backgroundEnabled: Boolean = false,
+    val dndEnabled: Boolean = false,
+    val dndStartHour: Int = 23,
+    val dndEndHour: Int = 7,
+    val autoBackupEnabled: Boolean = true,
+    val dailySummaryEnabled: Boolean = true
 )
 
 internal data class AppData(
@@ -815,6 +822,12 @@ internal object Store {
             put("dryRunEnabled", d.settings.dryRunEnabled)
             put("voiceFastBotId", d.settings.voiceFastBotId)
             put("performanceMode", d.settings.performanceMode)
+            put("backgroundEnabled", d.settings.backgroundEnabled)
+            put("dndEnabled", d.settings.dndEnabled)
+            put("dndStartHour", d.settings.dndStartHour)
+            put("dndEndHour", d.settings.dndEndHour)
+            put("autoBackupEnabled", d.settings.autoBackupEnabled)
+            put("dailySummaryEnabled", d.settings.dailySummaryEnabled)
             if (includePin) put("pinHash", d.settings.pinHash)
         })
         return o
@@ -947,7 +960,13 @@ internal object Store {
             localApiLan = so.optBoolean("localApiLan", false),
             dryRunEnabled = so.optBoolean("dryRunEnabled", true),
             voiceFastBotId = so.optString("voiceFastBotId"),
-            performanceMode = so.optBoolean("performanceMode", false)
+            performanceMode = so.optBoolean("performanceMode", false),
+            backgroundEnabled = so.optBoolean("backgroundEnabled", false),
+            dndEnabled = so.optBoolean("dndEnabled", false),
+            dndStartHour = so.optInt("dndStartHour", 23),
+            dndEndHour = so.optInt("dndEndHour", 7),
+            autoBackupEnabled = so.optBoolean("autoBackupEnabled", true),
+            dailySummaryEnabled = so.optBoolean("dailySummaryEnabled", true)
         )
 
         val bots = mutableListOf<BotDef>()
