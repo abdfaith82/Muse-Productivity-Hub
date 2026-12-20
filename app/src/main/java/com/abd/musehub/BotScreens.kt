@@ -1914,6 +1914,19 @@ internal fun HostedRoomsPanel(
         (messages + incoming).associateBy { it.id }.values
             .sortedWith(compareBy<HostedMsg> { it.created }.thenBy { it.id })
 
+    // v3.22: رسالة عبد المعلقة تُؤكد عند وصول نسختها من الخادم (حيًا أو بالجلب)
+    fun confirmPending(incoming: List<HostedMsg>) {
+        if (pendingSend.isEmpty()) return
+        var rest = pendingSend
+        for (m in incoming) {
+            if (m.fromBotId.isBlank() && m.fromName == "عبد") {
+                val i = rest.indexOfFirst { it.first == m.text && !it.second }
+                if (i >= 0) rest = rest.filterIndexed { idx, _ -> idx != i }
+            }
+        }
+        if (rest !== pendingSend) pendingSend = rest
+    }
+
     fun refreshMessages() {
         val room = selectedRoom ?: return
         if (messagesLoading) return
@@ -1943,19 +1956,6 @@ internal fun HostedRoomsPanel(
                 }
             }
         }
-    }
-
-    // v3.22: رسالة عبد المعلقة تُؤكد عند وصول نسختها من الخادم (حيًا أو بالجلب)
-    fun confirmPending(incoming: List<HostedMsg>) {
-        if (pendingSend.isEmpty()) return
-        var rest = pendingSend
-        for (m in incoming) {
-            if (m.fromBotId.isBlank() && m.fromName == "عبد") {
-                val i = rest.indexOfFirst { it.first == m.text && !it.second }
-                if (i >= 0) rest = rest.filterIndexed { idx, _ -> idx != i }
-            }
-        }
-        if (rest !== pendingSend) pendingSend = rest
     }
 
     // v3.22: حدث حي من المحرك يحدّث الرسائل والكاش والعدّاد دون زر تحديث
