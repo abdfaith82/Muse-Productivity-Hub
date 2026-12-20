@@ -1102,7 +1102,7 @@ private fun ChatRoomDetail(
                             if (msg.deleted) {
                                 Text("🗑 حُذفت هذه الرسالة", fontSize = 13.sp)
                             } else {
-                                Text(msg.text.trim(), fontSize = 15.sp)
+                                MessageTextWithMedia(msg.text)
                             }
                             if (msg.pollId.isNotBlank()) {
                                 data.polls.firstOrNull { it.id == msg.pollId }?.let { poll ->
@@ -2088,7 +2088,7 @@ internal fun HostedRoomsPanel(
                                 }
                             }
                             if (msg.deleted) Text("🗑 حُذفت هذه الرسالة", fontSize = 13.sp)
-                            else Text(msg.text.trim(), fontSize = 15.sp)
+                            else MessageTextWithMedia(msg.text)
                             // معاينة مرفقات الدراسة المرفقة بهذه الرسالة
                             Regex("\\[مرفق #([^\\] ]+)").findAll(msg.text)
                                 .map { it.groupValues[1] }
