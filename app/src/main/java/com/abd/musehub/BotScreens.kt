@@ -981,9 +981,11 @@ private fun ChatRoomDetail(
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconActionButton("→", onClick = onBack)
             HGap(8)
+            AvatarCircle(room.name, 42)
+            HGap(8)
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    "💬 ${room.name}", fontWeight = FontWeight.Bold, fontSize = 17.sp, maxLines = 1
+                    room.name, fontWeight = FontWeight.Bold, fontSize = 17.sp, maxLines = 1
                 )
                 Text(
                     "${room.mode} • " + room.memberBotIds.mapNotNull { data.botById(it) }
@@ -1062,7 +1064,10 @@ private fun ChatRoomDetail(
                 }.toTypedArray()
             )
         }
-        LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth()) {
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+        ChatBackground {
+        LazyColumn(state = listState, modifier = Modifier.fillMaxSize()
+            .padding(horizontal = 4.dp)) {
             if (msgs.isEmpty()) {
                 item {
                     EmptyHint("ابدأ برسالة واذكر بوتًا مثل @username، أو /all لينادي الجميع. في أنماط البث وخط الإنتاج والمناظرة ترد النماذج التلقائية على رسالتك مباشرة.")
@@ -1085,8 +1090,10 @@ private fun ChatRoomDetail(
                 val mine = msg.fromBotId.isBlank()
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp, vertical = 2.dp),
-                    horizontalArrangement = if (mine) Arrangement.Start else Arrangement.End
+                    horizontalArrangement = if (mine) Arrangement.Start else Arrangement.End,
+                    verticalAlignment = Alignment.Bottom
                 ) {
+                    if (!mine) { AvatarCircle(bot?.username ?: msg.fromName, 30); HGap(5) }
                     Card(
                         colors = CardDefaults.cardColors(
                             containerColor = when {
@@ -1095,8 +1102,9 @@ private fun ChatRoomDetail(
                                 else -> MaterialTheme.colorScheme.secondaryContainer
                             }
                         ),
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.widthIn(max = 320.dp).wrapContentWidth()
+                        shape = bubbleShape(mine),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                        modifier = Modifier.widthIn(max = 340.dp).wrapContentWidth()
                             .combinedClickable(onClick = {}, onLongClick = { actionMsg = msg })
                     ) {
                         Column(
@@ -1113,7 +1121,7 @@ private fun ChatRoomDetail(
                                         if (bot != null) "${bot.icon} ${bot.name} @${bot.username}"
                                         else msg.fromName,
                                         fontSize = 12.sp, fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.primary
+                                        color = senderColor(bot?.username ?: msg.fromName)
                                     )
                                 }
                             }
@@ -1244,6 +1252,8 @@ private fun ChatRoomDetail(
                     }
                 }
             }
+        }
+        }
         }
         if (listState.canScrollForward) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -1404,8 +1414,19 @@ private fun ChatRoomDetail(
                 onError = { showNotice(it) }
             )
             Spacer(modifier = Modifier.weight(1f))
-            Button(onClick = { sendAsAbd(input) }, enabled = input.isNotBlank()) {
-                Text("إرسال ➤", fontSize = 15.sp)
+            Box(
+                modifier = Modifier.size(46.dp)
+                    .clip(androidx.compose.foundation.shape.CircleShape)
+                    .background(
+                        if (input.isNotBlank()) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.surfaceVariant
+                    )
+                    .clickable(enabled = input.isNotBlank()) { sendAsAbd(input) },
+                contentAlignment = Alignment.Center
+            ) {
+                Text("➤", fontSize = 19.sp,
+                    color = if (input.isNotBlank()) MaterialTheme.colorScheme.onPrimary
+                    else MaterialTheme.colorScheme.onSurfaceVariant)
             }
             }
         }
@@ -2066,8 +2087,10 @@ internal fun HostedRoomsPanel(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconActionButton("→", onClick = { selectRoom(null) }) // v3.20: الرسائل تبقى في الكاش
                 HGap(8)
+                AvatarCircle(room.name, 42)
+                HGap(8)
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("☁️ ${room.name}", fontWeight = FontWeight.Bold, fontSize = 17.sp, maxLines = 1)
+                    Text(room.name, fontWeight = FontWeight.Bold, fontSize = 17.sp, maxLines = 1)
                     Text(
                         "غرفة مستضافة • ${room.memberBotIds.size} بوت عضو • ${maxOf(messagesTotal, messages.size)} رسالة" +
                             if (BridgeEngine.busy != null) " • 🤖 $BridgeEngine.busy يكتب الآن…" else "",
@@ -2158,7 +2181,10 @@ internal fun HostedRoomsPanel(
                     }
                 }
             }
-            LazyColumn(state = hostedListState, modifier = Modifier.weight(1f).fillMaxWidth()) {
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            ChatBackground {
+            LazyColumn(state = hostedListState, modifier = Modifier.fillMaxSize()
+                .padding(horizontal = 4.dp)) {
             if (shownMsgs.isEmpty()) {
                 item {
                     EmptyHint(
@@ -2192,15 +2218,20 @@ internal fun HostedRoomsPanel(
                 val mine = msg.fromBotId.isBlank()
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp, vertical = 2.dp),
-                    horizontalArrangement = if (mine) Arrangement.Start else Arrangement.End
+                    horizontalArrangement = if (mine) Arrangement.Start else Arrangement.End,
+                    verticalAlignment = Alignment.Bottom
                 ) {
+                    if (!mine) {
+                        AvatarCircle(msg.fromUsername.ifBlank { msg.fromName }, 30); HGap(5)
+                    }
                     Card(
                         colors = CardDefaults.cardColors(
                             containerColor = if (mine) MaterialTheme.colorScheme.primaryContainer
                             else MaterialTheme.colorScheme.secondaryContainer
                         ),
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.widthIn(max = 320.dp).wrapContentWidth()
+                        shape = bubbleShape(mine),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                        modifier = Modifier.widthIn(max = 340.dp).wrapContentWidth()
                             .combinedClickable(onClick = {}, onLongClick = { hostedActionMsg = msg })
                     ) {
                         Column(
@@ -2212,7 +2243,7 @@ internal fun HostedRoomsPanel(
                                     msg.fromName +
                                         if (msg.fromUsername.isNotBlank()) " @${msg.fromUsername}" else "",
                                     fontSize = 12.sp, fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.primary
+                                    color = senderColor(msg.fromUsername.ifBlank { msg.fromName })
                                 )
                             }
                             if (msg.replyTo.isNotBlank()) {
@@ -2291,8 +2322,9 @@ internal fun HostedRoomsPanel(
                         colors = CardDefaults.cardColors(
                             containerColor = MaterialTheme.colorScheme.primaryContainer
                         ),
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.widthIn(max = 320.dp).wrapContentWidth()
+                        shape = bubbleShape(true),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                        modifier = Modifier.widthIn(max = 340.dp).wrapContentWidth()
                             .clickable(enabled = failed) {
                                 pendingSend = pendingSend - (pendingText to true)
                                 sendHostedSilent(pendingText, "")
@@ -2309,6 +2341,8 @@ internal fun HostedRoomsPanel(
                         }
                     }
                 }
+            }
+            }
             }
             }
             if (hostedListState.canScrollForward) {
@@ -2402,6 +2436,9 @@ internal fun HostedRoomsPanel(
                 )
                 Spacer(modifier = Modifier.weight(1f))
                 Button(
+                    shape = androidx.compose.foundation.shape.CircleShape,
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp),
+                    modifier = Modifier.size(46.dp),
                     enabled = input.isNotBlank() && !loading,
                     onClick = {
                         val raw = input.trim()
@@ -2420,7 +2457,7 @@ internal fun HostedRoomsPanel(
                             sendHostedSilent(text, replyId)
                         }
                     }
-                ) { Text("إرسال ➤", fontSize = 15.sp) }
+                ) { Text("➤", fontSize = 19.sp) }
                 }
             }
         }

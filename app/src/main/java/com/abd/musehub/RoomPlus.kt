@@ -6,6 +6,7 @@ package com.abd.musehub
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -14,6 +15,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -39,6 +42,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -67,14 +72,83 @@ internal fun fmtDayKey(ts: Long): String =
 /** فاصل تاريخ صغير وسط المحادثة (v3.17). */
 @Composable
 internal fun DateDivider(ts: Long) {
+    val label = if (ts <= 0L) "" else try {
+        java.text.SimpleDateFormat("EEEE d MMMM", java.util.Locale("ar"))
+            .format(java.util.Date(ts))
+    } catch (e: Exception) { fmtDayKey(ts) }
     Box(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
         Box(
-            modifier = Modifier.clip(RoundedCornerShape(12.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant)
-                .padding(horizontal = 12.dp, vertical = 4.dp)
-        ) { Text(fmtDayKey(ts), fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+            modifier = Modifier.clip(RoundedCornerShape(50))
+                .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.82f))
+                .padding(horizontal = 14.dp, vertical = 4.dp)
+        ) {
+            Text(label, fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
 }
+
+/** خلفية محادثة هادئة (v3.20): تدرج ناعم ونقشة نقاط خفيفة من عندنا،
+ *  فاتحة وداكنة بحسب السمة، بلا أي أصول أو شعارات خارجية. */
+@Composable
+internal fun ChatBackground(content: @Composable BoxScope.() -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Box(
+        modifier = Modifier.fillMaxSize().background(
+            Brush.verticalGradient(
+                listOf(scheme.primaryContainer.copy(alpha = 0.45f),
+                    scheme.background, scheme.secondaryContainer.copy(alpha = 0.40f))
+            )
+        )
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val step = 56.dp.toPx(); val r = 2.2.dp.toPx()
+            var y = step / 2
+            var row = 0
+            while (y < size.height) {
+                var x = if (row % 2 == 0) step / 2 else step
+                while (x < size.width) {
+                    drawCircle(scheme.primary.copy(alpha = 0.055f), r, Offset(x, y))
+                    x += step
+                }
+                y += step; row++
+            }
+        }
+        content()
+    }
+}
+
+private val SENDER_COLORS = listOf(
+    Color(0xFF0E7C66), Color(0xFF7B4FA6), Color(0xFFB3541E), Color(0xFF1D6FB8),
+    Color(0xFFA63D63), Color(0xFF4C7A1F), Color(0xFF8A6D1D), Color(0xFF3D6E8A)
+)
+
+/** لون ثابت لكل مرسل من اسمه، لتمييز البوتات في الغرفة. */
+internal fun senderColor(seed: String): Color =
+    SENDER_COLORS[(seed.hashCode() and Int.MAX_VALUE) % SENDER_COLORS.size]
+
+/** أفاتار حرفي دائري ملون للغرفة أو المرسل. */
+@Composable
+internal fun AvatarCircle(name: String, sizeDp: Int = 40) {
+    val clean = name.trim().removePrefix("@")
+    val letter = clean.firstOrNull { it.isLetterOrDigit() }?.uppercase() ?: "؟"
+    Box(
+        modifier = Modifier.size(sizeDp.dp)
+            .clip(androidx.compose.foundation.shape.CircleShape)
+            .background(senderColor(clean.ifBlank { name })),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(letter, color = Color.White, fontWeight = FontWeight.Bold,
+            fontSize = (sizeDp * 0.42f).sp)
+    }
+}
+
+/** شكل فقاعة بذيل خفيف جهة المرسل (v3.20). */
+internal fun bubbleShape(mine: Boolean) = RoundedCornerShape(
+    topStart = 18.dp, topEnd = 18.dp,
+    bottomStart = if (mine) 4.dp else 18.dp,
+    bottomEnd = if (mine) 18.dp else 4.dp
+)
 
 
 /** v3.19: أسماء المتفاعلين من JSON {"👀":["@bot","عبد"]}. */
