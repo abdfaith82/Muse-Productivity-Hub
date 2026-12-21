@@ -217,7 +217,20 @@ internal data class AppData(
     // v3.25: لوحة مهام موحدة + استوديو محتوى Arab AI Lab
     val jobRecords: List<JobRecord> = emptyList(),
     val studioItems: List<StudioItem> = emptyList(),
-    val contentDrafts: List<ContentDraft> = emptyList()
+    val contentDrafts: List<ContentDraft> = emptyList(),
+    // v3.27: بيانات خزنة مفاتيح عمال MCP الوصفية فقط؛ السر في SecureStore
+    // المشفر ولا يدخل النسخ الاحتياطي أبدًا.
+    val mcpVault: List<McpVaultEntry> = emptyList()
+)
+
+/** بند خزنة مفتاح عامل MCP (v3.27): وصف فقط، السر في SecureStore. */
+internal data class McpVaultEntry(
+    val id: String,
+    val name: String,
+    val scopes: String = "read",
+    val rateLimit: Int = 60,
+    val expiresAt: Long = 0L,
+    val createdAt: Long = System.currentTimeMillis()
 )
 
 /** مرفق غرفة لدراسة الفريق (v3.11): الأصل في filesDir، والنص المستخرج محلي. */
@@ -1087,6 +1100,18 @@ internal object Store {
                 })
             }
         })
+        if (includePin) {
+            // خزنة MCP: بيانات وصفية محلية فقط، والسر المشفر لا يُصدَّر أبدًا
+            o.put("mcpVault", JSONArray().apply {
+                d.mcpVault.forEach { v ->
+                    put(JSONObject().apply {
+                        put("id", v.id); put("name", v.name); put("scopes", v.scopes)
+                        put("rateLimit", v.rateLimit); put("expiresAt", v.expiresAt)
+                        put("createdAt", v.createdAt)
+                    })
+                }
+            })
+        }
         o.put("nextUpdateId", d.nextUpdateId)
         o.put("nextChatId", d.nextChatId)
         o.put("mergeNote", d.mergeNote)
@@ -1578,7 +1603,20 @@ internal object Store {
                 createdAt = x.optLong("createdAt", 0L), updatedAt = x.optLong("updatedAt", 0L)
             )
         }
+        val mcpVault = mutableListOf<McpVaultEntry>()
+        val mva = arr("mcpVault")
+        for (i in 0 until mva.length()) {
+            val v = mva.getJSONObject(i)
+            mcpVault += McpVaultEntry(
+                id = v.optString("id"), name = v.optString("name"),
+                scopes = v.optString("scopes", "read"),
+                rateLimit = v.optInt("rateLimit", 60),
+                expiresAt = v.optLong("expiresAt", 0L),
+                createdAt = v.optLong("createdAt", 0L)
+            )
+        }
         return AppData(
+            mcpVault = mcpVault,
             jobRecords = jobRecords, studioItems = studioItems,
             contentDrafts = contentDrafts,
             botQuality = botQuality, hostedRoomPrefs = hostedRoomPrefs,

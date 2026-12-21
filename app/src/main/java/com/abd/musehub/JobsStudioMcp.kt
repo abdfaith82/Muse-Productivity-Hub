@@ -811,7 +811,10 @@ private fun StudioItemDialog(
 
 internal data class McpTokenUi(
     val id: String, val name: String, val scopes: String,
-    val disabled: Boolean, val created: Long, val lastUsed: Long
+    val disabled: Boolean, val created: Long, val lastUsed: Long,
+    val expiresAt: Long = 0L, val rateLimit: Int = 60,
+    val requestsTotal: Long = 0L, val minuteUsed: Int = 0,
+    val expired: Boolean = false
 )
 
 internal data class McpApprovalUi(
@@ -821,7 +824,8 @@ internal data class McpApprovalUi(
 
 @Composable
 internal fun McpScreen(
-    data: AppData, update: (AppData) -> Unit, showNotice: (String) -> Unit
+    data: AppData, update: (AppData) -> Unit, showNotice: (String) -> Unit,
+    go: (Screen) -> Unit = {}
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -855,7 +859,10 @@ internal fun McpScreen(
                     val o = tokenArr.getJSONObject(it)
                     McpTokenUi(
                         o.optString("id"), o.optString("name"), o.optString("scopes"),
-                        o.optBoolean("disabled"), o.optLong("created"), o.optLong("last_used_at")
+                        o.optBoolean("disabled"), o.optLong("created"), o.optLong("last_used_at"),
+                        o.optLong("expires_at"), o.optInt("rate_limit", 60),
+                        o.optLong("requests_total"), o.optInt("minute_used"),
+                        o.optBoolean("expired")
                     )
                 }
                 val approvalArr = HostedClient.adminJson(ready.first, "/api/mcp/approvals", ready.second)
@@ -902,6 +909,11 @@ internal fun McpScreen(
             if (error.isNotBlank()) {
                 Text(error, color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
             }
+            SmallButtons(
+                "🧭 معالج ربط MCP بضغطة" to { go(Screen.MCPWIZARD) },
+                "🩺 تشخيص صحة المحرك" to { go(Screen.DIAGNOSTICS) }
+            )
+            Gap(6)
             OutlinedButton(
                 enabled = !loading, onClick = { refresh() },
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
@@ -1087,6 +1099,14 @@ internal fun McpScreen(
                     Text(
                         "صلاحيات: ${token.scopes} • أُنشئ ${fmtWhen(token.created)}" +
                             if (token.lastUsed > 0) " • آخر استعمال ${fmtWhen(token.lastUsed)}" else "",
+                        fontSize = 12.sp
+                    )
+                    Text(
+                        "الآن ${token.minuteUsed}/${token.rateLimit} طلبًا/دقيقة • " +
+                            "المجموع ${token.requestsTotal}" +
+                            if (token.expired) " • ⌛ منتهي الصلاحية"
+                            else if (token.expiresAt > 0) " • ينتهي ${fmtJordan(token.expiresAt)}"
+                            else " • بلا انتهاء",
                         fontSize = 12.sp
                     )
                     if (!token.disabled) {

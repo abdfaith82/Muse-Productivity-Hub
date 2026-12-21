@@ -27,7 +27,7 @@ export interface Env {
   ADMIN_TOKEN?: string;
 }
 
-const VERSION = "3.26";
+const VERSION = "3.27";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -584,6 +584,11 @@ export class Registry {
   private pendingUsage = new Map<string, number>();
   private pendingBotUsage = new Map<string, { username: string; name: string; n: number }>();
   private pendingUsageEvents = 0;
+  // v3.27: مفاتيح عمال MCP وتشخيص — كاش قصير وعدّ مجمع حتى لا تحرق
+  // شاشات الإدارة حصة قراءة الصفوف التي أصلحها v3.26.
+  private mcpTokensCache: { at: number; tokens: any[] } | null = null;
+  private diagnosticsCache: { at: number; body: string } | null = null;
+  private pendingMcpUsage = new Map<string, number>();
   private lastUsageFlush = Date.now();
   private lastCleanup = 0;
   private invalidateRooms() { this.roomsCache = null; }
@@ -681,6 +686,10 @@ export class Registry {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS mcp_approvals(
       id TEXT PRIMARY KEY, token_id TEXT, tool TEXT, args TEXT, summary TEXT,
       status TEXT, created INTEGER, decided_at INTEGER, result TEXT DEFAULT '')`);
+    // v3.27: مفتاح عامل مستقل لكل وكيل: انتهاء وحد معدل وعدّ استعمال.
+    addColumnIfMissing(this.sql, "mcp_tokens", "expires_at", "INTEGER");
+    addColumnIfMissing(this.sql, "mcp_tokens", "rate_limit", "INTEGER DEFAULT 60");
+    addColumnIfMissing(this.sql, "mcp_tokens", "requests_total", "INTEGER DEFAULT 0");
     this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_updates_bot ON updates(bot_id, id)`);
     this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_bots_token_hash ON bots(token_hash)`);
     // v3.26: فهارس لكل استعلام متكرر حتى لا يمسح أي طلب جدولًا كاملًا.
@@ -703,6 +712,8 @@ export class Registry {
       "CREATE INDEX IF NOT EXISTS idx_mcp_snapshot_kind ON mcp_snapshot(kind, updated)",
       "CREATE INDEX IF NOT EXISTS idx_mcp_items_kind ON mcp_items(kind, created)",
       "CREATE INDEX IF NOT EXISTS idx_mcp_approvals_status ON mcp_approvals(status, created)",
+      "CREATE INDEX IF NOT EXISTS idx_mcp_tokens_hash ON mcp_tokens(token_hash)",
+      "CREATE INDEX IF NOT EXISTS idx_mcp_tokens_created ON mcp_tokens(created)",
     ]) {
       try { this.sql.exec(ddl); } catch { /* فهرس موجود أو جدول قديم: لا نعطل التشغيل */ }
     }
@@ -764,6 +775,15 @@ export class Registry {
         );
       }
     } catch { /* العدّاد لا يعطل العملية */ }
+    try {
+      for (const [tokenId, n] of this.pendingMcpUsage) {
+        this.sql.exec(
+          "UPDATE mcp_tokens SET requests_total=COALESCE(requests_total,0)+? WHERE id=?",
+          n, tokenId
+        );
+      }
+    } catch { /* عدّ المفاتيح لا يعطل العملية */ }
+    this.pendingMcpUsage.clear();
     this.pendingUsage.clear();
     this.pendingBotUsage.clear();
   }
@@ -1874,40 +1894,129 @@ export class Registry {
   }
 
   // ---------- MCP آمن (v3.25) ----------
-  private mcpPublicToken(row: any): any {
+  private mcpPublicToken(row: any, minuteUsed = 0): any {
+    const pending = this.pendingMcpUsage.get(String(row.id || "")) || 0;
     return {
       id: row.id, name: row.name, scopes: row.scopes || "read",
       disabled: Boolean(row.disabled), created: row.created,
       last_used_at: row.last_used_at || 0,
+      expires_at: row.expires_at || 0,
+      rate_limit: Math.min(600, Math.max(1, Number(row.rate_limit || 60) || 60)),
+      requests_total: Number(row.requests_total || 0) + pending,
+      minute_used: minuteUsed,
+      expired: Boolean(row.expires_at && Number(row.expires_at) <= Date.now()),
     };
+  }
+  private mcpExpiryFromBody(body: any, current: any = null): number | null {
+    if (body.expires_at !== undefined) {
+      const v = Number(body.expires_at || 0);
+      return v > 0 ? v : null;
+    }
+    if (body.expires_days !== undefined) {
+      const days = Number(body.expires_days || 0);
+      return days > 0 ? Date.now() + Math.min(3650, days) * 86400000 : null;
+    }
+    return current ? (current.expires_at || null) : null;
+  }
+  private mcpRateFromBody(body: any, current: any = null): number {
+    const raw = body.rate_limit !== undefined ? Number(body.rate_limit)
+      : Number(current?.rate_limit || 60);
+    return Math.min(600, Math.max(1, Math.round(raw || 60)));
   }
   private async createMcpToken(body: any): Promise<Response> {
     const name = String(body.name || "").trim().slice(0, 80);
-    if (!name) return err("اسم توكن MCP مطلوب");
+    if (!name) return err("اسم مفتاح العامل مطلوب — مثال: وكيل البحث");
     const scopes = String(body.scopes || "read") === "read,write" ? "read,write" : "read";
+    const rateLimit = this.mcpRateFromBody(body);
+    const expiresAt = this.mcpExpiryFromBody(body);
     const id = crypto.randomUUID();
     const token = `mcp_${id}:${randomHex(32)}`;
+    const created = Date.now();
     this.sql.exec(
-      "INSERT INTO mcp_tokens(id,name,token_hash,scopes,disabled,created,last_used_at) VALUES(?,?,?,?,0,?,NULL)",
-      id, name, await sha256Hex(token), scopes, Date.now()
+      `INSERT INTO mcp_tokens(id,name,token_hash,scopes,disabled,created,last_used_at,expires_at,rate_limit,requests_total)
+       VALUES(?,?,?,?,0,?,NULL,?,?,0)`,
+      id, name, await sha256Hex(token), scopes, created, expiresAt, rateLimit
     );
-    this.audit("mcp_token_created", id, `${name} scopes=${scopes}`);
+    this.mcpTokensCache = null; this.diagnosticsCache = null;
+    this.audit("mcp_token_created", id, `${name} scopes=${scopes} rate=${rateLimit}`);
     return json({
       ok: true, token,
-      token_info: this.mcpPublicToken(
-        (this.sql.exec("SELECT * FROM mcp_tokens WHERE id=?", id).toArray() as any[])[0]
-      ),
-      note: "يظهر التوكن مرة واحدة؛ احفظه عند وكيلك، والإلغاء فوري من التطبيق",
+      token_info: this.mcpPublicToken({
+        id, name, scopes, disabled: 0, created, last_used_at: 0,
+        expires_at: expiresAt, rate_limit: rateLimit, requests_total: 0,
+      }),
+      note: "يظهر المفتاح مرة واحدة؛ احفظه في خزنة التطبيق أو عند وكيلك، ولا تشاركه في محادثة. الإلغاء والتدوير فوريّان.",
+    });
+  }
+  private listMcpTokens(): any[] {
+    if (this.mcpTokensCache && Date.now() - this.mcpTokensCache.at < 15000) {
+      return this.mcpTokensCache.tokens;
+    }
+    const windowStart = Math.floor(Date.now() / 60000) * 60000;
+    const rows = this.sql.exec(
+      `SELECT t.*, COALESCE(r.count,0) AS minute_used
+       FROM mcp_tokens t
+       LEFT JOIN rate r ON r.bot_id=('mcp:' || t.id) AND r.window_start=?
+       ORDER BY t.created DESC LIMIT 100`, windowStart
+    ).toArray() as any[];
+    const tokens = rows.map((r) => this.mcpPublicToken(r, Number(r.minute_used || 0)));
+    this.mcpTokensCache = { at: Date.now(), tokens };
+    return tokens;
+  }
+  private async rotateMcpToken(id: string): Promise<Response> {
+    const rows = this.sql.exec("SELECT * FROM mcp_tokens WHERE id=?", id).toArray() as any[];
+    if (!rows.length) return err("مفتاح العامل غير موجود — حدّث القائمة ثم أعد المحاولة", 404);
+    const row = rows[0];
+    const token = `mcp_${id}:${randomHex(32)}`;
+    this.sql.exec(
+      "UPDATE mcp_tokens SET token_hash=?,disabled=0 WHERE id=?",
+      await sha256Hex(token), id
+    );
+    this.mcpTokensCache = null; this.diagnosticsCache = null;
+    this.audit("mcp_token_rotated", id, String(row.name || ""));
+    return json({
+      ok: true, token,
+      token_info: this.mcpPublicToken({ ...row, disabled: 0 }),
+      note: "المفتاح القديم مات فورًا. الجديد يظهر مرة واحدة؛ لا تشاركه في محادثة.",
+    });
+  }
+  private updateMcpToken(id: string, body: any): Response {
+    const rows = this.sql.exec("SELECT * FROM mcp_tokens WHERE id=?", id).toArray() as any[];
+    if (!rows.length) return err("مفتاح العامل غير موجود — حدّث القائمة ثم أعد المحاولة", 404);
+    const row = rows[0];
+    const name = body.name !== undefined
+      ? String(body.name || "").trim().slice(0, 80) : String(row.name || "");
+    if (!name) return err("اسم مفتاح العامل مطلوب");
+    const scopes = body.scopes !== undefined
+      ? (String(body.scopes) === "read,write" ? "read,write" : "read")
+      : String(row.scopes || "read");
+    const rateLimit = this.mcpRateFromBody(body, row);
+    const expiresAt = this.mcpExpiryFromBody(body, row);
+    const disabled = body.disabled !== undefined ? (body.disabled ? 1 : 0) : Number(row.disabled || 0);
+    this.sql.exec(
+      "UPDATE mcp_tokens SET name=?,scopes=?,rate_limit=?,expires_at=?,disabled=? WHERE id=?",
+      name, scopes, rateLimit, expiresAt, disabled, id
+    );
+    this.mcpTokensCache = null; this.diagnosticsCache = null;
+    this.audit("mcp_token_updated", id, `${name} scopes=${scopes} rate=${rateLimit} disabled=${disabled}`);
+    return json({
+      ok: true,
+      token_info: this.mcpPublicToken({
+        ...row, name, scopes, rate_limit: rateLimit, expires_at: expiresAt, disabled,
+      }),
     });
   }
   private async authMcp(token: string): Promise<Response> {
-    if (!token.startsWith("mcp_")) return err("توكن MCP مرفوض", 401);
+    if (!token.startsWith("mcp_")) return err("مفتاح عامل MCP مرفوض", 401);
     const rows = this.sql.exec(
       "SELECT * FROM mcp_tokens WHERE token_hash=?", await sha256Hex(token)
     ).toArray() as any[];
-    if (!rows.length || rows[0].disabled) return err("توكن MCP مرفوض أو ملغي", 401);
+    if (!rows.length || rows[0].disabled) return err("مفتاح عامل MCP مرفوض أو ملغي", 401);
     const row = rows[0];
-    // حد معدل لكل توكن: 60 طلبًا/دقيقة، بنفس جدول rate
+    if (row.expires_at && Number(row.expires_at) <= Date.now()) {
+      return err("انتهت صلاحية مفتاح عامل MCP — دوّره أو مدّد انتهاءه من التطبيق", 401);
+    }
+    const rateLimit = Math.min(600, Math.max(1, Number(row.rate_limit || 60) || 60));
     const windowStart = Math.floor(Date.now() / 60000) * 60000;
     const rateId = `mcp:${row.id}`;
     const rateRows = this.sql.exec(
@@ -1916,13 +2025,75 @@ export class Registry {
        RETURNING count`,
       rateId, windowStart
     ).toArray() as any[];
-    if (rateRows.length && Number(rateRows[0].count || 0) > RATE_LIMIT_PER_MINUTE) {
-      return err("تجاوزت حد MCP: 60 طلبًا في الدقيقة لهذا التوكن", 429);
+    const minuteUsed = rateRows.length ? Number(rateRows[0].count || 0) : 1;
+    if (minuteUsed > rateLimit) {
+      return err(`تجاوز مفتاح العامل حده: ${rateLimit} طلبًا في الدقيقة`, 429);
     }
+    this.pendingMcpUsage.set(row.id, (this.pendingMcpUsage.get(row.id) || 0) + 1);
+    this.mcpTokensCache = null;
+    this.maybeFlushUsage();
     if (!row.last_used_at || Date.now() - Number(row.last_used_at) > 60000) {
       this.sql.exec("UPDATE mcp_tokens SET last_used_at=? WHERE id=?", Date.now(), row.id);
     }
-    return json({ ok: true, token: this.mcpPublicToken(row) });
+    return json({ ok: true, token: this.mcpPublicToken(row, minuteUsed) });
+  }
+  /** v3.27: تشخيص مجمّع بطلب واحد وكاش دقيقة — لا مسح جداول ولا طلب لكل غرفة. */
+  private async diagnosticsReport(): Promise<Response> {
+    if (this.diagnosticsCache && Date.now() - this.diagnosticsCache.at < 60000) {
+      return new Response(this.diagnosticsCache.body, {
+        headers: { "Content-Type": "application/json; charset=utf-8" },
+      });
+    }
+    const usage = await this.usageReport().json() as any;
+    const rooms = this.roomRows();
+    const bots = this.sql.exec("SELECT id,disabled FROM bots ORDER BY created LIMIT 201").toArray() as any[];
+    const tokens = this.listMcpTokens();
+    const pending = this.sql.exec(
+      "SELECT id FROM mcp_approvals WHERE status='pending' ORDER BY created LIMIT 101"
+    ).toArray() as any[];
+    const snapshotRows = this.sql.exec(
+      "SELECT kind,COUNT(*) AS n FROM mcp_snapshot GROUP BY kind"
+    ).toArray() as any[];
+    const snapshot: Record<string, number> = { memory: 0, task: 0, file: 0 };
+    for (const r of snapshotRows) snapshot[String(r.kind)] = Number(r.n || 0);
+    const now = Date.now();
+    const body = JSON.stringify({
+      ok: true, version: VERSION, server_time_ms: now,
+      admin_configured: Boolean(this.env.ADMIN_TOKEN),
+      rooms: {
+        count: rooms.length,
+        names: rooms.slice(0, 20).map((r) => String(r.name || "")),
+      },
+      bots: {
+        count: bots.length,
+        active: bots.filter((b) => !b.disabled).length,
+        capped: bots.length > 200,
+      },
+      mcp: {
+        endpoint: "/mcp",
+        tokens: tokens.length,
+        active: tokens.filter((t) => !t.disabled && !t.expired).length,
+        disabled: tokens.filter((t) => t.disabled).length,
+        expired: tokens.filter((t) => t.expired).length,
+        pending_approvals: pending.length,
+        snapshot,
+        minute_used_total: tokens.reduce((a, t) => a + Number(t.minute_used || 0), 0),
+        rate_limit_total: tokens.filter((t) => !t.disabled && !t.expired)
+          .reduce((a, t) => a + Number(t.rate_limit || 0), 0),
+      },
+      usage,
+      live: {
+        websocket: true,
+        getupdates_wait: "websocket-hibernation",
+        rows_read_guard: "indexes+cache+bounded-limits",
+      },
+      reset_at_ms: usage.reset_at_ms || 0,
+      note: "تشخيص محسوب داخل محرك عبد، بلا أسرار. الحصة ليست رقم Cloudflare الرسمي.",
+    });
+    this.diagnosticsCache = { at: now, body };
+    return new Response(body, {
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+    });
   }
   private syncMcp(body: any): Response {
     const items = Array.isArray(body.items) ? body.items.slice(0, 1000) : [];
@@ -1940,6 +2111,7 @@ export class Registry {
       );
       count++;
     }
+    this.diagnosticsCache = null;
     this.audit("mcp_synced", "", `${count} بندًا`);
     return json({ ok: true, synced: count });
   }
@@ -2206,10 +2378,18 @@ export class Registry {
         return await this.createMcpToken(await readBody(req));
       }
       if (path === "/internal/mcp/tokens" && req.method === "GET") {
-        const tokens = (this.sql.exec(
-          "SELECT * FROM mcp_tokens ORDER BY created DESC LIMIT 100"
-        ).toArray() as any[]).map((r) => this.mcpPublicToken(r));
-        return json({ ok: true, tokens });
+        return json({ ok: true, tokens: this.listMcpTokens() });
+      }
+      const mcpRotate = path.match(/^\/internal\/mcp\/tokens\/([^/]+)\/rotate$/);
+      if (mcpRotate && req.method === "POST") {
+        return await this.rotateMcpToken(decodeURIComponent(mcpRotate[1]));
+      }
+      const mcpUpdate = path.match(/^\/internal\/mcp\/tokens\/([^/]+)$/);
+      if (mcpUpdate && (req.method === "PATCH" || req.method === "POST")) {
+        return this.updateMcpToken(decodeURIComponent(mcpUpdate[1]), await readBody(req));
+      }
+      if (path === "/internal/diagnostics" && req.method === "GET") {
+        return await this.diagnosticsReport();
       }
       const mcpRevoke = path.match(/^\/internal\/mcp\/tokens\/([^/]+)\/revoke$/);
       if (mcpRevoke && req.method === "POST") {
@@ -2217,6 +2397,7 @@ export class Registry {
         const rows = this.sql.exec("SELECT * FROM mcp_tokens WHERE id=?", id).toArray() as any[];
         if (!rows.length) return err("توكن MCP غير موجود", 404);
         this.sql.exec("UPDATE mcp_tokens SET disabled=1 WHERE id=?", id);
+        this.mcpTokensCache = null; this.diagnosticsCache = null;
         this.audit("mcp_token_revoked", id, String(rows[0].name || ""));
         return json({ ok: true, revoked: true });
       }
@@ -2881,11 +3062,15 @@ curl -X POST "https://abd-bot-engine.abdfaith84.workers.dev/bot/sendDocument" \
   -H "Authorization: Bearer &lt;BOT_TOKEN&gt;" \
   -F chat_id=1001 -F document=@archive.zip -F caption="الملف المضغوط"</pre>
   <h2 style="font-size:16px;margin-top:24px">MCP آمن خاص بعبد 🔌</h2>
-  <p class="note">نقطة MCP قياسية على <b dir="ltr">/mcp</b> بتوكن MCP مستقل
-  ينشئه عبد من التطبيق (شاشة «MCP آمن») ويُلغى فورًا، بقراءة فقط افتراضيًا:
-  غرف ورسائل وبحث وذاكرة ومهام وملفات. إنشاء مهمة أو إرسال رسالة يحتاج
-  صلاحية كتابة وموافقة عبد داخل التطبيق قبل التنفيذ. محتوى الغرف بيانات
-  غير موثوقة مغلفة، لا أوامر للوكيل.</p>
+  <p class="note">نقطة MCP قياسية على <b dir="ltr">/mcp</b> بمفتاح عامل مستقل
+  لكل وكيل ينشئه عبد من التطبيق (معالج «اربط MCP بضغطة» في اللوحة) بصلاحيات
+  وحد معدل وانتهاء خاصين به، ويُلغى أو يُدوَّر فورًا، بقراءة فقط افتراضيًا:
+  غرف ورسائل وبحث وذاكرة ومهام وملفات. المعالج يزامن ويختبر initialize
+  وtools/list فعليًا. إنشاء مهمة أو إرسال رسالة يحتاج صلاحية كتابة وموافقة
+  عبد داخل التطبيق قبل التنفيذ. محتوى الغرف بيانات غير موثوقة مغلفة، لا أوامر
+  للوكيل. <b>لا تشارك مفتاح العامل في أي محادثة</b>؛ انسخه إلى وكيلك مباشرة
+  أو احفظه في خزنة التطبيق المشفرة. تشخيص صحة المحرك من التطبيق أو
+  <b dir="ltr">GET /api/diagnostics</b> بتوكن الإدارة فقط، بتقرير بلا أسرار.</p>
   <pre dir="ltr" style="white-space:pre-wrap;background:#1e293b;border:1px solid #334155;border-radius:10px;padding:10px;font-size:12px">{
   "mcpServers": {
     "abd-engine": {
@@ -3749,6 +3934,27 @@ async function handleAdminApi(req: Request, env: Env, url: URL): Promise<Respons
   if (path === "/api/mcp/tokens" && req.method === "GET") {
     return proxy("/internal/mcp/tokens");
   }
+  if (path === "/api/diagnostics" && req.method === "GET") {
+    return proxy("/internal/diagnostics");
+  }
+  const mcpTokenRotate = path.match(/^\/api\/mcp\/tokens\/([^/]+)\/rotate$/);
+  if (mcpTokenRotate && req.method === "POST") {
+    return proxy(
+      `/internal/mcp/tokens/${encodeURIComponent(decodeURIComponent(mcpTokenRotate[1]))}/rotate`,
+      postJson(await readBody(req))
+    );
+  }
+  const mcpTokenUpdate = path.match(/^\/api\/mcp\/tokens\/([^/]+)$/);
+  if (mcpTokenUpdate && (req.method === "PATCH" || req.method === "POST")) {
+    return proxy(
+      `/internal/mcp/tokens/${encodeURIComponent(decodeURIComponent(mcpTokenUpdate[1]))}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(await readBody(req)),
+      }
+    );
+  }
   const mcpTokenRevoke = path.match(/^\/api\/mcp\/tokens\/([^/]+)\/revoke$/);
   if (mcpTokenRevoke && req.method === "POST") {
     return proxy(
@@ -3988,6 +4194,8 @@ export default {
           media_methods: ["sendPhoto", "sendVideo", "sendAudio", "sendVoice", "sendDocument", "getFile"],
           usage: "/api/usage", getupdates_wait: "websocket-hibernation", mcp: "/mcp",
           rows_read_guard: "indexes+cache+bounded-limits",
+          diagnostics: "/api/diagnostics", mcp_wizard: true,
+          worker_keys: true,
         });
       }
       if (path === "/" && req.method === "GET") {
