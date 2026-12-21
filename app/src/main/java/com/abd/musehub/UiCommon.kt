@@ -9,6 +9,7 @@ import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -206,15 +207,20 @@ internal fun HGap(w: Int = 8) {
 /** مربع كتابة واسع (v3.20): بعرض الشاشة تقريبًا، ينمو حتى 5 أسطر ثم يمرر داخليًا،
  *  حتى لا يلتف النص الطويل أسطرًا كثيرة في مربع ضيق يغطي المحادثة. */
 @Composable
-internal fun ComposerField(value: String, onChange: (String) -> Unit) {
+internal fun ComposerField(
+    value: String,
+    onChange: (String) -> Unit,
+    modifier: Modifier = Modifier.fillMaxWidth(),
+    placeholder: String = "رسالة… اذكر @username"
+) {
     OutlinedTextField(
         value = value,
         onValueChange = onChange,
-        placeholder = { Text("رسالة… اذكر @username") },
+        placeholder = { Text(placeholder) },
         singleLine = false,
         minLines = 1,
         maxLines = 5,
-        modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp, max = 140.dp)
+        modifier = modifier.heightIn(min = 52.dp, max = 140.dp)
     )
 }
 
@@ -259,7 +265,12 @@ internal fun ActionsSheetDialog(
         onDismissRequest = onDismiss,
         title = { Text(title, fontWeight = FontWeight.Bold) },
         text = {
-            Column {
+            // v3.29: القائمة قابلة للتمرير — قبلها كانت الأفعال الأخيرة
+            // (تعديل/حذف/مشاركة) تقع أسفل الشاشة فلا يراها عبد أصلًا.
+            Column(
+                modifier = Modifier.heightIn(max = 520.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
                 actions.forEach { (icon, label, action) ->
                     Row(
                         verticalAlignment = Alignment.CenterVertically,

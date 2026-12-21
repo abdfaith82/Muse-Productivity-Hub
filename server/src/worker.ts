@@ -32,7 +32,7 @@ export interface Env {
   FILES_R2?: R2Bucket;
 }
 
-const VERSION = "3.28";
+const VERSION = "3.29";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -2858,6 +2858,11 @@ export class ChatRoom {
           this.sql.exec("UPDATE messages SET reactions=?, reaction_actors=? WHERE id=?", reactions, reactionActors, mid);
           this.broadcast({ type: "react", message_id: mid, reactions, reaction_actors: reactionActors });
           return json({ ok: true, message_id: mid, reactions, reaction_actors: reactionActors });
+        }
+        // v3.29: التعديل والحذف لرسائل عبد نفسه فقط (from_bot_id فارغ)؛
+        // رسائل البوتات لا تُعدَّل ولا تُحذف من هذا المسار أبدًا.
+        if ((action === "edit" || action === "delete") && String(rows[0].from_bot_id || "")) {
+          return err("لا يمكن تعديل أو حذف رسالة بوت — التعديل لرسائلك أنت فقط", 403);
         }
         if (action === "edit") {
           const text = validateText(b.text);

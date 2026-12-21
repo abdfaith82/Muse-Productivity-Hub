@@ -175,6 +175,8 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
     var showImportProxies by remember { mutableStateOf(false) }
     var showAddAccount by remember { mutableStateOf(false) }
     var pendingChatRoomId by remember { mutableStateOf<String?>(null) }
+    // v3.29: داخل محادثة غرفة تختفي أشرطة التطبيق (كتيليجرام)
+    var inConversation by remember { mutableStateOf(false) }
     var pendingHostedRoomId by remember { mutableStateOf<String?>(null) }
     var pendingRoomSearch by remember { mutableStateOf("") }
     // v3.17: إعادة تشغيل خدمة الخلفية إن كانت مفعلة
@@ -354,6 +356,16 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                     scope.launch { drawerState.close() }
                                     navigate(to)
                                 },
+                                onOpenLocalRoom = { id ->
+                                    scope.launch { drawerState.close() }
+                                    pendingChatRoomId = id
+                                    navigate(Screen.CHATROOMS)
+                                },
+                                onOpenHostedRoom = { id ->
+                                    scope.launch { drawerState.close() }
+                                    pendingHostedRoomId = id
+                                    navigate(Screen.CHATROOMS)
+                                },
                                 onOpenAccount = { openAccount(it) },
                                 onAddAccount = {
                                     scope.launch { drawerState.close() }
@@ -391,8 +403,11 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                         }
                     }
                     } else {
+                    // v3.29: شاشة محادثة كتيليجرام — لا شريط علوي عام ولا تبويبات سفلية
+                    val chatFullScreen = inConversation && screen in listOf(Screen.CHATROOMS, Screen.HOSTED)
                     Scaffold(
                         topBar = {
+                            if (!chatFullScreen) {
                             Row(
                                 modifier = Modifier.fillMaxWidth()
                                     .background(MaterialTheme.colorScheme.surfaceVariant)
@@ -403,9 +418,10 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                 HGap(8)
                                 Text("منظومة الإنتاجية", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                             }
+                            }
                         },
                         bottomBar = {
-                            NavigationBar {
+                            if (!chatFullScreen) NavigationBar {
                                 val items = listOf(
                                     Triple(Screen.DASHBOARD, "🏠", "اللوحة"),
                                     Triple(Screen.CHATROOMS, "💬", "الغرف"),
@@ -447,7 +463,8 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                     initialHostedRoomId = pendingHostedRoomId,
                                     consumeInitialHostedRoom = { pendingHostedRoomId = null },
                                     initialSearch = pendingRoomSearch,
-                                    consumeInitialSearch = { pendingRoomSearch = "" }
+                                    consumeInitialSearch = { pendingRoomSearch = "" },
+                                    onConversationOpenChange = { inConversation = it }
                                 )
                                 Screen.BOTFATHER -> AbdBotFatherScreen(
                                     data = data,
@@ -559,7 +576,8 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                 Screen.HOSTED -> HostedScreen(
                                     data = data,
                                     update = { update(it) },
-                                    showNotice = { notice = it }
+                                    showNotice = { notice = it },
+                                    onConversationOpenChange = { inConversation = it }
                                 )
                                 Screen.BOT -> BotScreen(
                                     data = data,

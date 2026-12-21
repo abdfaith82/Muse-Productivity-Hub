@@ -178,6 +178,8 @@ internal fun SideDrawerContent(
     activeSessions: Set<String>,
     browserAccountId: String?,
     onNavigate: (Screen) -> Unit,
+    onOpenLocalRoom: (String) -> Unit = {},
+    onOpenHostedRoom: (String) -> Unit = {},
     onOpenAccount: (Account) -> Unit,
     onAddAccount: () -> Unit,
     onGuide: () -> Unit,
@@ -219,6 +221,55 @@ internal fun SideDrawerContent(
                                 )
                             }
                             Text("فتح", color = MaterialTheme.colorScheme.primary, fontSize = 13.sp)
+                        }
+                    }
+                }
+                // v3.29: الغرف المثبتة في القائمة الجانبية — ضغطة تفتح المحادثة مباشرة
+                val pinnedLocal = data.chatRooms.filter { it.pinnedRoom && !it.archived }
+                val pinnedHosted = data.hostedRoomPrefs.filter { it.pinned && !it.archived }
+                if (pinnedLocal.isNotEmpty() || pinnedHosted.isNotEmpty()) {
+                    item {
+                        Gap(8)
+                        HorizontalDivider()
+                        SectionTitle("📌 غرف مثبتة")
+                    }
+                    items(pinnedLocal) { r ->
+                        Card(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                                .clickable { onOpenLocalRoom(r.id) }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("📌", fontSize = 18.sp); HGap()
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(r.name, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                    Text("غرفة محلية 📱", fontSize = 12.sp)
+                                }
+                                Text("فتح", color = MaterialTheme.colorScheme.primary, fontSize = 13.sp)
+                            }
+                        }
+                    }
+                    items(pinnedHosted) { pref ->
+                        Card(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                                .clickable { onOpenHostedRoom(pref.roomId) }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("📌", fontSize = 18.sp); HGap()
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        pref.roomName.ifBlank { "غرفة مستضافة" },
+                                        fontWeight = FontWeight.Bold, fontSize = 15.sp
+                                    )
+                                    Text("غرفة مستضافة ☁️", fontSize = 12.sp)
+                                }
+                                Text("فتح", color = MaterialTheme.colorScheme.primary, fontSize = 13.sp)
+                            }
                         }
                     }
                 }

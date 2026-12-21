@@ -539,7 +539,8 @@ internal fun ChatRoomsScreen(
     initialHostedRoomId: String? = null,
     consumeInitialHostedRoom: () -> Unit = {},
     initialSearch: String = "",
-    consumeInitialSearch: () -> Unit = {}
+    consumeInitialSearch: () -> Unit = {},
+    onConversationOpenChange: (Boolean) -> Unit = {}
 ) {
     var selectedRoomId by remember { mutableStateOf<String?>(initialRoomId) }
     var pendingSearch by remember { mutableStateOf(initialSearch) }
@@ -569,11 +570,18 @@ internal fun ChatRoomsScreen(
         }
     }
     val room = data.chatRoomById(selectedRoomId ?: "")
+    // v3.29: إخبار الأب أن محادثة مفتوحة ليخفي شريطي التطبيق (كتيليجرام)
+    LaunchedEffect(room?.id, hostedRoomId) {
+        onConversationOpenChange(room != null || hostedRoomId != null)
+    }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose { onConversationOpenChange(false) }
+    }
     BackHandler(enabled = room != null) { selectedRoomId = null }
     val hostedCtx = LocalContext.current
     if (hostedRoomId != null && data.settings.hostedUrl.isNotBlank() &&
         SecureStore.hasSecret(hostedCtx, "hosted-admin")) {
-        Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
+        Column(modifier = Modifier.fillMaxSize()) {
             HostedRoomsPanel(
                 data = data, update = update,
                 url = data.settings.hostedUrl,
@@ -882,7 +890,7 @@ private fun ChatRoomDetail(
     var showIntel by remember { mutableStateOf(false) }
     var showPollCreate by remember { mutableStateOf(false) }
     var editingMsg by remember { mutableStateOf<ChatMsg?>(null) }
-    var editText by remember { mutableStateOf("") }
+    var prevInputBeforeEdit by remember { mutableStateOf("") }
     var visibleCount by remember(room.id) { mutableStateOf(100) }
     var myReactions by remember(room.id) { mutableStateOf<Set<String>>(emptySet()) }
     var editing by remember { mutableStateOf(false) }
@@ -931,6 +939,8 @@ private fun ChatRoomDetail(
         }
     }
     LaunchedEffect(input) {
+        // v3.29: أثناء تعديل رسالة لا يُحفظ نصها كمسودة
+        if (editingMsg != null) return@LaunchedEffect
         delay(600)
         val cur = Store.load(ctx)
         val curRoom = cur.chatRoomById(room.id)
@@ -1046,9 +1056,14 @@ private fun ChatRoomDetail(
         runEngine(msg.id, expanded.take(120))
     }
 
-    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
-        // شريط علوي مدمج (v3.13): رجوع، اسم وأعضاء بسطرين قصيرين، قائمة أفعال ⋮
-        Row(verticalAlignment = Alignment.CenterVertically) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        // v3.29: ترويسة غرفة واحدة مدمجة كتيليجرام (لا شريط تطبيق فوقها)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surface)
+                .padding(horizontal = 10.dp, vertical = 6.dp)
+        ) {
             IconActionButton("→", onClick = onBack)
             HGap(8)
             AvatarCircle(room.name, 42)
@@ -1306,7 +1321,7 @@ private fun ChatRoomDetail(
                                 )
                                 Text(
                                     fmtTime(msg.createdAt) +
-                                        (if (msg.editedAt > 0) " • ✏️" else "") +
+                                        (if (msg.editedAt > 0) " • معدّلة" else "") +
                                         (if (msg.tokens > 0) " • ${msg.tokens} tokens" else ""),
                                     fontSize = 10.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1324,15 +1339,16 @@ private fun ChatRoomDetail(
             }
         }
         }
-        }
+        // v3.29: زر النزول عائم فوق الرسائل لا يأكل مساحة منها
         if (listState.canScrollForward) {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            Box(modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp)) {
                 IconActionButton("⬇", onClick = {
                     scope.launch {
                         if (msgs.isNotEmpty()) listState.animateScrollToItem(msgs.lastIndex)
                     }
                 })
             }
+        }
         }
         actionMsg?.let { msg ->
             val mineMsg = msg.fromBotId.isBlank()
@@ -1353,6 +1369,20 @@ private fun ChatRoomDetail(
                         })
                     }
                     add(Triple("↩️", "رد") { replyTo = msg })
+                    // v3.29: التعديل في أول القائمة لرسائل عبد نفسه، داخل مربع الكتابة
+                    if (mineMsg && !msg.deleted) {
+                        add(Triple("✏️", "تعديل") {
+                            prevInputBeforeEdit = input
+                            editingMsg = msg
+                            replyTo = null
+                            input = msg.text
+                        })
+                        add(Triple("🗑", "حذف") {
+                            update(data.copy(chatMsgs = data.chatMsgs.map {
+                                if (it.id == msg.id) it.copy(deleted = true, text = "") else it
+                            }))
+                        })
+                    }
                     if (msg.fromBotId.isNotBlank() && msg.fromBotId != "system" && !msg.deleted) {
                         add(Triple("👍", "تقييم الرد: جيد 👍") {
                             val bot = data.botById(msg.fromBotId)
@@ -1395,14 +1425,6 @@ private fun ChatRoomDetail(
                         }
                     })
                     add(Triple("📤", "مشاركة") { shareText(ctx, "رسالة غرفة ${room.name}", msg.text) })
-                    if (mineMsg && !msg.deleted) {
-                        add(Triple("✏️", "تعديل") { editingMsg = msg; editText = msg.text })
-                        add(Triple("🗑", "حذف") {
-                            update(data.copy(chatMsgs = data.chatMsgs.map {
-                                if (it.id == msg.id) it.copy(deleted = true, text = "") else it
-                            }))
-                        })
-                    }
                 },
                 onDismiss = { actionMsg = null }
             )
@@ -1420,6 +1442,23 @@ private fun ChatRoomDetail(
                 }
             )
         }
+        if (editingMsg != null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.secondaryContainer)
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    "✏️ تعديل رسالة: ${editingMsg?.text?.take(60)}",
+                    fontSize = 12.sp, modifier = Modifier.weight(1f), maxLines = 1
+                )
+                TextButton(onClick = {
+                    editingMsg = null
+                    input = prevInputBeforeEdit
+                }) { Text("إلغاء") }
+            }
+        }
         if (replyTo != null) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
@@ -1436,18 +1475,13 @@ private fun ChatRoomDetail(
             commands = ROOM_COMMANDS,
             onPick = { input = it }
         )
-        // v3.20: مربع كتابة واسع بعرض الشاشة، والأيقونات والإرسال في صف مدمج أسفله
-        Column(
+        // v3.29: شريط كتابة واحد مدمج كتيليجرام: أدوات، إرفاق، حقل، ميكروفون، إرسال
+        Row(
+            verticalAlignment = Alignment.Bottom,
             modifier = Modifier.fillMaxWidth().imePadding()
-                .clip(RoundedCornerShape(22.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant)
-                .padding(horizontal = 8.dp, vertical = 6.dp)
+                .background(MaterialTheme.colorScheme.surface)
+                .padding(horizontal = 6.dp, vertical = 6.dp)
         ) {
-            ComposerField(input) { input = it }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
-            ) {
             IconActionButton("🧰", onClick = { showTools = true }, sizeDp = 38)
             AttachFilesButton(compact = true) { uris ->
                 scope.launch(Dispatchers.IO) {
@@ -1474,6 +1508,11 @@ private fun ChatRoomDetail(
                     }
                 }
             }
+            ComposerField(
+                input, { input = it },
+                modifier = Modifier.weight(1f),
+                placeholder = if (editingMsg != null) "عدّل رسالتك…" else "رسالة… اذكر @username"
+            )
             HGap(4)
             RecordAudioButton(
                 compact = true,
@@ -1500,7 +1539,7 @@ private fun ChatRoomDetail(
                 },
                 onError = { showNotice(it) }
             )
-            Spacer(modifier = Modifier.weight(1f))
+            HGap(4)
             Box(
                 modifier = Modifier.size(46.dp)
                     .clip(androidx.compose.foundation.shape.CircleShape)
@@ -1508,13 +1547,25 @@ private fun ChatRoomDetail(
                         if (input.isNotBlank()) MaterialTheme.colorScheme.primary
                         else MaterialTheme.colorScheme.surfaceVariant
                     )
-                    .clickable(enabled = input.isNotBlank()) { sendAsAbd(input) },
+                    .clickable(enabled = input.isNotBlank()) {
+                        val target = editingMsg
+                        if (target != null) {
+                            // v3.29: حفظ التعديل في مكان الرسالة مع علامة «معدّلة»
+                            update(data.copy(chatMsgs = data.chatMsgs.map {
+                                if (it.id == target.id) it.copy(
+                                    text = input.trim(),
+                                    editedAt = System.currentTimeMillis()
+                                ) else it
+                            }))
+                            editingMsg = null
+                            input = prevInputBeforeEdit
+                        } else sendAsAbd(input)
+                    },
                 contentAlignment = Alignment.Center
             ) {
-                Text("➤", fontSize = 19.sp,
+                Text(if (editingMsg != null) "✓" else "➤", fontSize = 19.sp,
                     color = if (input.isNotBlank()) MaterialTheme.colorScheme.onPrimary
                     else MaterialTheme.colorScheme.onSurfaceVariant)
-            }
             }
         }
     }
@@ -1524,6 +1575,18 @@ private fun ChatRoomDetail(
         ActionsSheetDialog(
             title = "💬 ${room.name}",
             actions = listOf(
+                Triple(
+                    "📌",
+                    if (room.pinnedRoom) "إلغاء تثبيت الغرفة" else "تثبيت الغرفة في القائمة الجانبية"
+                ) {
+                    update(data.copy(chatRooms = data.chatRooms.map {
+                        if (it.id == room.id) it.copy(pinnedRoom = !it.pinnedRoom) else it
+                    }))
+                    showNotice(
+                        if (room.pinnedRoom) "أُلغي تثبيت الغرفة."
+                        else "ثُبتت الغرفة 📌 ستجدها في القائمة الجانبية لفتحها مباشرة."
+                    )
+                },
                 Triple("📎", "ملفات الغرفة ($attCount)") { showAttList = true },
                 Triple("📣", "بث للجميع /all") { input = "/all " },
                 Triple("🔍", "بحث في الغرفة") { showSearch = true },
@@ -1684,27 +1747,6 @@ private fun ChatRoomDetail(
                 update(d2)
                 showPollCreate = false
             }
-        )
-    }
-    editingMsg?.let { msg ->
-        AlertDialog(
-            onDismissRequest = { editingMsg = null },
-            title = { Text("✏️ تعديل رسالتك") },
-            text = { Field("نص الرسالة", editText, { editText = it }, singleLine = false, minLines = 3) },
-            confirmButton = {
-                Button(
-                    enabled = editText.isNotBlank(),
-                    onClick = {
-                        update(data.copy(chatMsgs = data.chatMsgs.map {
-                            if (it.id == msg.id) it.copy(
-                                text = editText.trim(), editedAt = System.currentTimeMillis()
-                            ) else it
-                        }))
-                        editingMsg = null
-                    }
-                ) { Text("حفظ التعديل") }
-            },
-            dismissButton = { TextButton(onClick = { editingMsg = null }) { Text("إلغاء") } }
         )
     }
     captureFor?.let { muse ->
@@ -1977,7 +2019,7 @@ internal fun HostedRoomsPanel(
     var showHostedPoll by remember { mutableStateOf(false) }
     var hostedReplyTo by remember { mutableStateOf<HostedMsg?>(null) }
     var hostedEditing by remember { mutableStateOf<HostedMsg?>(null) }
-    var hostedEditText by remember { mutableStateOf("") }
+    var hostedPrevInput by remember { mutableStateOf("") }
     var hostedVisible by remember { mutableStateOf(100) }
     var hostedMyReactions by remember { mutableStateOf<Set<String>>(emptySet()) }
     // v3.19: فقاعات إرسال صامتة (نص، فشل؟) بدل حوار تنبيه
@@ -2240,6 +2282,8 @@ internal fun HostedRoomsPanel(
     }
     LaunchedEffect(input, selectedRoom?.id) {
         val rid = selectedRoom?.id ?: return@LaunchedEffect
+        // v3.29: أثناء تعديل رسالة لا يُحفظ نصها كمسودة
+        if (hostedEditing != null) return@LaunchedEffect
         delay(600)
         val cur = dataState.value
         val existing = cur.hostedDrafts.firstOrNull { it.roomKey == rid }?.text ?: ""
@@ -2344,7 +2388,13 @@ internal fun HostedRoomsPanel(
         }
         }
         selectedRoom?.let { room ->
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            // v3.29: ترويسة غرفة واحدة مدمجة كتيليجرام
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surface)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            ) {
                 IconActionButton("→", onClick = { selectRoom(null) }) // v3.20: الرسائل تبقى في الكاش
                 HGap(8)
                 AvatarCircle(room.name, 42)
@@ -2372,6 +2422,19 @@ internal fun HostedRoomsPanel(
                 ActionsSheetDialog(
                     title = "☁️ ${room.name}",
                     actions = listOf(
+                        Triple(
+                            "📌",
+                            if (data.hostedPref(room.id).pinned) "إلغاء تثبيت الغرفة"
+                            else "تثبيت الغرفة في القائمة الجانبية"
+                        ) {
+                            val pref = data.hostedPref(room.id)
+                            update(data.withHostedPref(pref.copy(
+                                roomName = room.name, pinned = !pref.pinned)))
+                            showNotice(
+                                if (pref.pinned) "أُلغي تثبيت الغرفة."
+                                else "ثُبتت الغرفة 📌 ستجدها في القائمة الجانبية لفتحها مباشرة."
+                            )
+                        },
                         Triple("🧠", "ذكاء الغرفة — ملخص واستخراج وذاكرة") { showHostedIntel = true },
                     Triple("🔗", "اربط بوتًا الآن — معالج بضغطة") { showHostedWizard = true },
                         Triple("🧰", "لوحة أدوات الغرفة") { showHostedTools = true },
@@ -2564,7 +2627,7 @@ internal fun HostedRoomsPanel(
                                     }
                                 )
                                 Text(
-                                    fmtTime(msg.created) + if (msg.edited > 0) " • ✏️" else "",
+                                    fmtTime(msg.created) + if (msg.edited > 0) " • معدّلة" else "",
                                     fontSize = 10.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -2610,9 +2673,9 @@ internal fun HostedRoomsPanel(
             }
             }
             }
-            }
+            // v3.29: زر النزول عائم فوق الرسائل لا يأكل مساحة منها
             if (hostedListState.canScrollForward) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                Box(modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp)) {
                     IconActionButton("⬇", onClick = {
                         scope.launch {
                             if (messages.isNotEmpty()) hostedListState.animateScrollToItem(messages.lastIndex)
@@ -2620,7 +2683,25 @@ internal fun HostedRoomsPanel(
                     })
                 }
             }
+            }
             Gap(6)
+            if (hostedEditing != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.secondaryContainer)
+                        .padding(horizontal = 12.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        "✏️ تعديل رسالة: ${hostedEditing?.text?.take(60)}",
+                        fontSize = 12.sp, modifier = Modifier.weight(1f), maxLines = 1
+                    )
+                    TextButton(onClick = {
+                        hostedEditing = null
+                        input = hostedPrevInput
+                    }) { Text("إلغاء") }
+                }
+            }
             if (hostedReplyTo != null) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
@@ -2636,18 +2717,13 @@ internal fun HostedRoomsPanel(
                 commands = ROOM_COMMANDS,
                 onPick = { input = it }
             )
-            // v3.20: مربع كتابة واسع بعرض الشاشة، والأيقونات والإرسال في صف مدمج أسفله
-            Column(
+            // v3.29: شريط كتابة واحد مدمج كتيليجرام
+            Row(
+                verticalAlignment = Alignment.Bottom,
                 modifier = Modifier.fillMaxWidth().imePadding()
-                    .clip(RoundedCornerShape(22.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                    .background(MaterialTheme.colorScheme.surface)
+                    .padding(horizontal = 6.dp, vertical = 6.dp)
             ) {
-                ComposerField(input) { input = it }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
                 IconActionButton("🧰", onClick = { showHostedTools = true }, sizeDp = 38)
                 AttachFilesButton(compact = true) { uris ->
                     scope.launch(Dispatchers.IO) {
@@ -2674,6 +2750,12 @@ internal fun HostedRoomsPanel(
                         }
                     }
                 }
+                ComposerField(
+                    input, { input = it },
+                    modifier = Modifier.weight(1f),
+                    placeholder = if (hostedEditing != null) "عدّل رسالتك…"
+                    else "رسالة… اذكر @username"
+                )
                 HGap(4)
                 RecordAudioButton(
                     compact = true,
@@ -2700,7 +2782,7 @@ internal fun HostedRoomsPanel(
                     },
                     onError = { showNotice(it) }
                 )
-                Spacer(modifier = Modifier.weight(1f))
+                HGap(4)
                 Button(
                     shape = androidx.compose.foundation.shape.CircleShape,
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp),
@@ -2708,7 +2790,30 @@ internal fun HostedRoomsPanel(
                     enabled = input.isNotBlank() && !loading,
                     onClick = {
                         val raw = input.trim()
-                        if (raw == "/poll") {
+                        val editTarget = hostedEditing
+                        if (editTarget != null) {
+                            // v3.29: حفظ التعديل على الخادم وتحديث الفقاعة فورًا
+                            val newText = raw
+                            hostedEditing = null
+                            input = hostedPrevInput
+                            messages = messages.map {
+                                if (it.id == editTarget.id) it.copy(
+                                    text = newText,
+                                    edited = System.currentTimeMillis()
+                                ) else it
+                            }
+                            HostedCache.save(ctx, room.id, messages, messagesTotal, pinnedId)
+                            scope.launch(Dispatchers.IO) {
+                                try {
+                                    HostedClient.editMessage(url, token(), room.id, editTarget.id, newText)
+                                } catch (e: Exception) {
+                                    withContext(Dispatchers.Main) {
+                                        showNotice("تعذر حفظ التعديل: " + diagnoseLinkError(e))
+                                        refreshMessages()
+                                    }
+                                }
+                            }
+                        } else if (raw == "/poll") {
                             input = ""; showHostedPoll = true
                         } else if (raw == "/stop") {
                             input = ""; EngineControl.stopAll(); bridgeOn = false
@@ -2723,8 +2828,7 @@ internal fun HostedRoomsPanel(
                             sendHostedSilent(text, replyId)
                         }
                     }
-                ) { Text("➤", fontSize = 19.sp) }
-                }
+                ) { Text(if (hostedEditing != null) "✓" else "➤", fontSize = 19.sp) }
             }
         }
         // v3.16: لوحة أدوات ومعالج ربط واستطلاع وتعديل للغرفة المستضافة
@@ -2791,36 +2895,6 @@ internal fun HostedRoomsPanel(
                             after = { refreshMessages() }
                         )
                     }
-                }
-            )
-        }
-        hostedEditing?.let { msg ->
-            val room = selectedRoom
-            AlertDialog(
-                onDismissRequest = { hostedEditing = null },
-                title = { Text("✏️ تعديل رسالتك") },
-                text = {
-                    Field("نص الرسالة", hostedEditText, { hostedEditText = it },
-                        singleLine = false, minLines = 3)
-                },
-                confirmButton = {
-                    Button(
-                        enabled = hostedEditText.isNotBlank() && room != null,
-                        onClick = {
-                            val newText = hostedEditText.trim()
-                            hostedEditing = null
-                            if (room != null) runAsync(
-                                {
-                                    HostedClient.editMessage(url, token(), room.id, msg.id, newText)
-                                    "عُدّلت الرسالة ✏️"
-                                },
-                                after = { refreshMessages() }
-                            )
-                        }
-                    ) { Text("حفظ التعديل") }
-                },
-                dismissButton = {
-                    TextButton(onClick = { hostedEditing = null }) { Text("إلغاء") }
                 }
             )
         }
@@ -2958,6 +3032,21 @@ internal fun HostedRoomsPanel(
                         })
                     }
                     add(Triple("↩️", "رد") { hostedReplyTo = msg })
+                    // v3.29: التعديل في أول القائمة لرسائل عبد نفسه، داخل مربع الكتابة
+                    if (mineMsg && !msg.deleted) {
+                        add(Triple("✏️", "تعديل") {
+                            hostedPrevInput = input
+                            hostedEditing = msg
+                            hostedReplyTo = null
+                            input = msg.text
+                        })
+                        add(Triple("🗑", "حذف") {
+                            if (room != null) runAsync({
+                                HostedClient.deleteMessage(url, token(), room.id, msg.id)
+                                "حُذفت الرسالة 🗑"
+                            }, after = { refreshMessages() })
+                        })
+                    }
                     if (msg.fromBotId.isNotBlank() && !msg.deleted) {
                         add(Triple("👍", "تقييم الرد: جيد 👍") {
                             val bot = data.bots.firstOrNull {
@@ -3011,15 +3100,6 @@ internal fun HostedRoomsPanel(
                     add(Triple("📤", "مشاركة") {
                         shareText(ctx, "رسالة ${room?.name ?: "مستضافة"}", msg.text)
                     })
-                    if (mineMsg && !msg.deleted) {
-                        add(Triple("✏️", "تعديل") { hostedEditing = msg; hostedEditText = msg.text })
-                        add(Triple("🗑", "حذف") {
-                            if (room != null) runAsync({
-                                HostedClient.deleteMessage(url, token(), room.id, msg.id)
-                                "حُذفت الرسالة 🗑"
-                            }, after = { refreshMessages() })
-                        })
-                    }
                 },
                 onDismiss = { hostedActionMsg = null }
             )
@@ -3195,7 +3275,8 @@ internal fun HostedRoomsPanel(
 internal fun HostedScreen(
     data: AppData,
     update: (AppData) -> Unit,
-    showNotice: (String) -> Unit
+    showNotice: (String) -> Unit,
+    onConversationOpenChange: (Boolean) -> Unit = {}
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -3203,6 +3284,11 @@ internal fun HostedScreen(
     var adminToken by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var hostedRoomId by remember { mutableStateOf<String?>(null) }
+    // v3.29: محادثة مستضافة من شاشة المحرك أيضًا بلا أشرطة تطبيق
+    LaunchedEffect(hostedRoomId) { onConversationOpenChange(hostedRoomId != null) }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose { onConversationOpenChange(false) }
+    }
 
     fun token(): String = adminToken.ifBlank { SecureStore.secret(ctx, "hosted-admin") }
     fun runAsync(block: () -> String, after: () -> Unit = {}) {
@@ -3225,7 +3311,7 @@ internal fun HostedScreen(
         }
     }
     if (hostedRoomId != null && url.isNotBlank()) {
-        Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
+        Column(modifier = Modifier.fillMaxSize()) {
             HostedRoomsPanel(
                 data = data, update = update, url = url, token = { token() },
                 showNotice = showNotice, autoLoad = true,
