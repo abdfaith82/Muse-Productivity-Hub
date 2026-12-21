@@ -140,12 +140,7 @@ internal fun fmtJordan(ts: Long): String {
     return f.format(Date(ts)) + " بتوقيت الأردن"
 }
 
-internal fun fmtBytes(n: Long): String = when {
-    n >= 1024L * 1024 * 1024 -> "%.2f GB".format(n / 1073741824.0)
-    n >= 1024L * 1024 -> "%.1f MB".format(n / 1048576.0)
-    n >= 1024L -> "%.1f KB".format(n / 1024.0)
-    else -> "$n بايت"
-}
+// fmtBytes موجودة في SmartSuite.kt — لا نكررها هنا حتى لا يتعارض البناء.
 
 private val RATE_OPTIONS = listOf("30/دقيقة" to 30, "60/دقيقة" to 60, "120/دقيقة" to 120, "300/دقيقة" to 300)
 private val EXPIRY_OPTIONS = listOf(
@@ -664,7 +659,7 @@ internal fun DiagnosticsScreen(
                                 }
                             }
                         },
-                        if (key.disabled) "▶️ تفعيل" else "⛔ تعطيل" to {
+                        (if (key.disabled) "▶️ تفعيل" else "⛔ تعطيل") to {
                             val pair = hostedPair(data, ctx)
                             if (pair != null) scope.launch(Dispatchers.IO) {
                                 try {
