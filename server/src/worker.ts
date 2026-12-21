@@ -32,7 +32,7 @@ export interface Env {
   FILES_R2?: R2Bucket;
 }
 
-const VERSION = "3.29";
+const VERSION = "3.30";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -1935,7 +1935,7 @@ export class Registry {
   private async createMcpToken(body: any): Promise<Response> {
     const name = String(body.name || "").trim().slice(0, 80);
     if (!name) return err("اسم مفتاح العامل مطلوب — مثال: وكيل البحث");
-    const scopes = String(body.scopes || "read") === "read,write" ? "read,write" : "read";
+    const scopes = ["read,write", "read,write,staff"].includes(String(body.scopes || "read")) ? String(body.scopes) : "read"; // v3.30 صلاحيات متدرجة
     const rateLimit = this.mcpRateFromBody(body);
     const expiresAt = this.mcpExpiryFromBody(body);
     const id = crypto.randomUUID();
@@ -1997,7 +1997,7 @@ export class Registry {
       ? String(body.name || "").trim().slice(0, 80) : String(row.name || "");
     if (!name) return err("اسم مفتاح العامل مطلوب");
     const scopes = body.scopes !== undefined
-      ? (String(body.scopes) === "read,write" ? "read,write" : "read")
+      ? (["read,write", "read,write,staff"].includes(String(body.scopes)) ? String(body.scopes) : "read")
       : String(row.scopes || "read");
     const rateLimit = this.mcpRateFromBody(body, row);
     const expiresAt = this.mcpExpiryFromBody(body, row);

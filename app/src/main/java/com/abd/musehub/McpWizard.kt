@@ -142,6 +142,24 @@ internal fun fmtJordan(ts: Long): String {
 
 // fmtBytes موجودة في SmartSuite.kt — لا نكررها هنا حتى لا يتعارض البناء.
 
+// v3.30: صلاحيات متدرجة صريحة لمفاتيح العمال — الافتراضي قراءة فقط،
+// وأي كتابة تبقى بموافقة عبد داخل التطبيق قبل التنفيذ.
+internal val SCOPE_PRESETS = listOf(
+    "قراءة فقط" to "read",
+    "إنشاء مهام" to "read,write",
+    "إدارة الفريق" to "read,write,staff"
+)
+internal fun scopePresetAr(scopes: String): String = when {
+    scopes.contains("staff") -> "إدارة الفريق (قراءة + إنشاء مهام/رسائل بموافقتك)"
+    scopes.contains("write") -> "إنشاء مهام (قراءة + كتابة بموافقتك)"
+    else -> "قراءة فقط"
+}
+internal fun scopePresetExplain(preset: String): String = when (preset) {
+    "إنشاء مهام" -> "يقرأ اللقطة المتزامنة ويقترح إنشاء مهمة أو إرسال رسالة — لا يُنفذ شيء إلا بموافقتك داخل التطبيق."
+    "إدارة الفريق" -> "أعلى صلاحية: قراءة وإنشاء مهام/رسائل بموافقتك، مخصصة لوكيل تثق به كثقتك بنفسك. الموافقة والانتهاء والإلغاء الفوري باقية دائمًا."
+    else -> "يقرأ فقط اللقطة المتزامنة (ذاكرة ومهام وبيانات ملفات) — لا كتابة ولا إرسال. الأفضل للبدء."
+}
+
 private val RATE_OPTIONS = listOf("30/دقيقة" to 30, "60/دقيقة" to 60, "120/دقيقة" to 120, "300/دقيقة" to 300)
 private val EXPIRY_OPTIONS = listOf(
     "بلا انتهاء" to 0, "7 أيام" to 7, "30 يومًا" to 30, "90 يومًا" to 90, "سنة" to 365
@@ -157,7 +175,7 @@ internal fun McpWizardScreen(
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var name by remember { mutableStateOf("وكيل عبد") }
-    var writeScope by remember { mutableStateOf(false) }
+    var scopePreset by remember { mutableStateOf("قراءة فقط") }
     var rateLabel by remember { mutableStateOf("60/دقيقة") }
     var expiryLabel by remember { mutableStateOf("90 يومًا") }
     var saveVault by remember { mutableStateOf(true) }
@@ -198,15 +216,12 @@ internal fun McpWizardScreen(
             }
             Text("1) اسم العامل وصلاحياته", fontWeight = FontWeight.Bold, fontSize = 16.sp)
             Field("اسم العامل — مثال: وكيل البحث", name, { name = it })
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Switch(checked = writeScope, onCheckedChange = { writeScope = it })
-                HGap(8)
-                Text(
-                    "صلاحية كتابة (إنشاء مهمة/إرسال رسالة) — تبقى بموافقتك قبل التنفيذ. " +
-                        "الأفضل البدء بقراءة فقط.",
-                    fontSize = 13.sp, modifier = Modifier.weight(1f)
-                )
-            }
+            ChipRow(SCOPE_PRESETS.map { it.first }, scopePreset) { scopePreset = it }
+            Text(scopePresetExplain(scopePreset), fontSize = 13.sp)
+            Text(
+                "ملاحظة صادقة: MCP يقرأ لقطة متزامنة تزامنها أنت، لا هاتفك مباشرة لحظة بلحظة.",
+                fontSize = 12.sp
+            )
             Text("2) حد المعدل لهذا المفتاح وحده", fontWeight = FontWeight.Bold, fontSize = 16.sp)
             ChipRow(RATE_OPTIONS.map { it.first }, rateLabel) { rateLabel = it }
             Text("3) انتهاء الصلاحية", fontWeight = FontWeight.Bold, fontSize = 16.sp)
@@ -239,7 +254,7 @@ internal fun McpWizardScreen(
                     createdToken = ""; createdId = ""
                     val rate = RATE_OPTIONS.firstOrNull { it.first == rateLabel }?.second ?: 60
                     val days = EXPIRY_OPTIONS.firstOrNull { it.first == expiryLabel }?.second ?: 90
-                    val scopes = if (writeScope) "read,write" else "read"
+                    val scopes = SCOPE_PRESETS.firstOrNull { it.first == scopePreset }?.second ?: "read"
                     val agentName = name.trim()
                     scope.launch(Dispatchers.IO) {
                         val done = mutableListOf<String>()
@@ -258,7 +273,7 @@ internal fun McpWizardScreen(
                                 throw IllegalStateException("رد إنشاء المفتاح غير مفهوم")
                             }
                             done += "✅ أُنشئ مفتاح عامل «$agentName» بصلاحية " +
-                                (if (writeScope) "قراءة وكتابة بموافقتك" else "قراءة فقط") +
+                                scopePresetAr(scopes) +
                                 " وحد $rate طلبًا/دقيقة."
                             val synced = syncMcpSnapshot(data, pair.first, pair.second)
                             done += "✅ زُامنت الذاكرة والمهام وبيانات الملفات ($synced بندًا) دون نصوص مرفقات كاملة."
@@ -624,7 +639,7 @@ internal fun DiagnosticsScreen(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        "صلاحيات: ${if (key.scopes.contains("write")) "قراءة وكتابة بموافقتك" else "قراءة فقط"} • " +
+                        "صلاحيات: ${scopePresetAr(key.scopes)} • " +
                             "الآن ${key.minuteUsed}/${key.rateLimit} طلبًا/دقيقة • " +
                             "المجموع ${key.requestsTotal} طلبًا",
                         fontSize = 13.sp
@@ -724,7 +739,7 @@ internal fun DiagnosticsScreen(
                 Column(modifier = Modifier.padding(12.dp)) {
                     Text("🔐 ${entry.name}", fontWeight = FontWeight.Bold)
                     Text(
-                        "صلاحيات: ${if (entry.scopes.contains("write")) "قراءة وكتابة بموافقتك" else "قراءة فقط"} • " +
+                        "صلاحيات: ${scopePresetAr(entry.scopes)} • " +
                             "حد ${entry.rateLimit}/دقيقة" +
                             if (entry.expiresAt > 0) " • ينتهي ${fmtJordan(entry.expiresAt)}" else "",
                         fontSize = 12.sp
@@ -774,7 +789,15 @@ internal fun DiagnosticsScreen(
 
     editKey?.let { key ->
         var editName by remember(key.id) { mutableStateOf(key.name) }
-        var editWrite by remember(key.id) { mutableStateOf(key.scopes.contains("write")) }
+        var editPreset by remember(key.id) {
+            mutableStateOf(
+                when {
+                    key.scopes.contains("staff") -> "إدارة الفريق"
+                    key.scopes.contains("write") -> "إنشاء مهام"
+                    else -> "قراءة فقط"
+                }
+            )
+        }
         var editRate by remember(key.id) {
             mutableStateOf(
                 RATE_OPTIONS.firstOrNull { it.second == key.rateLimit }?.first ?: "60/دقيقة"
@@ -791,11 +814,9 @@ internal fun DiagnosticsScreen(
             text = {
                 Column {
                     Field("اسم العامل", editName, { editName = it })
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Switch(checked = editWrite, onCheckedChange = { editWrite = it })
-                        HGap(8)
-                        Text("كتابة بموافقتك قبل التنفيذ", fontSize = 13.sp)
-                    }
+                    Text("الصلاحية المتدرجة", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    ChipRow(SCOPE_PRESETS.map { it.first }, editPreset) { editPreset = it }
+                    Text(scopePresetExplain(editPreset), fontSize = 12.sp)
                     Text("حد المعدل", fontWeight = FontWeight.Bold, fontSize = 14.sp)
                     ChipRow(RATE_OPTIONS.map { it.first }, editRate) { editRate = it }
                     Text("الانتهاء من اليوم", fontWeight = FontWeight.Bold, fontSize = 14.sp)
@@ -816,7 +837,7 @@ internal fun DiagnosticsScreen(
                                     pair.first, "/api/mcp/tokens/${key.id}", pair.second,
                                     JSONObject().apply {
                                         put("name", editName.trim())
-                                        put("scopes", if (editWrite) "read,write" else "read")
+                                        put("scopes", SCOPE_PRESETS.firstOrNull { it.first == editPreset }?.second ?: "read")
                                         put("rate_limit", rate)
                                         put("expires_days", days)
                                     },

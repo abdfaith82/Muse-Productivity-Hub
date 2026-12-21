@@ -88,7 +88,7 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.launch
 
-internal enum class Screen { DASHBOARD, BOT, ACCOUNTS, TASKS, ROOMS, MORE, RELAY, TELEGRAM, TEMPLATES, RESULTS, MEDIA, SETTINGS, BROWSER, CHATROOMS, BOTS, ENGINE, HOSTED, TGBRIDGE, BOTFATHER, READYTEMPLATES, READINESS, MEMORY, SCHEDULE, SEARCH, INBOX, QUALITY, JOBS, STUDIO, MCP, MCPWIZARD, DIAGNOSTICS, SUPPORT }
+internal enum class Screen { DASHBOARD, TEAM, BOT, ACCOUNTS, TASKS, ROOMS, MORE, RELAY, TELEGRAM, TEMPLATES, RESULTS, MEDIA, SETTINGS, BROWSER, CHATROOMS, BOTS, ENGINE, HOSTED, TGBRIDGE, BOTFATHER, READYTEMPLATES, READINESS, MEMORY, SCHEDULE, SEARCH, INBOX, QUALITY, JOBS, STUDIO, MCP, MCPWIZARD, DIAGNOSTICS, SUPPORT }
 
 internal fun multiProfileSupported(): Boolean = try {
     WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
@@ -196,7 +196,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
         Screen.BROWSER -> Screen.ACCOUNTS
         Screen.ENGINE, Screen.HOSTED, Screen.TGBRIDGE, Screen.BOT, Screen.ROOMS, Screen.RELAY,
         Screen.TELEGRAM, Screen.TASKS, Screen.TEMPLATES, Screen.RESULTS,
-        Screen.MEDIA, Screen.SETTINGS, Screen.BOTS, Screen.READYTEMPLATES, Screen.READINESS, Screen.MEMORY, Screen.SCHEDULE, Screen.SEARCH, Screen.INBOX, Screen.QUALITY, Screen.JOBS, Screen.STUDIO, Screen.MCP, Screen.MCPWIZARD, Screen.DIAGNOSTICS, Screen.SUPPORT -> Screen.BOTFATHER
+        Screen.MEDIA, Screen.SETTINGS, Screen.BOTS, Screen.READYTEMPLATES, Screen.READINESS, Screen.MEMORY, Screen.SCHEDULE, Screen.SEARCH, Screen.INBOX, Screen.QUALITY, Screen.JOBS, Screen.STUDIO, Screen.MCP, Screen.MCPWIZARD, Screen.DIAGNOSTICS, Screen.SUPPORT, Screen.TEAM -> Screen.BOTFATHER
         Screen.BOTFATHER -> Screen.DASHBOARD
         else -> Screen.DASHBOARD
     }
@@ -432,7 +432,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                 items.forEach { (s, icon, label) ->
                                     NavigationBarItem(
                                         selected = screen == s ||
-                                            (s == Screen.MORE && screen in listOf(Screen.BOT, Screen.ROOMS, Screen.TASKS, Screen.RELAY, Screen.TELEGRAM, Screen.TEMPLATES, Screen.RESULTS, Screen.MEDIA, Screen.SETTINGS, Screen.ENGINE, Screen.HOSTED, Screen.TGBRIDGE, Screen.BOTS, Screen.READYTEMPLATES, Screen.READINESS, Screen.MEMORY, Screen.SCHEDULE, Screen.SEARCH, Screen.INBOX, Screen.QUALITY, Screen.JOBS, Screen.STUDIO, Screen.MCP, Screen.MCPWIZARD, Screen.DIAGNOSTICS, Screen.SUPPORT)),
+                                            (s == Screen.MORE && screen in listOf(Screen.BOT, Screen.ROOMS, Screen.TASKS, Screen.RELAY, Screen.TELEGRAM, Screen.TEMPLATES, Screen.RESULTS, Screen.MEDIA, Screen.SETTINGS, Screen.ENGINE, Screen.HOSTED, Screen.TGBRIDGE, Screen.BOTS, Screen.READYTEMPLATES, Screen.READINESS, Screen.MEMORY, Screen.SCHEDULE, Screen.SEARCH, Screen.INBOX, Screen.QUALITY, Screen.JOBS, Screen.STUDIO, Screen.MCP, Screen.MCPWIZARD, Screen.DIAGNOSTICS, Screen.SUPPORT, Screen.TEAM)),
                                         onClick = { navigate(s) },
                                         icon = { Text(icon, fontSize = 19.sp) },
                                         label = { Text(label, fontSize = 12.sp) }
@@ -465,6 +465,11 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                     initialSearch = pendingRoomSearch,
                                     consumeInitialSearch = { pendingRoomSearch = "" },
                                     onConversationOpenChange = { inConversation = it }
+                                )
+                                Screen.TEAM -> TeamEmployeesScreen(
+                                    data = data,
+                                    openAccount = { openAccount(it) },
+                                    showNotice = { notice = it }
                                 )
                                 Screen.BOTFATHER -> AbdBotFatherScreen(
                                     data = data,
@@ -712,6 +717,7 @@ private fun MoreScreen(go: (Screen) -> Unit) {
     LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         item { SectionTitle("المزيد") }
         val entries = listOf(
+            Screen.TEAM to ("فريق الموظفين والمهام 👥" to "موظفون بهوية وذاكرة ومهارات، مهام مرقمة وطابور ودفعات ومكتبة نتائج ولقطات — بوت API تلقائي وحساب Muse يدوي"),
             Screen.BOTFATHER to ("BotFather عبد 👑" to "نظامك المستقل: أنشئ بوتاتك وأصدر توكناتها وأدرها بأوامر /newbot و/mybots دون أي حساب خارجي"),
             Screen.READYTEMPLATES to ("القوالب الجاهزة 🧩" to "فرق بوتات وبوتات وغرف ورسائل اختبار بضغطة واحدة، وقوالبك الخاصة بلا أسرار"),
             Screen.READINESS to ("جاهزية المنظومة ✅" to "فحص فعلي للحسابات والمفاتيح والنماذج والمحرك والجسر والميكروفون، مع زر إصلاح لكل نقص"),
@@ -830,6 +836,10 @@ private fun DashboardScreen(data: AppData, update: (AppData) -> Unit, go: (Scree
                 onClick = { go(Screen.READINESS) },
                 modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
             ) { Text("✅ جاهزية المنظومة — افحص ما ينقصك وأصلحه") }
+            Button(
+                onClick = { go(Screen.TEAM) },
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+            ) { Text("👥 فريق الموظفين والمهام — مهام مرقمة وطابور ومكتبة نتائج") }
             Button(
                 onClick = { go(Screen.BOTFATHER) },
                 modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)

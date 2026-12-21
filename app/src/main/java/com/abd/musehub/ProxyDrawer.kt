@@ -282,6 +282,7 @@ internal fun SideDrawerContent(
                     Screen.DASHBOARD to "🏠 اللوحة",
                     Screen.CHATROOMS to "💬 الغرف",
                     Screen.BOTFATHER to "👑 BotFather عبد",
+                    Screen.TEAM to "👥 فريق الموظفين والمهام",
                     Screen.READYTEMPLATES to "🧩 القوالب الجاهزة",
                     Screen.READINESS to "✅ جاهزية المنظومة",
                     Screen.JOBS to "🧾 لوحة المهام",
