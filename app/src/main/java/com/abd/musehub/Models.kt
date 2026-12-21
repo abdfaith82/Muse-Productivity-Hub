@@ -176,7 +176,10 @@ internal data class Settings(
     val lowDataMode: Boolean = false,
     val highContrast: Boolean = false,
     val largeTouchTargets: Boolean = true,
-    val largeText: Boolean = false
+    val largeText: Boolean = false,
+    // v3.28: محرك الدعم — مرآة Turso من الهاتف؛ التوكن في SecureStore فقط
+    val supportEnabled: Boolean = false,
+    val tursoUrl: String = ""
 )
 
 internal data class AppData(
@@ -1145,6 +1148,8 @@ internal object Store {
             put("highContrast", d.settings.highContrast)
             put("largeTouchTargets", d.settings.largeTouchTargets)
             put("largeText", d.settings.largeText)
+            put("supportEnabled", d.settings.supportEnabled)
+            put("tursoUrl", d.settings.tursoUrl)
             if (includePin) put("pinHash", d.settings.pinHash)
         })
         return o
@@ -1294,7 +1299,9 @@ internal object Store {
             lowDataMode = so.optBoolean("lowDataMode", false),
             highContrast = so.optBoolean("highContrast", false),
             largeTouchTargets = so.optBoolean("largeTouchTargets", true),
-            largeText = so.optBoolean("largeText", false)
+            largeText = so.optBoolean("largeText", false),
+            supportEnabled = so.optBoolean("supportEnabled", false),
+            tursoUrl = so.optString("tursoUrl", "")
         )
 
         val bots = mutableListOf<BotDef>()

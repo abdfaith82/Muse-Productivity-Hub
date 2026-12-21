@@ -459,6 +459,12 @@ internal fun DiagnosticsScreen(
             "التخزين المحسوب: ${fmtBytes(usage?.optLong("storage_bytes", 0L) ?: 0L)} من 5 GB",
             "تجدد الحصة: ${fmtJordan(resetAt)}",
             "الاتصال الحي: WebSocket + getUpdates بإيقاظ فوري، وحارس قراءة صفوف مفعّل",
+            "محرك الدعم: " + if (data.settings.supportEnabled) {
+                val st = SupportStore.status(ctx)
+                "مفعّل، آخر مزامنة مرآة ${fmtSupportWhen(st.lastSyncAt)}، " +
+                    "طابور ${st.queueSize}، R2 " +
+                    if (health?.optBoolean("r2_bound", false) == true) "مربوطة" else "غير مربوطة بعد"
+            } else "غير مفعّل بعد من شاشة محرك الدعم",
             mcpProbe,
             "ملاحظة: أرقام الاستهلاك محسوبة داخل محرك عبد، لا عدّاد Cloudflare الرسمي."
         ).joinToString("\n")

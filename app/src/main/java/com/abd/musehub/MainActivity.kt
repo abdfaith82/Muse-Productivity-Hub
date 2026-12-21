@@ -88,7 +88,7 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.launch
 
-internal enum class Screen { DASHBOARD, BOT, ACCOUNTS, TASKS, ROOMS, MORE, RELAY, TELEGRAM, TEMPLATES, RESULTS, MEDIA, SETTINGS, BROWSER, CHATROOMS, BOTS, ENGINE, HOSTED, TGBRIDGE, BOTFATHER, READYTEMPLATES, READINESS, MEMORY, SCHEDULE, SEARCH, INBOX, QUALITY, JOBS, STUDIO, MCP, MCPWIZARD, DIAGNOSTICS }
+internal enum class Screen { DASHBOARD, BOT, ACCOUNTS, TASKS, ROOMS, MORE, RELAY, TELEGRAM, TEMPLATES, RESULTS, MEDIA, SETTINGS, BROWSER, CHATROOMS, BOTS, ENGINE, HOSTED, TGBRIDGE, BOTFATHER, READYTEMPLATES, READINESS, MEMORY, SCHEDULE, SEARCH, INBOX, QUALITY, JOBS, STUDIO, MCP, MCPWIZARD, DIAGNOSTICS, SUPPORT }
 
 internal fun multiProfileSupported(): Boolean = try {
     WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
@@ -194,7 +194,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
         Screen.BROWSER -> Screen.ACCOUNTS
         Screen.ENGINE, Screen.HOSTED, Screen.TGBRIDGE, Screen.BOT, Screen.ROOMS, Screen.RELAY,
         Screen.TELEGRAM, Screen.TASKS, Screen.TEMPLATES, Screen.RESULTS,
-        Screen.MEDIA, Screen.SETTINGS, Screen.BOTS, Screen.READYTEMPLATES, Screen.READINESS, Screen.MEMORY, Screen.SCHEDULE, Screen.SEARCH, Screen.INBOX, Screen.QUALITY, Screen.JOBS, Screen.STUDIO, Screen.MCP, Screen.MCPWIZARD, Screen.DIAGNOSTICS -> Screen.BOTFATHER
+        Screen.MEDIA, Screen.SETTINGS, Screen.BOTS, Screen.READYTEMPLATES, Screen.READINESS, Screen.MEMORY, Screen.SCHEDULE, Screen.SEARCH, Screen.INBOX, Screen.QUALITY, Screen.JOBS, Screen.STUDIO, Screen.MCP, Screen.MCPWIZARD, Screen.DIAGNOSTICS, Screen.SUPPORT -> Screen.BOTFATHER
         Screen.BOTFATHER -> Screen.DASHBOARD
         else -> Screen.DASHBOARD
     }
@@ -416,7 +416,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                 items.forEach { (s, icon, label) ->
                                     NavigationBarItem(
                                         selected = screen == s ||
-                                            (s == Screen.MORE && screen in listOf(Screen.BOT, Screen.ROOMS, Screen.TASKS, Screen.RELAY, Screen.TELEGRAM, Screen.TEMPLATES, Screen.RESULTS, Screen.MEDIA, Screen.SETTINGS, Screen.ENGINE, Screen.HOSTED, Screen.TGBRIDGE, Screen.BOTS, Screen.READYTEMPLATES, Screen.READINESS, Screen.MEMORY, Screen.SCHEDULE, Screen.SEARCH, Screen.INBOX, Screen.QUALITY, Screen.JOBS, Screen.STUDIO, Screen.MCP, Screen.MCPWIZARD, Screen.DIAGNOSTICS)),
+                                            (s == Screen.MORE && screen in listOf(Screen.BOT, Screen.ROOMS, Screen.TASKS, Screen.RELAY, Screen.TELEGRAM, Screen.TEMPLATES, Screen.RESULTS, Screen.MEDIA, Screen.SETTINGS, Screen.ENGINE, Screen.HOSTED, Screen.TGBRIDGE, Screen.BOTS, Screen.READYTEMPLATES, Screen.READINESS, Screen.MEMORY, Screen.SCHEDULE, Screen.SEARCH, Screen.INBOX, Screen.QUALITY, Screen.JOBS, Screen.STUDIO, Screen.MCP, Screen.MCPWIZARD, Screen.DIAGNOSTICS, Screen.SUPPORT)),
                                         onClick = { navigate(s) },
                                         icon = { Text(icon, fontSize = 19.sp) },
                                         label = { Text(label, fontSize = 12.sp) }
@@ -526,6 +526,11 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                     data = data,
                                     update = { update(it) },
                                     go = { navigate(it) },
+                                    showNotice = { notice = it }
+                                )
+                                Screen.SUPPORT -> SupportEngineScreen(
+                                    data = data,
+                                    update = { update(it) },
                                     showNotice = { notice = it }
                                 )
                                 Screen.DIAGNOSTICS -> DiagnosticsScreen(
@@ -702,6 +707,7 @@ private fun MoreScreen(go: (Screen) -> Unit) {
             Screen.MCP to ("MCP آمن خاص بنا 🔌" to "توكنات MCP مستقلة بقراءة فقط افتراضيًا، وموافقتك قبل أي كتابة، وسجل تدقيق"),
             Screen.MCPWIZARD to ("معالج ربط MCP 🧭" to "بضغطة واحدة: مفتاح عامل ومزامنة واختبار فعلي وإعداد ربط جاهز"),
             Screen.DIAGNOSTICS to ("تشخيص صحة المحرك 🩺" to "المحرك والغرف وMCP والحصة والتجدد، ولوحة مفاتيح العمال وخزنتها"),
+            Screen.SUPPORT to ("محرك الدعم 🛟" to "مرآة Turso وملفات R2 وقراءة احتياطية وطابور رسائل عند استنفاد الحصة"),
             Screen.BOTS to ("بوتات النماذج" to "ضبط مزودي النماذج ومفاتيح API وWebhook لكل بوت"),
             Screen.ENGINE to ("لوحة محرك البوتات" to "حماية حلقات، Bot API محلي، سجل المحرك وإيقاف الكل"),
             Screen.HOSTED to ("المحرك المستضاف" to "نفس المحرك على Cloudflare: غرف لا تنام وBot API عبر الإنترنت"),
@@ -744,7 +750,7 @@ private fun DashboardScreen(data: AppData, update: (AppData) -> Unit, go: (Scree
     LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         item {
             Text("منظومة الإنتاجية", fontSize = 26.sp, fontWeight = FontWeight.Bold)
-            Text("Muse Productivity Hub v3.25 — لوحة مهام موحدة وMCP آمن واستوديو محتوى Arab AI Lab، والإرسال داخل حسابات Muse بيدك دائمًا", fontSize = 14.sp)
+            Text("Muse Productivity Hub v3.28 — محرك دعم بمرآة Turso وملفات R2، والإرسال داخل حسابات Muse بيدك دائمًا", fontSize = 14.sp)
             Gap(12)
             Row(modifier = Modifier.fillMaxWidth()) {
                 StatCard("حسابات", data.accounts.size.toString(), Modifier.weight(1f))
@@ -841,6 +847,10 @@ private fun DashboardScreen(data: AppData, update: (AppData) -> Unit, go: (Scree
                     Text("🩺 تشخيص المحرك")
                 }
             }
+            Button(
+                onClick = { go(Screen.SUPPORT) },
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+            ) { Text("🛟 محرك الدعم — مرآة Turso وملفات R2 وقراءة احتياطية") }
             OutlinedButton(
                 onClick = { go(Screen.QUALITY) },
                 modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)

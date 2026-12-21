@@ -144,6 +144,8 @@ internal object BridgeEngine {
                     if (isQuotaError(e)) onQuota(ctx)
                 }
                 try { dailyJobs(ctx) } catch (e: Exception) { }
+                // v3.28: مزامنة مرآة الدعم مجمعة كل 15 دقيقة إن فُعّلت
+                try { SupportEngine.maybeAutoSync(ctx) } catch (e: Exception) { }
             }
             delay(if (lowData) 15000 else 2000)
         }

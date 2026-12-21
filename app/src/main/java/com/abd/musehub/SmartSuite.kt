@@ -1324,6 +1324,7 @@ internal fun fmtBytes(bytes: Long): String = when {
 
 @Composable
 internal fun EngineUsageCard(url: String, token: () -> String) {
+    val ctx = LocalContext.current
     var usage by remember(url) { mutableStateOf<EngineUsage?>(null) }
     var error by remember(url) { mutableStateOf("") }
     var loading by remember(url) { mutableStateOf(false) }
@@ -1365,6 +1366,14 @@ internal fun EngineUsageCard(url: String, token: () -> String) {
                 fontSize = 12.sp
             )
             Gap(6)
+            // v3.28: حالة مرآة الدعم بجانب العدّاد
+            val support = SupportStore.status(ctx)
+            Text(
+                "🛟 مرآة الدعم: آخر مزامنة ${fmtSupportWhen(support.lastSyncAt)}" +
+                    (if (support.counts.isNotBlank()) " • ${support.counts}" else "") +
+                    " • طابور ${support.queueSize}",
+                fontSize = 13.sp
+            )
             OutlinedButton(
                 enabled = !loading,
                 onClick = { refresh() },

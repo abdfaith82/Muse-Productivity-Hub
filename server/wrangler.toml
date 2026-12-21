@@ -16,3 +16,10 @@ class_name = "Registry"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["ChatRoom", "Registry"]
+
+# v3.28: ملفات R2 — أنشئ حاوية abd-bot-files في لوحة Cloudflare أولًا.
+# إن لم توجد الحاوية يفشل نشر Workers Builds وتبقى النسخة السابقة عاملة،
+# وعندها يُعلَّق هذا الربط حتى إنشائها. الملفات القديمة في SQLite تعمل.
+[[r2_buckets]]
+binding = "FILES_R2"
+bucket_name = "abd-bot-files"

@@ -8,6 +8,8 @@
 // وعدّاد «استهلاك محسوب داخل محرك عبد» على /api/usage بتوكن الإدارة الحالي فقط.
 // v3.25: MCP آمن على /mcp — توكن مستقل يُلغى فورًا، قراءة فقط افتراضيًا،
 // وموافقة عبد داخل التطبيق قبل إنشاء مهمة أو إرسال رسالة، وسجل تدقيق.
+// v3.28: محرك دعم — ملفات جديدة على R2 إن رُبطت حاوية abd-bot-files
+// (خروجها من SQLite يخفف الصفوف والتخزين)، ومرآة Turso من التطبيق.
 // v3.26: إصلاح استنفاد حصة قراءة الصفوف في الخطة المجانية: فهارس لكل استعلام
 // متكرر، كاش ذاكرة داخل Durable Object للغرف والبوتات والعدّاد، تجميع
 // عدّاد الاستهلاك في الذاكرة، حدود LIMIT صارمة، تنظيف دوري للتحديثات
@@ -25,9 +27,12 @@ export interface Env {
   CHAT_ROOM: DurableObjectNamespace;
   REGISTRY: DurableObjectNamespace;
   ADMIN_TOKEN?: string;
+  // v3.28: ملفات R2 في حساب عبد نفسه إن أُنشئت حاوية abd-bot-files
+  // ورُبطت في wrangler.toml. غياب الربط يعني بقاء الملفات في SQLite.
+  FILES_R2?: R2Bucket;
 }
 
-const VERSION = "3.27";
+const VERSION = "3.28";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -665,6 +670,9 @@ export class Registry {
       size INTEGER, url TEXT DEFAULT '', created INTEGER)`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS file_chunks(
       file_id TEXT, idx INTEGER, data BLOB, PRIMARY KEY(file_id, idx))`);
+    // v3.28: مكان حفظ الملف: sqlite (قديم) أو r2 (جديد) أو url (خارجي)
+    addColumnIfMissing(this.sql, "files", "storage", "TEXT DEFAULT 'sqlite'");
+    addColumnIfMissing(this.sql, "files", "r2_key", "TEXT DEFAULT ''");
     // v3.24: عدّاد استهلاك محسوب داخل المحرك — مجمعات يومية فقط،
     // بلا أسرار ولا نصوص رسائل، وتاريخ 30 يومًا. ليس عدّاد Cloudflare الرسمي.
     this.sql.exec(`CREATE TABLE IF NOT EXISTS usage_daily(
@@ -708,6 +716,7 @@ export class Registry {
       "CREATE INDEX IF NOT EXISTS idx_tg_callbacks_created ON tg_callbacks(created)",
       "CREATE INDEX IF NOT EXISTS idx_files_created ON files(created)",
       "CREATE INDEX IF NOT EXISTS idx_files_bot ON files(bot_id, created)",
+      "CREATE INDEX IF NOT EXISTS idx_files_storage ON files(storage, created)",
       "CREATE INDEX IF NOT EXISTS idx_usage_metric_day ON usage_daily(metric, day)",
       "CREATE INDEX IF NOT EXISTS idx_mcp_snapshot_kind ON mcp_snapshot(kind, updated)",
       "CREATE INDEX IF NOT EXISTS idx_mcp_items_kind ON mcp_items(kind, created)",
@@ -2082,6 +2091,21 @@ export class Registry {
           .reduce((a, t) => a + Number(t.rate_limit || 0), 0),
       },
       usage,
+      support: {
+        r2_bound: Boolean(this.env.FILES_R2),
+        r2_bucket: "abd-bot-files",
+        mirror: "turso-app-sync",
+        files_by_storage: (() => {
+          try {
+            const rows = this.sql.exec(
+              "SELECT COALESCE(storage,'sqlite') AS st, COUNT(*) AS n FROM files GROUP BY st LIMIT 10"
+            ).toArray() as any[];
+            const out: Record<string, number> = {};
+            for (const r of rows) out[String(r.st)] = Number(r.n || 0);
+            return out;
+          } catch { return {}; }
+        })(),
+      },
       live: {
         websocket: true,
         getupdates_wait: "websocket-hibernation",
@@ -2485,11 +2509,14 @@ export class Registry {
         const b = await readBody(req);
         const id = String(b.id || "");
         if (!/^[0-9a-f]{32}$/.test(id)) return err("معرف ملف غير صالح", 400);
+        const storage = ["sqlite", "r2", "url"].includes(String(b.storage || ""))
+          ? String(b.storage) : (String(b.url || "") ? "url" : "sqlite");
         this.sql.exec(
-          "INSERT INTO files(id,bot_id,kind,file_name,mime,size,url,created) VALUES(?,?,?,?,?,?,?,?)",
+          "INSERT INTO files(id,bot_id,kind,file_name,mime,size,url,created,storage,r2_key) VALUES(?,?,?,?,?,?,?,?,?,?)",
           id, String(b.bot_id || ""), String(b.kind || "document").slice(0, 16),
           String(b.file_name || "file").slice(0, 180), String(b.mime || "application/octet-stream").slice(0, 120),
-          Number(b.size || 0) || 0, String(b.url || "").slice(0, 2048), Date.now()
+          Number(b.size || 0) || 0, String(b.url || "").slice(0, 2048), Date.now(),
+          storage, String(b.r2_key || "").slice(0, 512)
         );
         // عدّ الملف مرة عند إنشاء بياناته؛ البايتات من الحجم المعلن للرفع فقط
         this.bumpUsage("files_uploaded");
@@ -3464,18 +3491,34 @@ async function handleBotApi(
         checkKind(ext, mime);
         fileName = safeFileName(uploaded.name || "", spec.kind, ext);
         fileId = randomHex(16);
+        const bytes = new Uint8Array(await uploaded.arrayBuffer());
+        // v3.28: الملفات الجديدة على R2 إن رُبطت الحاوية، خروجًا من
+        // SQLite وصفوفه؛ أي فشل R2 يرجع لقطع SQLite فلا يضيع الملف.
+        let storedOnR2 = false;
+        const r2Key = `files/${fileId}/${fileName}`;
+        if (env.FILES_R2) {
+          try {
+            await env.FILES_R2.put(r2Key, bytes, {
+              httpMetadata: { contentType: mime },
+            });
+            storedOnR2 = true;
+          } catch { storedOnR2 = false; }
+        }
         const created = await registryCall(env, "/internal/files", postJson({
           id: fileId, bot_id: bot.id, kind: spec.kind, file_name: fileName, mime, size, url: "",
+          storage: storedOnR2 ? "r2" : "sqlite",
+          r2_key: storedOnR2 ? r2Key : "",
         }));
         if (!created.data.ok) return botErr("تعذر حفظ الملف في المحرك", 500, rateHeaders);
-        const bytes = new Uint8Array(await uploaded.arrayBuffer());
-        const CHUNK = 262144;
-        for (let i = 0, idx = 0; i < bytes.length; i += CHUNK, idx++) {
-          const res = await registryStub(env).fetch(
-            `https://registry/internal/files/${fileId}/chunk?idx=${idx}`,
-            { method: "POST", body: bytes.slice(i, i + CHUNK) }
-          );
-          if (!res.ok) return botErr("تعذر حفظ أجزاء الملف في المحرك", 500, rateHeaders);
+        if (!storedOnR2) {
+          const CHUNK = 262144;
+          for (let i = 0, idx = 0; i < bytes.length; i += CHUNK, idx++) {
+            const res = await registryStub(env).fetch(
+              `https://registry/internal/files/${fileId}/chunk?idx=${idx}`,
+              { method: "POST", body: bytes.slice(i, i + CHUNK) }
+            );
+            if (!res.ok) return botErr("تعذر حفظ أجزاء الملف في المحرك", 500, rateHeaders);
+          }
         }
         fileUrl = `${url.origin}/file/${fileId}/${encodeURIComponent(fileName)}`;
       } else if (typeof rawValue === "string" && /^https:\/\//i.test(rawValue.trim())) {
@@ -4196,12 +4239,65 @@ export default {
           rows_read_guard: "indexes+cache+bounded-limits",
           diagnostics: "/api/diagnostics", mcp_wizard: true,
           worker_keys: true,
+          support_engine: "turso-mirror+r2-files+fallback-read",
+          r2_bound: Boolean(env.FILES_R2),
+          r2_bucket: "abd-bot-files",
         });
       }
       if (path === "/" && req.method === "GET") {
         return Response.redirect(`${url.origin}/connect`, 302);
       }
       const fileMatch = path.match(/^\/file\/([0-9a-f]{32})(?:\/.*)?$/);
+      if (fileMatch && (req.method === "GET" || req.method === "HEAD") && env.FILES_R2) {
+        // v3.28: ملف R2 يُبث مباشرة بRange دون لمس قطع SQLite.
+        // البيانات الوصفية صف واحد بمفتاح أساسي، والقديم يكمل أسفل.
+        try {
+          const meta = await registryCall(env, `/internal/files/${fileMatch[1]}`);
+          const f = meta.data?.file;
+          if (f && String(f.storage || "") === "r2" && String(f.r2_key || "")) {
+            const range = req.headers.get("Range") || "";
+            const rm = range.match(/^bytes=(\d*)-(\d*)$/);
+            const size = Number(f.size || 0);
+            let obj: R2ObjectBody | null;
+            let status = 200;
+            const headers = new Headers({
+              "Content-Type": String(f.mime || "application/octet-stream"),
+              "Content-Disposition":
+                `${String(f.kind || "document") === "document" ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(String(f.file_name || "file"))}`,
+              "X-Content-Type-Options": "nosniff",
+              "Cache-Control": "private, max-age=86400",
+              "Accept-Ranges": "bytes",
+            });
+            if (rm && size > 0) {
+              let start = rm[1] ? Number(rm[1]) : 0;
+              let end = rm[2] ? Number(rm[2]) : size - 1;
+              if (!rm[1] && rm[2]) {
+                start = Math.max(0, size - Number(rm[2])); end = size - 1;
+              }
+              if (start > end || start >= size) {
+                headers.set("Content-Range", `bytes */${size}`);
+                return new Response(null, { status: 416, headers });
+              }
+              end = Math.min(end, size - 1);
+              obj = await env.FILES_R2.get(String(f.r2_key), {
+                range: { offset: start, length: end - start + 1 },
+              });
+              status = 206;
+              headers.set("Content-Range", `bytes ${start}-${end}/${size}`);
+              headers.set("Content-Length", String(end - start + 1));
+            } else {
+              obj = await env.FILES_R2.get(String(f.r2_key));
+              if (size > 0) headers.set("Content-Length", String(size));
+            }
+            if (!obj) return err("الملف غير موجود في R2", 404);
+            return new Response(req.method === "HEAD" ? null : obj.body,
+              { status, headers });
+          }
+        } catch (e: any) {
+          if (isQuotaError(e)) return quotaResponse();
+          // أي تعذر آخر يكمل لمسار SQLite القديم أسفل
+        }
+      }
       if (fileMatch && (req.method === "GET" || req.method === "HEAD")) {
         const res = await registryStub(env).fetch(
           `https://registry/internal/files/${fileMatch[1]}/content` +
