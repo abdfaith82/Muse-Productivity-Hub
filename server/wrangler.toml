@@ -18,8 +18,9 @@ tag = "v1"
 new_sqlite_classes = ["ChatRoom", "Registry"]
 
 # v3.28: ملفات R2 — أنشئ حاوية abd-bot-files في لوحة Cloudflare أولًا.
-# إن لم توجد الحاوية يفشل نشر Workers Builds وتبقى النسخة السابقة عاملة،
-# وعندها يُعلَّق هذا الربط حتى إنشائها. الملفات القديمة في SQLite تعمل.
-[[r2_buckets]]
-binding = "FILES_R2"
-bucket_name = "abd-bot-files"
+# تأكدنا في v3.28 أن النشر يفشل إن لم توجد الحاوية (بقي /health على
+# الإصدار السابق)، فالربط معلّق حتى إنشاء abd-bot-files في اللوحة،
+# ثم تُزال # من الأسطر الثلاثة ويُدفع. الملفات تبقى في SQLite حتى ذلك.
+# [[r2_buckets]]
+# binding = "FILES_R2"
+# bucket_name = "abd-bot-files"
