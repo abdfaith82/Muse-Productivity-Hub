@@ -558,7 +558,7 @@ internal fun SupportEngineScreen(
                 onClick = {
                     run("فحص R2") {
                         val bound = SupportEngine.r2Bound(ctx, Store.load(ctx))
-                        withContext(Dispatchers.Main) { r2 = bound }
+                        r2 = bound
                         when (bound) {
                             true -> "R2 مربوطة في المحرك ✅"
                             false -> "R2 غير مربوطة بعد: أنشئ حاوية abd-bot-files ثم أعد الفحص"
