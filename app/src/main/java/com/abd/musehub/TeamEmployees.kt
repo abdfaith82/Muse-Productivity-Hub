@@ -21,6 +21,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -58,6 +59,8 @@ internal data class Employee(
     val skills: String = "",
     val linkKind: String = "none", // api / manual / none
     val botId: String = "",
+    val botLabel: String = "", // v3.31: اسم البوت الظاهر (@username) — وحده يدخل التصدير
+    val botType: String = "", // v3.31: محلي API / مستضاف
     val accountId: String = "",
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
@@ -138,12 +141,15 @@ internal object TeamStore {
     }
 }
 
-internal fun employeeToJson(e: Employee): JSONObject = JSONObject().apply {
+internal fun employeeToJson(e: Employee, forExport: Boolean = false): JSONObject = JSONObject().apply {
     put("id", e.id); put("handle", e.handle); put("name", e.name)
     put("role", e.role); put("department", e.department)
     put("identity", e.identity); put("tone", e.tone)
     put("memory", e.memory); put("skills", e.skills)
-    put("linkKind", e.linkKind); put("botId", e.botId); put("accountId", e.accountId)
+    put("linkKind", e.linkKind)
+    // v3.31: التصدير يحمل اسم البوت ونوعه فقط — لا معرفات داخلية ولا أسرار
+    if (!forExport) { put("botId", e.botId); put("accountId", e.accountId) }
+    put("botLabel", e.botLabel); put("botType", e.botType)
     put("createdAt", e.createdAt); put("updatedAt", e.updatedAt)
 }
 
@@ -155,6 +161,7 @@ internal fun employeeFromJson(o: JSONObject): Employee = Employee(
     memory = o.optString("memory"), skills = o.optString("skills"),
     linkKind = o.optString("linkKind", "none"),
     botId = o.optString("botId"), accountId = o.optString("accountId"),
+    botLabel = o.optString("botLabel"), botType = o.optString("botType"),
     createdAt = o.optLong("createdAt", System.currentTimeMillis()),
     updatedAt = o.optLong("updatedAt", System.currentTimeMillis())
 )
@@ -178,10 +185,10 @@ internal fun teamTaskFromJson(o: JSONObject): TeamTask = TeamTask(
     startedAt = o.optLong("startedAt"), doneAt = o.optLong("doneAt")
 )
 
-internal fun teamToJson(d: TeamData, includeSnapshots: Boolean): JSONObject = JSONObject().apply {
+internal fun teamToJson(d: TeamData, includeSnapshots: Boolean, forExport: Boolean = false): JSONObject = JSONObject().apply {
     put("kind", "abd-team-employees-v1")
     put("note", "هوية وذاكرة ومهارات ومهام ونتائج فقط — بلا مفاتيح ولا جلسات ولا أسرار")
-    put("employees", JSONArray().apply { d.employees.forEach { put(employeeToJson(it)) } })
+    put("employees", JSONArray().apply { d.employees.forEach { put(employeeToJson(it, forExport)) } })
     put("tasks", JSONArray().apply { d.tasks.forEach { put(teamTaskToJson(it)) } })
     put("customTemplates", JSONArray().apply {
         d.customTemplates.forEach { put(JSONObject().apply { put("name", it.name); put("brief", it.brief) }) }
@@ -304,13 +311,50 @@ internal fun extractUrlsMeta(text: String): String =
     Regex("https?://\\S+").findAll(text).map { it.value.trimEnd('.', ',', ')') }
         .distinct().take(20).joinToString("\n")
 
+/** v3.31: شارة حالة الربط الظاهرة دائمًا على بطاقة الموظف. */
+internal fun employeeLinkBadge(e: Employee, data: AppData): String = when (e.linkKind) {
+    "api" -> {
+        val bot = data.bots.firstOrNull { it.id == e.botId && it.kind == "api" }
+        if (bot != null) "🔗 مربوط بـ: @${bot.username}" +
+            (if (e.botType.isNotBlank()) " (${e.botType})" else "")
+        else "⚠️ غير مربوط — البوت السابق غير موجود، اضغط «🔗 ربط بالبوت»"
+    }
+    "manual" -> "✋ يدوي — حساب Muse: " +
+        (data.accounts.firstOrNull { it.id == e.accountId }?.name ?: "غير محدد")
+    else -> "⚠️ غير مربوط"
+}
+
+/** v3.31: إعادة مطابقة الربط بالاسم بعد استيراد/استعادة — بلا أسرار أبدًا. */
+internal fun rematchEmployeeLink(e: Employee, data: AppData): Employee {
+    if (e.linkKind == "api") {
+        val byId = data.bots.firstOrNull { it.id == e.botId && it.kind == "api" }
+        if (byId != null) return e.copy(botLabel = "@" + byId.username,
+            botType = e.botType.ifBlank { "محلي API" })
+        val label = e.botLabel.removePrefix("@").lowercase()
+        val byName = data.bots.firstOrNull {
+            it.kind == "api" && it.username.lowercase() == label
+        } ?: data.hostedLinks.firstOrNull { it.username.lowercase() == label }
+            ?.let { link -> data.bots.firstOrNull { it.id == link.localBotId && it.kind == "api" } }
+        return if (byName != null) e.copy(botId = byName.id,
+            botLabel = e.botLabel.ifBlank { "@" + byName.username },
+            botType = e.botType.ifBlank { "محلي API" })
+        else e.copy(linkKind = "none", botId = "")
+    }
+    if (e.linkKind == "manual" && data.accounts.none { it.id == e.accountId }) {
+        return e.copy(linkKind = "none", accountId = "")
+    }
+    return e
+}
+
 // ---------- شاشة فريق الموظفين ----------
 
 @Composable
 internal fun TeamEmployeesScreen(
     data: AppData,
     openAccount: (Account) -> Unit,
-    showNotice: (String) -> Unit
+    showNotice: (String) -> Unit,
+    goCreateBot: () -> Unit = {},
+    goBotSettings: () -> Unit = {}
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -330,6 +374,8 @@ internal fun TeamEmployeesScreen(
     var libStatus by remember { mutableStateOf("الكل") }
     var libEmp by remember { mutableStateOf("الكل") }
     var importText by remember { mutableStateOf("") }
+    var linkEmpId by remember { mutableStateOf("") }
+    var taskPresetEmpId by remember { mutableStateOf("") }
 
     fun saveTeam(next: TeamData) {
         teamState.value = next
@@ -340,6 +386,32 @@ internal fun TeamEmployeesScreen(
         saveTeam(teamState.value.copy(
             tasks = teamState.value.tasks.map { if (it.id == id) change(it) else it }
         ))
+    }
+
+    /** v3.31: حفظ ربط موظف ببوت/حساب/فك ربط + تحديث مهامه المنتظرة بصدق. */
+    fun applyEmployeeLink(updated: Employee, unlinkOtherIds: List<String> = emptyList()) {
+        val cur = teamState.value
+        val emps = cur.employees.map { e ->
+            when {
+                e.id == updated.id -> updated.copy(updatedAt = System.currentTimeMillis())
+                e.id in unlinkOtherIds -> e.copy(linkKind = "none", botId = "",
+                    botLabel = "", botType = "", updatedAt = System.currentTimeMillis())
+                else -> e
+            }
+        }
+        val tasks = cur.tasks.map { t ->
+            when {
+                t.employeeId == updated.id && updated.linkKind == "api" && t.status == "manual" ->
+                    t.copy(status = "queued", error = "")
+                t.employeeId == updated.id && updated.linkKind != "api" && t.status == "queued" ->
+                    t.copy(status = "manual")
+                t.employeeId in unlinkOtherIds && t.status == "queued" ->
+                    t.copy(status = "manual")
+                else -> t
+            }
+        }
+        saveTeam(cur.copy(employees = emps, tasks = tasks))
+        // تشغيل الطابور يطلبه المستدعي بعد الحفظ (ترتيب الدوال المحلية)
     }
 
     fun newTask(title: String, brief: String, empId: String, priority: String, depId: String): TeamTask {
@@ -465,7 +537,7 @@ internal fun TeamEmployeesScreen(
                     Text("📖 دليل سريع — اقرأه مرة واحدة", fontWeight = FontWeight.Bold)
                     Text(
                         "1) الموظف ملف ثابت: اسم ودور وهوية وذاكرة ومهارات، يبقى حتى لو غيّرت ربطه.\n" +
-                            "2) اربطه ببوت API فيعمل تلقائيًا بمفتاحك، أو بحساب Muse فيبقى يدويًا: نجهّز لك الأمر، تنسخه وترسله بنفسك، ثم تلصق النتيجة هنا.\n" +
+                            "2) الربط بالبوت: اللوحة ← 👥 فريق الموظفين والمهام ← بطاقة الموظف ← 🔗 ربط بالبوت ← اختر البوت ← اختبار الربط. بوت API يعمل تلقائيًا بمفتاحك، وحساب Muse يدوي: نجهّز الأمر، تنسخه وترسله بنفسك، ثم تلصق النتيجة هنا.\n" +
                             "3) كل مهمة لها كود T-0001 وحالة ونتيجة في مكتبة النتائج.\n" +
                             "حدود صادقة: لا استعمال Muse إضافي، لا أتمتة لحسابات الويب، ولا حاجة لكمبيوتر — كل شيء من هاتفك. " +
                             "التنفيذ التلقائي يستهلك من حدّ مفتاح API نفسه.",
@@ -492,24 +564,24 @@ internal fun TeamEmployeesScreen(
                 Text("🏢 $dept", fontWeight = FontWeight.Bold, fontSize = 16.sp,
                     modifier = Modifier.padding(vertical = 6.dp))
                 emps.forEach { e ->
-                    val linkLabel = when (e.linkKind) {
-                        "api" -> "🤖 بوت API: " + (data.bots.firstOrNull { it.id == e.botId }?.let { "@" + it.username } ?: "غير موجود — أعد الربط")
-                        "manual" -> "✋ يدوي: " + (data.accounts.firstOrNull { it.id == e.accountId }?.name ?: "حساب غير محدد")
-                        else -> "⚠️ بلا ربط بعد — عدّله واربطه"
-                    }
+                    val linkLabel = employeeLinkBadge(e, data)
                     Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                         Column(modifier = Modifier.padding(12.dp)) {
                             Text("${e.name}  ${e.handle}", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                             Text("${e.role} • $linkLabel", fontSize = 13.sp)
                             if (e.skills.isNotBlank()) Text("المهارات: ${e.skills}", fontSize = 13.sp)
                             if (e.identity.isNotBlank()) Text(e.identity.take(160), fontSize = 13.sp)
+                            Button(
+                                onClick = { linkEmpId = e.id },
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                            ) { Text("🔗 ربط بالبوت") }
                             SmallButtons(
-                                "✏️ تعديل وربط" to { editEmp = e; showEmpForm = true },
-                                "➕ مهمة له" to { showTaskForm = true },
+                                "✏️ تعديل" to { editEmp = e; showEmpForm = true },
+                                "➕ مهمة له" to { taskPresetEmpId = e.id; showTaskForm = true },
                                 "📤 تصدير ملفه" to {
                                     shareText(ctx, "موظف ${e.handle}",
                                         JSONObject().apply {
-                                            put("kind", "abd-employee-v1"); put("employee", employeeToJson(e))
+                                            put("kind", "abd-employee-v1"); put("employee", employeeToJson(e, forExport = true))
                                         }.toString(2))
                                 },
                                 "🗑 حذف" to {
@@ -547,7 +619,7 @@ internal fun TeamEmployeesScreen(
                         Text("${t.code} • ${t.title}", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                         Text(
                             "${teamStatusAr(t.status)} • أولوية ${t.priority} • " +
-                                (emp?.let { "${it.name} ${it.handle}" } ?: "بلا موظف") +
+                                (emp?.let { "${it.name} ${it.handle} ← ${employeeLinkBadge(it, data)}" } ?: "بلا موظف") +
                                 " • ${fmtDate(t.createdAt)}",
                             fontSize = 13.sp
                         )
@@ -608,7 +680,7 @@ internal fun TeamEmployeesScreen(
         if (tab == "قوالب ونسخ") {
             item {
                 SectionTitle("فرق جاهزة بضغطة واحدة")
-                Text("تنشئ الموظفين بلا ربط وبلا أسرار؛ بعدها عدّل كل موظف واربطه ببوت API أو حساب يدوي. الموجود بنفس الاسم يُتخطى.",
+                Text("تنشئ الموظفين بلا ربط وبلا أسرار؛ بعدها اربط كل موظف من زر «🔗 ربط بالبوت» على بطاقته. الموجود بنفس الاسم يُتخطى.",
                     fontSize = 13.sp)
                 listOf("Arab AI Lab", "تسويق", "بحث", "هندسة").forEach { teamName ->
                     Button(
@@ -620,7 +692,7 @@ internal fun TeamEmployeesScreen(
                             } else {
                                 saveTeam(team.copy(employees = team.employees + fresh))
                                 tab = "الفريق"
-                                showNotice("أُنشئ ${fresh.size} موظفين في قسم $teamName — اربط كل واحد الآن من «تعديل وربط»")
+                                showNotice("أُنشئ ${fresh.size} موظفين في قسم $teamName — اربط كل واحد الآن من زر «🔗 ربط بالبوت» على بطاقته")
                             }
                         },
                         modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp).heightIn(min = 48.dp)
@@ -652,10 +724,12 @@ internal fun TeamEmployeesScreen(
                             SmallButtons(
                                 "↩ استعادة" to {
                                     try {
-                                        val restored = teamFromJson(JSONObject(s.payload))
+                                        val restoredRaw = teamFromJson(JSONObject(s.payload))
+                                        val restored = restoredRaw.copy(
+                                            employees = restoredRaw.employees.map { rematchEmployeeLink(it, data) })
                                         saveTeam(restored.copy(snapshots = team.snapshots,
                                             lastBackupAt = team.lastBackupAt))
-                                        showNotice("استُعيدت اللقطة — راجع ربط الموظفين إن تغيرت بوتاتك")
+                                        showNotice("استُعيدت اللقطة — أُعيدت مطابقة الربط بالاسم، ومن لم يوجد بوتُه صار «غير مربوط» مع زر إصلاح «🔗 ربط بالبوت»")
                                     } catch (e: Exception) {
                                         showNotice("تعذرت الاستعادة: لقطة غير صالحة")
                                     }
@@ -673,7 +747,7 @@ internal fun TeamEmployeesScreen(
                 OutlinedButton(
                     onClick = {
                         shareText(ctx, "فريق موظفي عبد",
-                            teamToJson(team, includeSnapshots = false).toString(2))
+                            teamToJson(team, includeSnapshots = false, forExport = true).toString(2))
                     },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                 ) { Text("📤 تصدير الفريق والمهام والنتائج (JSON)") }
@@ -691,14 +765,18 @@ internal fun TeamEmployeesScreen(
                                 } else if (team.employees.any { it.id == e.id }) {
                                     e = e.copy(id = newId())
                                 }
+                                e = rematchEmployeeLink(e, data)
                                 saveTeam(team.copy(employees = team.employees + e))
                                 importText = ""; tab = "الفريق"
-                                showNotice("استُورد الموظف ${e.handle} — اربطه ببوت أو حساب من «تعديل وربط»")
+                                showNotice(
+                                    if (e.linkKind == "api") "استُورد الموظف ${e.handle} وأُعيد ربطه بـ ${e.botLabel} ✅"
+                                    else "استُورد الموظف ${e.handle} — غير مربوط، اربطه من زر «🔗 ربط بالبوت» على بطاقته")
                             } else {
                                 val imported = teamFromJson(o)
                                 val fresh = imported.employees
                                     .filter { f -> team.employees.none { it.handle == f.handle } }
                                     .map { if (team.employees.any { x -> x.id == it.id }) it.copy(id = newId()) else it }
+                                    .map { rematchEmployeeLink(it, data) }
                                 saveTeam(team.copy(employees = team.employees + fresh))
                                 importText = ""; tab = "الفريق"
                                 showNotice("استُورد ${fresh.size} موظفين جدد (المهام لا تُستورد حتى لا تختلط الأكواد)")
@@ -717,6 +795,7 @@ internal fun TeamEmployeesScreen(
         EmployeeFormDialog(
             data = data, initial = editEmp,
             onDismiss = { showEmpForm = false },
+            onLinkRequest = { empId -> showEmpForm = false; linkEmpId = empId },
             onSave = { saved ->
                 val exists = team.employees.any { it.id == saved.id }
                 saveTeam(team.copy(
@@ -731,8 +810,9 @@ internal fun TeamEmployeesScreen(
 
     if (showTaskForm) {
         TaskFormDialog(
-            team = team,
+            team = team, data = data, initialEmpId = taskPresetEmpId,
             onDismiss = { showTaskForm = false },
+            onLinkEmployee = { empId -> showTaskForm = false; linkEmpId = empId },
             onCreate = { title, brief, empId, priority, depId ->
                 val t = newTask(title, brief, empId, priority, depId)
                 saveTeam(team.copy(tasks = team.tasks + t, nextCode = team.nextCode + 1))
@@ -791,6 +871,25 @@ internal fun TeamEmployeesScreen(
                 showNotice("حُذفت المهمة ${detail.code}")
             },
             openAccount = openAccount,
+            showNotice = showNotice,
+            onLinkEmployee = { empId -> detailTaskId = ""; linkEmpId = empId }
+        )
+    }
+
+    val linkEmp = team.employees.firstOrNull { it.id == linkEmpId }
+    if (linkEmp != null) {
+        LinkBotDialog(
+            emp = linkEmp, team = team, data = data,
+            onDismiss = { linkEmpId = "" },
+            onApplyLink = { updated, unlinkOthers ->
+                applyEmployeeLink(updated, unlinkOthers)
+                if (updated.linkKind == "api") runQueue()
+            },
+            onCreateTask = { empId ->
+                linkEmpId = ""; taskPresetEmpId = empId; showTaskForm = true
+            },
+            goCreateBot = { linkEmpId = ""; goCreateBot() },
+            goBotSettings = { linkEmpId = ""; goBotSettings() },
             showNotice = showNotice
         )
     }
@@ -801,7 +900,8 @@ internal fun EmployeeFormDialog(
     data: AppData,
     initial: Employee?,
     onDismiss: () -> Unit,
-    onSave: (Employee) -> Unit
+    onSave: (Employee) -> Unit,
+    onLinkRequest: (String) -> Unit = {}
 ) {
     var name by remember { mutableStateOf(initial?.name ?: "") }
     var handle by remember { mutableStateOf(initial?.handle ?: "@") }
@@ -833,6 +933,17 @@ internal fun EmployeeFormDialog(
                     singleLine = false, minLines = 2)
                 Field("المهارات مفصولة بفواصل — مثال: ريلز, بحث, تحرير", skills, { skills = it })
                 Gap(6)
+                if (initial != null) {
+                    Button(
+                        onClick = { onLinkRequest(initial.id) },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    ) { Text("🔗 ربط بالبوت") }
+                    Text("المعالج يعرض كل بوتاتك المحلية والمستضافة مع اختبار ربط — أو عدّل الربط يدويًا أدناه.",
+                        fontSize = 13.sp)
+                } else {
+                    Text("بعد حفظ الموظف اربطه من زر «🔗 ربط بالبوت» على بطاقته، أو اختر ربطًا أوليًا أدناه.",
+                        fontSize = 13.sp)
+                }
                 Text("الربط — من ينفذ مهامه؟", fontWeight = FontWeight.Bold)
                 ChipRow(listOf("بلا ربط", "بوت API تلقائي", "حساب Muse يدوي"),
                     when (linkKind) { "api" -> "بوت API تلقائي"; "manual" -> "حساب Muse يدوي"; else -> "بلا ربط" }
@@ -887,6 +998,10 @@ internal fun EmployeeFormDialog(
                             memory = memory.trim(), skills = skills.trim(),
                             linkKind = linkKind,
                             botId = if (linkKind == "api") botId else "",
+                            botLabel = if (linkKind == "api")
+                                data.bots.firstOrNull { it.id == botId }?.let { "@" + it.username } ?: ""
+                            else "",
+                            botType = if (linkKind == "api") "محلي API" else "",
                             accountId = if (linkKind == "manual") accountId else "",
                             updatedAt = System.currentTimeMillis()
                         )
@@ -901,12 +1016,17 @@ internal fun EmployeeFormDialog(
 @Composable
 internal fun TaskFormDialog(
     team: TeamData,
+    data: AppData,
+    initialEmpId: String = "",
     onDismiss: () -> Unit,
-    onCreate: (String, String, String, String, String) -> Unit
+    onCreate: (String, String, String, String, String) -> Unit,
+    onLinkEmployee: (String) -> Unit = {}
 ) {
     var title by remember { mutableStateOf("") }
     var brief by remember { mutableStateOf("") }
-    var empId by remember { mutableStateOf(team.employees.firstOrNull()?.id ?: "") }
+    var empId by remember {
+        mutableStateOf(initialEmpId.ifBlank { team.employees.firstOrNull()?.id ?: "" })
+    }
     var priority by remember { mutableStateOf("متوسطة") }
     var depId by remember { mutableStateOf("") }
     var suggestion by remember { mutableStateOf("") }
@@ -951,6 +1071,19 @@ internal fun TaskFormDialog(
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                     ) { Text("💡 اقترح الموظف الأنسب من مهاراته") }
                     if (suggestion.isNotBlank()) Text(suggestion, fontSize = 13.sp)
+                    val selEmp = team.employees.firstOrNull { it.id == empId }
+                    if (selEmp != null) {
+                        Text("${selEmp.name} ${selEmp.handle} ← ${employeeLinkBadge(selEmp, data)}",
+                            fontSize = 13.sp)
+                        if (selEmp.linkKind != "api") {
+                            Text("هذا الموظف غير مربوط ببوت — ستُنشأ المهمة يدوية بانتظارك ولن تعمل تلقائيًا.",
+                                fontSize = 13.sp)
+                            Button(
+                                onClick = { onLinkEmployee(selEmp.id) },
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                            ) { Text("🔗 اربطه ببوت أولاً") }
+                        }
+                    }
                 }
                 Text("الأولوية", fontWeight = FontWeight.Bold)
                 ChipRow(PRIORITIES, priority) { priority = it }
@@ -1027,7 +1160,8 @@ internal fun TaskDetailDialog(
     onDuplicate: () -> Unit,
     onDelete: () -> Unit,
     openAccount: (Account) -> Unit,
-    showNotice: (String) -> Unit
+    showNotice: (String) -> Unit,
+    onLinkEmployee: (String) -> Unit = {}
 ) {
     val ctx = LocalContext.current
     var followUp by remember(task.id) { mutableStateOf("") }
@@ -1046,6 +1180,19 @@ internal fun TaskDetailDialog(
                         if (task.doneAt > 0) " • انتهت ${fmtDate(task.doneAt)}" else "",
                     fontSize = 13.sp
                 )
+                if (emp != null) {
+                    Text("${emp.name} ${emp.handle} ← ${employeeLinkBadge(emp, data)}", fontSize = 13.sp)
+                    if (task.status == "queued" && emp.linkKind == "api") {
+                        Text("سينفّذها البوت المرتبط حاليًا عند وصول دورها في الطابور — إن غيّرت الربط قبل التنفيذ نفّذها البوت الجديد.",
+                            fontSize = 12.sp)
+                    }
+                    if (emp.linkKind != "api" && task.status in listOf("manual", "queued", "failed")) {
+                        Button(
+                            onClick = { onLinkEmployee(emp.id) },
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                        ) { Text("🔗 اربطه ببوت أولاً") }
+                    }
+                }
                 if (task.brief.isNotBlank()) Text(task.brief, fontSize = 14.sp)
                 if (dep != null) {
                     Text("تعتمد على ${dep.code} (${teamStatusAr(dep.status)})", fontSize = 13.sp)
@@ -1152,4 +1299,389 @@ internal fun TaskDetailDialog(
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("إغلاق") } }
     )
+}
+
+// ---------- v3.31: معالج ربط الموظف بالبوت ----------
+// زر «🔗 ربط بالبوت» على كل بطاقة موظف يفتح هذا المعالج: كل البوتات
+// المحلية والمستضافة بحالتها، ربط بضغطة، اختبار ربط، فك ربط، وحماية
+// مشاركة. لا أسرار تُعرض أبدًا: المفتاح «موجود/ناقص» فقط.
+
+internal data class LinkBotChoice(
+    val key: String,
+    val localBotId: String,
+    val label: String,
+    val name: String,
+    val typeLabel: String,
+    val detail: String,
+    val executable: Boolean,
+    val repairNote: String = ""
+)
+
+@Composable
+internal fun LinkBotDialog(
+    emp: Employee,
+    team: TeamData,
+    data: AppData,
+    onDismiss: () -> Unit,
+    onApplyLink: (Employee, List<String>) -> Unit,
+    onCreateTask: (String) -> Unit,
+    goCreateBot: () -> Unit,
+    goBotSettings: () -> Unit,
+    showNotice: (String) -> Unit
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var query by remember(emp.id) { mutableStateOf("") }
+    var hostedBots by remember(emp.id) { mutableStateOf<List<HostedBot>>(emptyList()) }
+    var hostedLoading by remember(emp.id) { mutableStateOf(false) }
+    var hostedError by remember(emp.id) { mutableStateOf("") }
+    var pendingShare by remember(emp.id) { mutableStateOf<LinkBotChoice?>(null) }
+    var confirmUnlink by remember(emp.id) { mutableStateOf(false) }
+    var successLabel by remember(emp.id) { mutableStateOf("") }
+    var testing by remember(emp.id) { mutableStateOf(false) }
+    var testResult by remember(emp.id) { mutableStateOf("") }
+    var testOk by remember(emp.id) { mutableStateOf(false) }
+
+    val hostedUrl = data.settings.hostedUrl.trim()
+    LaunchedEffect(emp.id) {
+        if (hostedUrl.isNotBlank() && SecureStore.hasSecret(ctx, "hosted-admin")) {
+            hostedLoading = true
+            try {
+                val list = withContext(Dispatchers.IO) {
+                    HostedClient.listBots(hostedUrl, SecureStore.secret(ctx, "hosted-admin"))
+                }
+                hostedBots = list
+            } catch (e: Exception) {
+                hostedError = "تعذر جلب البوتات المستضافة الآن — البوتات المحلية والمحفوظة ظاهرة أدناه."
+            } finally {
+                hostedLoading = false
+            }
+        }
+    }
+
+    fun botDetail(bot: BotDef): String {
+        val keyState = if (SecureStore.hasSecret(ctx, "botkey:${bot.id}"))
+            "المفتاح: موجود 🔒" else "المفتاح: ناقص ⚠️"
+        val modelState = if (bot.model.isBlank())
+            "النموذج: فارغ — سيُستخدم افتراضي المزود" else "النموذج: ${bot.model}"
+        val enabledState = if (bot.enabled) "مفعّل" else "معطّل ⚠️"
+        return "${bot.provider} • $modelState • $keyState • $enabledState"
+    }
+
+    val choices = mutableListOf<LinkBotChoice>()
+    data.bots.filter { it.kind == "api" }.forEach { bot ->
+        choices += LinkBotChoice(
+            key = "local:${bot.id}", localBotId = bot.id,
+            label = "@" + bot.username, name = bot.name,
+            typeLabel = "محلي API", detail = botDetail(bot),
+            executable = true
+        )
+    }
+    val seenHosted = mutableSetOf<String>()
+    hostedBots.forEach { hb ->
+        seenHosted += hb.id
+        val bridge = data.hostedLinks.firstOrNull { it.hostedBotId == hb.id }
+        val local = bridge?.let { link ->
+            data.bots.firstOrNull { it.id == link.localBotId && it.kind == "api" }
+        }
+        if (local != null) {
+            choices += LinkBotChoice(
+                key = "hosted:${hb.id}", localBotId = local.id,
+                label = "@" + hb.username, name = hb.name,
+                typeLabel = "مستضاف",
+                detail = "ينفّذ عبر البوت المحلي @${local.username} • " + botDetail(local),
+                executable = true
+            )
+        } else {
+            choices += LinkBotChoice(
+                key = "hosted:${hb.id}", localBotId = "",
+                label = "@" + hb.username, name = hb.name,
+                typeLabel = "مستضاف", detail = "لا جسر بوت API محلي له بعد",
+                executable = false,
+                repairNote = "هذا البوت المستضاف وحده لا ينفّذ مهام الموظف: اربطه أولًا ببوت API محلي من BotFather عبد، ثم عد واربط الموظف به هنا."
+            )
+        }
+    }
+    data.hostedLinks.filter { it.hostedBotId !in seenHosted }.forEach { link ->
+        val local = data.bots.firstOrNull { it.id == link.localBotId && it.kind == "api" }
+        if (local != null) {
+            choices += LinkBotChoice(
+                key = "hostedlink:${link.hostedBotId}", localBotId = local.id,
+                label = "@" + link.username, name = link.username,
+                typeLabel = "مستضاف",
+                detail = "محفوظ محليًا • ينفّذ عبر @${local.username} • " + botDetail(local),
+                executable = true
+            )
+        }
+    }
+    val shown = choices.filter {
+        query.isBlank() || (it.label + it.name + it.typeLabel + it.detail)
+            .contains(query.trim(), ignoreCase = true)
+    }
+
+    fun linkedOthers(choice: LinkBotChoice): List<Employee> =
+        team.employees.filter {
+            it.id != emp.id && it.linkKind == "api" && it.botId == choice.localBotId
+        }
+
+    fun doLink(choice: LinkBotChoice, exclusive: Boolean) {
+        val others = linkedOthers(choice)
+        onApplyLink(
+            emp.copy(
+                linkKind = "api", botId = choice.localBotId,
+                botLabel = choice.label, botType = choice.typeLabel, accountId = ""
+            ),
+            if (exclusive) others.map { it.id } else emptyList()
+        )
+        pendingShare = null
+        successLabel = choice.label
+        testResult = ""
+        showNotice("رُبط الموظف ${emp.handle} بـ ${choice.label} ✅")
+    }
+
+    fun pick(choice: LinkBotChoice) {
+        if (!choice.executable) {
+            showNotice(choice.repairNote)
+            return
+        }
+        if (linkedOthers(choice).isNotEmpty()) pendingShare = choice
+        else doLink(choice, exclusive = false)
+    }
+
+    fun runTest() {
+        val bot = data.bots.firstOrNull {
+            it.id == team.employees.firstOrNull { e -> e.id == emp.id }?.botId && it.kind == "api"
+        } ?: data.bots.firstOrNull { it.id == emp.botId && it.kind == "api" }
+        if (bot == null) {
+            testOk = false
+            testResult = "فشل اختبار الربط: لا بوت مرتبطًا بهذا الموظف بعد — اختر بوتًا من القائمة أولًا."
+            return
+        }
+        testing = true
+        testResult = ""
+        scope.launch {
+            val outcome = try {
+                val reply = withContext(Dispatchers.IO) {
+                    ProviderClient.call(
+                        ctx, bot,
+                        "أنت بوت اختبار. رد بكلمة واحدة: جاهز",
+                        "اختبار ربط الموظف ${emp.handle}"
+                    )
+                }
+                true to "نجح اختبار الربط ✅ البوت @${bot.username} رد: " +
+                    reply.text.take(120) + " (${reply.latencyMs}ms)"
+            } catch (e: Exception) {
+                false to "فشل اختبار الربط ❌ ${e.message ?: "سبب غير معروف"}"
+            }
+            testOk = outcome.first
+            testResult = outcome.second
+            testing = false
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("🔗 ربط بالبوت — ${emp.name} ${emp.handle}") },
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                Text(employeeLinkBadge(emp, data), fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text(
+                    "اختر بوتًا فيُحفظ الربط فورًا. التنفيذ التلقائي لبوتات API بمفتاحك فقط؛ " +
+                        "المفتاح لا يظهر ولا يُنسخ هنا — حالته «موجود/ناقص» فقط.",
+                    fontSize = 13.sp
+                )
+                if (successLabel.isNotBlank()) {
+                    Gap(6)
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text("✅ رُبط الموظف ${emp.name} ${emp.handle} بـ $successLabel",
+                                fontWeight = FontWeight.Bold)
+                            Text("اختبار الربط يرسل رسالة قصيرة واحدة ويستهلك مقدارًا صغيرًا من حدّ مفتاح البوت.",
+                                fontSize = 12.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = { runTest() }, enabled = !testing,
+                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                                ) { Text(if (testing) "جارٍ الاختبار…" else "🧪 اختبار الربط") }
+                                OutlinedButton(
+                                    onClick = { onCreateTask(emp.id) },
+                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                                ) { Text("➕ إنشاء مهمة الآن") }
+                            }
+                        }
+                    }
+                }
+                if (testResult.isNotBlank()) {
+                    Gap(6)
+                    Text(testResult, fontSize = 13.sp,
+                        color = if (testOk) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.error)
+                    if (!testOk) {
+                        OutlinedButton(
+                            onClick = goBotSettings,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                        ) { Text("🔧 إصلاح — فتح إعدادات البوت") }
+                    }
+                }
+                Gap(8)
+                if (choices.isEmpty() && !hostedLoading) {
+                    Text("لا بوتات بعد لربطها.", fontWeight = FontWeight.Bold)
+                    Text(
+                        "أنشئ بوت API جديدًا من BotFather عبد وأدخل مفتاحه ونموذجه هناك، " +
+                            "ثم عد إلى: اللوحة ← 👥 فريق الموظفين والمهام ← بطاقة ${emp.handle} ← 🔗 ربط بالبوت.",
+                        fontSize = 13.sp
+                    )
+                    Button(
+                        onClick = goCreateBot,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    ) { Text("➕ إنشاء بوت جديد") }
+                } else {
+                    Field("ابحث باسم البوت أو نوعه", query, { query = it })
+                    if (hostedLoading) Text("جارٍ جلب البوتات المستضافة…", fontSize = 13.sp)
+                    if (hostedError.isNotBlank()) Text(hostedError, fontSize = 13.sp)
+                    shown.forEach { choice ->
+                        val others = linkedOthers(choice)
+                        val isCurrent = emp.linkKind == "api" && emp.botId == choice.localBotId &&
+                            emp.botLabel == choice.label
+                        Card(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                                .clickable { pick(choice) }
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text(
+                                    "${choice.name} ${choice.label} • ${choice.typeLabel}" +
+                                        if (isCurrent) " • مربوط حاليًا ✅" else "",
+                                    fontWeight = FontWeight.Bold, fontSize = 15.sp
+                                )
+                                Text(choice.detail, fontSize = 13.sp)
+                                Text(
+                                    "موظفون مربوطون به: " +
+                                        (team.employees.count {
+                                            it.linkKind == "api" && it.botId == choice.localBotId
+                                        }) +
+                                        if (others.isNotEmpty())
+                                            " (${others.joinToString("، ") { it.handle }})" else "",
+                                    fontSize = 12.sp
+                                )
+                                if (!choice.executable) {
+                                    Text(choice.repairNote, fontSize = 13.sp)
+                                    OutlinedButton(
+                                        onClick = goCreateBot,
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                    ) { Text("🔧 إصلاح — فتح BotFather عبد") }
+                                } else {
+                                    Button(
+                                        onClick = { pick(choice) },
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                    ) {
+                                        Text(if (isCurrent) "🔗 مربوط بهذا البوت" else "🔗 اربط ${emp.handle} بـ ${choice.label}")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (shown.isEmpty()) {
+                        Text("لا بوت يطابق البحث — امسح البحث لعرض الكل.", fontSize = 13.sp)
+                    }
+                }
+                Gap(10)
+                Text("✋ حساب Muse يدوي", fontWeight = FontWeight.Bold)
+                Text(
+                    "نص جاهز تنسخه وترسله بنفسك وتلصق النتيجة — لا إرسال تلقائي أبدًا.",
+                    fontSize = 13.sp
+                )
+                if (data.accounts.isEmpty()) {
+                    Text("لا حسابات Muse مضافة بعد — أضف حسابًا من تبويب الحسابات أولًا.",
+                        fontSize = 13.sp)
+                } else {
+                    ChipRow(
+                        data.accounts.map { it.name },
+                        data.accounts.firstOrNull { it.id == emp.accountId }?.name ?: ""
+                    ) { picked ->
+                        val acc = data.accounts.firstOrNull { it.name == picked }
+                        if (acc != null) {
+                            onApplyLink(
+                                emp.copy(linkKind = "manual", accountId = acc.id,
+                                    botId = "", botLabel = "", botType = ""),
+                                emptyList()
+                            )
+                            successLabel = ""
+                            showNotice("رُبط ${emp.handle} يدويًا بحساب ${acc.name} — مهامه يدوية بانتظارك")
+                        }
+                    }
+                }
+                if (emp.linkKind != "none") {
+                    Gap(10)
+                    OutlinedButton(
+                        onClick = { confirmUnlink = true },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    ) { Text("🔓 فك الربط") }
+                    Text("لتغيير البوت اختر بوتًا آخر من القائمة أعلاه فيُستبدل الربط فورًا.",
+                        fontSize = 12.sp)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("إغلاق") }
+        },
+    )
+
+    val share = pendingShare
+    if (share != null) {
+        val others = linkedOthers(share)
+        AlertDialog(
+            onDismissRequest = { pendingShare = null },
+            title = { Text("⚠️ البوت ${share.label} مربوط أصلًا") },
+            text = {
+                Text(
+                    "هذا البوت مربوط بالموظفين: ${others.joinToString("، ") { "${it.name} ${it.handle}" }}.\n" +
+                        "إن شاركته، نفس حدّ المفتاح والطابور بينقسموا بين الموظفين وتعمل مهامهم واحدة تلو الأخرى.\n" +
+                        "«ربط حصري» يفك ربطهم ويبقي ${emp.handle} وحده — ومهامهم المنتظرة تصير يدوية."
+                )
+            },
+            confirmButton = {
+                Column {
+                    Button(
+                        onClick = { doLink(share, exclusive = false) },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    ) { Text("مشاركة الربط") }
+                    OutlinedButton(
+                        onClick = { doLink(share, exclusive = true) },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    ) { Text("ربط حصري — فك ربط الآخرين") }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingShare = null }) { Text("إلغاء") }
+            }
+        )
+    }
+
+    if (confirmUnlink) {
+        AlertDialog(
+            onDismissRequest = { confirmUnlink = false },
+            title = { Text("🔓 فك ربط ${emp.handle}؟") },
+            text = {
+                Text(
+                    "سيصير الموظف «غير مربوط» ومهامه المنتظرة يدوية بانتظارك. " +
+                        "هويته وذاكرته ومهاراته ونتائجه السابقة تبقى كما هي."
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    onApplyLink(
+                        emp.copy(linkKind = "none", botId = "", botLabel = "",
+                            botType = "", accountId = ""),
+                        emptyList()
+                    )
+                    confirmUnlink = false
+                    successLabel = ""
+                    showNotice("فُك ربط ${emp.handle} — صار غير مربوط")
+                }) { Text("فك الربط") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmUnlink = false }) { Text("إلغاء") }
+            }
+        )
+    }
 }

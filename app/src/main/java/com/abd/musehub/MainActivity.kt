@@ -469,7 +469,9 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                 Screen.TEAM -> TeamEmployeesScreen(
                                     data = data,
                                     openAccount = { openAccount(it) },
-                                    showNotice = { notice = it }
+                                    showNotice = { notice = it },
+                                    goCreateBot = { navigate(Screen.BOTFATHER) },
+                                    goBotSettings = { navigate(Screen.BOTS) }
                                 )
                                 Screen.BOTFATHER -> AbdBotFatherScreen(
                                     data = data,

@@ -11,8 +11,8 @@ android {
         applicationId = "com.abd.musehub"
         minSdk = 26
         targetSdk = 34
-        versionCode = 33
-        versionName = "3.30"
+        versionCode = 34
+        versionName = "3.31"
     }
 
     signingConfigs {
