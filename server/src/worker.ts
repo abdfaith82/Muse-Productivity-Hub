@@ -4229,6 +4229,99 @@ async function handleAdminApi(req: Request, env: Env, url: URL): Promise<Respons
   return err("مسار API غير معروف", 404);
 }
 
+
+// جسر مجلس الوكلاء (2026-12-22): POST /majlis/webhook — رابط webhook جاهز لعبد
+// على محركه نفسه. حقل «توكن الـwebhook» في تطبيق المجلس = مفتاح OpenRouter تبع
+// عبد: يصل Bearer، يُمرَّر لـOpenRouter على نموذج مجاني فقط، ويُرجع {reply}.
+// المفتاح لا يُخزَّن ولا يُسجَّل ولا يظهر في أي رد أو خطأ. بلا مفتاح ← 401.
+const MAJLIS_MAX_PROMPT_CHARS = 24000;
+const MAJLIS_RATE = new Map<string, number[]>();
+async function handleMajlisWebhook(req: Request): Promise<Response> {
+  if (req.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: BOT_CORS_HEADERS });
+  }
+  if (req.method === "GET") {
+    return json({
+      ok: true, service: "majlis-webhook", version: VERSION,
+      usage: "POST {prompt} مع Authorization: Bearer <مفتاح OpenRouter> ← {reply}",
+      model_default: "openrouter/free", free_models_only: true, key_stored: false,
+    }, 200, BOT_CORS_HEADERS);
+  }
+  if (req.method !== "POST") {
+    return botErr("استعمل POST مع {prompt} ومفتاح OpenRouter في ترويسة Authorization", 405);
+  }
+  const key = bearerToken(req).trim();
+  if (!key) {
+    return botErr("حط مفتاح OpenRouter تبعك في حقل «توكن الـwebhook» بالمجلس — بيمرّ عبر محركك ولا يُخزَّن", 401);
+  }
+  // حد معدل خفيف بالذاكرة (أفضل جهد لكل isolate): 20 طلب/دقيقة لكل مفتاح.
+  const keyHash = (await sha256Hex(key)).slice(0, 16);
+  const now = Date.now();
+  const hits = (MAJLIS_RATE.get(keyHash) || []).filter((t) => now - t < 60000);
+  if (hits.length >= 20) {
+    return botErr("طلبات كتيرة بسرعة — انتظر دقيقة وجرّب من جديد", 429);
+  }
+  hits.push(now); MAJLIS_RATE.set(keyHash, hits);
+  let body: any;
+  try {
+    const text = await req.text();
+    if (text.length > 131072) return botErr("الطلب كبير كتير — قصّر الرسالة أو قاعدة المعرفة", 413);
+    body = JSON.parse(text || "{}");
+  } catch {
+    return botErr("جسم الطلب مش JSON صالح", 400);
+  }
+  const prompt = String(body?.prompt || "").trim();
+  if (!prompt) return botErr("ما وصلت مهمة — حقل prompt فاضي", 400);
+  if (prompt.length > MAJLIS_MAX_PROMPT_CHARS) {
+    return botErr("المهمة طويلة كتير على الجسر — قصّر السياق أو قاعدة المعرفة وجرّب من جديد", 413);
+  }
+  const model = String(body?.model || "openrouter/free").trim() || "openrouter/free";
+  if (model !== "openrouter/free" && !/^[\w.\-]+\/[\w.\-]+:free$/.test(model)) {
+    return botErr("الجسر بيشتغل على النماذج المجانية فقط (openrouter/free أو نموذج بينتهي بـ :free) حتى ما ينصرف من رصيدك", 400);
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 60000);
+  try {
+    const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${key}`,
+        "HTTP-Referer": "https://abd-bot-engine.abdfaith84.workers.dev",
+        "X-Title": "Majlis Alwukalaa",
+      },
+      body: JSON.stringify({
+        model,
+        messages: [{ role: "user", content: prompt }],
+        max_tokens: 1200,
+      }),
+    });
+    const data: any = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) {
+        return botErr("OpenRouter رفض المفتاح — تأكد إنو مفتاح OpenRouter صحيح ومنسوخ كامل بلا فراغات", 401);
+      }
+      if (res.status === 429) {
+        return botErr("وصلت لحد النماذج المجانية عند OpenRouter مؤقتاً — انتظر شوي وجرّب من جديد", 429);
+      }
+      return botErr(`OpenRouter رد بخطأ (${res.status}) — جرّب بعد شوي`, 502);
+    }
+    const content = data?.choices?.[0]?.message?.content;
+    const reply = (typeof content === "string" ? content
+      : Array.isArray(content) ? content.map((c: any) => String(c?.text || "")).join("") : "").trim();
+    if (!reply) return botErr("النموذج المجاني رجّع رد فاضي — جرّب من جديد أو قصّر المهمة", 502);
+    return json({ ok: true, reply, model: String(data?.model || model) }, 200, BOT_CORS_HEADERS);
+  } catch (e: any) {
+    if (e?.name === "AbortError") {
+      return botErr("النموذج المجاني تأخر كتير وما رد خلال دقيقة — جرّب من جديد", 504);
+    }
+    return botErr("تعذر الوصول لـOpenRouter من محركك — جرّب بعد شوي", 502);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
@@ -4244,6 +4337,7 @@ export default {
           rows_read_guard: "indexes+cache+bounded-limits",
           diagnostics: "/api/diagnostics", mcp_wizard: true,
           worker_keys: true,
+          majlis_webhook: true, majlis_webhook_path: "/majlis/webhook",
           support_engine: "turso-mirror+r2-files+fallback-read",
           r2_bound: Boolean(env.FILES_R2),
           r2_bucket: "abd-bot-files",
@@ -4381,6 +4475,9 @@ export default {
           })
         );
         return json(data, status);
+      }
+      if (path === "/majlis/webhook") {
+        return await handleMajlisWebhook(req);
       }
       if (path.startsWith("/api/")) {
         return await handleAdminApi(req, env, url);
