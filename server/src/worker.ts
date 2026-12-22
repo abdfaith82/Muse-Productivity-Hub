@@ -660,6 +660,16 @@ export class Registry {
       tg_bot_ref TEXT, telegram_chat_id TEXT, telegram_title TEXT,
       chat_type TEXT, last_seen INTEGER,
       PRIMARY KEY(tg_bot_ref, telegram_chat_id))`);
+    // مراسلة تيليجرام داخل مجلس الوكلاء (v1.2): التوكن نفسه لا يُخزَّن أبدًا،
+    // فقط بصمته SHA-256 واسم البوت وبصمة سر الـwebhook. التطبيق يرسل التوكن
+    // Bearer مع كل طلب setup/inbox/send/unlink فيُقارن بالبصمة.
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS majlis_tg_bots(
+      token_hash TEXT PRIMARY KEY, ref TEXT UNIQUE, tg_bot_id TEXT,
+      username TEXT, name TEXT, secret_hash TEXT, created INTEGER, updated INTEGER)`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS majlis_tg_messages(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, token_hash TEXT, chat_id TEXT,
+      chat_title TEXT, chat_type TEXT, from_name TEXT, from_username TEXT,
+      text TEXT, tg_message_id TEXT, direction TEXT DEFAULT 'in', created INTEGER)`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS tg_callbacks(
       id TEXT PRIMARY KEY, room_id TEXT, target_bot_id TEXT, data TEXT,
       message_id TEXT, created INTEGER)`);
@@ -723,6 +733,8 @@ export class Registry {
       "CREATE INDEX IF NOT EXISTS idx_mcp_approvals_status ON mcp_approvals(status, created)",
       "CREATE INDEX IF NOT EXISTS idx_mcp_tokens_hash ON mcp_tokens(token_hash)",
       "CREATE INDEX IF NOT EXISTS idx_mcp_tokens_created ON mcp_tokens(created)",
+      "CREATE INDEX IF NOT EXISTS idx_majlis_tg_msg ON majlis_tg_messages(token_hash, id)",
+      "CREATE INDEX IF NOT EXISTS idx_majlis_tg_ref ON majlis_tg_bots(ref)",
     ]) {
       try { this.sql.exec(ddl); } catch { /* فهرس موجود أو جدول قديم: لا نعطل التشغيل */ }
     }
@@ -1662,7 +1674,26 @@ export class Registry {
       if (bot) {
         try {
           const token = await decryptSecret(this.env, bot.token_enc);
-          await telegramApi(token, "deleteWebhook", { drop_pending_updates: false });
+          const majlisRows = this.sql.exec(
+            "SELECT * FROM majlis_tg_bots WHERE token_hash=?", String(bot.token_hash || "")
+          ).toArray() as any[];
+          if (majlisRows.length) {
+            // المجلس ما زال يستعمل نفس البوت: أعد توجيه الـwebhook لمساره
+            // بسر جديد بدل حذفه، فلا تنقطع مراسلة المجلس بفك ربط الجسر.
+            const secret = randomHex(24);
+            this.sql.exec(
+              "UPDATE majlis_tg_bots SET secret_hash=?, updated=? WHERE token_hash=?",
+              await sha256Hex(secret), Date.now(), String(bot.token_hash || "")
+            );
+            await telegramApi(token, "setWebhook", {
+              url: `https://abd-bot-engine.abdfaith84.workers.dev/majlis/telegram/webhook/${majlisRows[0].ref}`,
+              secret_token: secret,
+              allowed_updates: ["message", "callback_query"],
+              drop_pending_updates: false,
+            });
+          } else {
+            await telegramApi(token, "deleteWebhook", { drop_pending_updates: false });
+          }
         } catch { /* فك الربط المحلي يتم حتى لو تعذر إخبار تيليجرام */ }
       }
       this.sql.exec("DELETE FROM tg_bots WHERE id=?", link.tg_bot_ref);
@@ -1715,6 +1746,10 @@ export class Registry {
       return err("سر Webhook تيليجرام غير صحيح", 401);
     }
     const update = body.update || {};
+    // نفس البوت قد يكون مربوطًا بمراسلة مجلس الوكلاء أيضًا: نسخة للمجلس
+    // دون سرقة الـwebhook من الجسر، فتصل الرسالة للمكانين.
+    try { this.majlisTgStoreUpdate(String(bot.token_hash || ""), update, String(bot.tg_bot_id || "")); }
+    catch { /* نسخة المجلس لا تعطل ترحيل الجسر */ }
     try {
       const cq = update.callback_query;
       if (cq) {
@@ -1900,6 +1935,235 @@ export class Registry {
     this.tgTouchLink(link.id);
     this.audit("telegram_tested", link.tg_bot_ref, String(link.telegram_chat_id));
     return json({ ...this.telegramPublic(), tested_id: id });
+  }
+
+  // ---------- مراسلة تيليجرام داخل مجلس الوكلاء (v1.2) ----------
+  // التوكن لا يُخزَّن: بصمة SHA-256 فقط. إن كان نفس البوت مربوطًا بجسر
+  // المنظومة، يبقى الـwebhook على مسار الجسر وتُنسخ الرسائل للمجلس أيضًا
+  // (dual-store في telegramWebhook) فلا يسرق أحدهما الآخر.
+  private majlisTgRowByHash(tokenHash: string): any | null {
+    const rows = this.sql.exec(
+      "SELECT * FROM majlis_tg_bots WHERE token_hash=?", tokenHash
+    ).toArray() as any[];
+    return rows.length ? rows[0] : null;
+  }
+  private majlisTgInsert(tokenHash: string, m: any): number {
+    const res = this.sql.exec(
+      `INSERT INTO majlis_tg_messages(token_hash,chat_id,chat_title,chat_type,
+         from_name,from_username,text,tg_message_id,direction,created)
+       VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+      tokenHash, String(m.chat_id || ""), String(m.chat_title || "").slice(0, 120),
+      String(m.chat_type || ""), String(m.from_name || "").slice(0, 120),
+      String(m.from_username || "").slice(0, 64), String(m.text || "").slice(0, 4096),
+      String(m.tg_message_id || ""), m.direction === "out" ? "out" : "in",
+      Number(m.created || Date.now())
+    ).toArray() as any[];
+    // سقف وتنظيف: آخر 500 رسالة و30 يومًا لكل بوت، بلا مسح كامل متكرر.
+    try {
+      this.sql.exec(
+        `DELETE FROM majlis_tg_messages WHERE token_hash=? AND
+           (created<? OR id NOT IN (SELECT id FROM majlis_tg_messages
+             WHERE token_hash=? ORDER BY id DESC LIMIT 500))`,
+        tokenHash, Date.now() - 30 * 86400000, tokenHash
+      );
+    } catch { /* التنظيف لا يعطل الاستقبال */ }
+    return res.length ? Number(res[0].id) : 0;
+  }
+  private majlisTgStoreUpdate(tokenHash: string, update: any, ownBotId = ""): boolean {
+    if (!tokenHash || !this.majlisTgRowByHash(tokenHash)) return false;
+    const cq = update?.callback_query;
+    const msg = cq?.message || update?.message || update?.edited_message;
+    if (!msg || !msg.chat) return false;
+    const from = cq?.from || msg.from || {};
+    if (from.is_bot && ownBotId && String(from.id) === ownBotId) return false;
+    let text = String(msg.text || msg.caption || "");
+    if (cq) text = `🔘 ضغط زرًا في تيليجرام (callback: ${String(cq.data || "").slice(0, 100)})`;
+    else if (!text) {
+      const kind = msg.photo ? "صورة" : msg.video ? "فيديو" : msg.voice ? "رسالة صوتية"
+        : msg.document ? "ملف" : msg.sticker ? "ملصق" : msg.location ? "موقع"
+        : msg.new_chat_members ? "انضم عضو جديد" : "رسالة";
+      text = `[${kind} من تيليجرام — افتح تيليجرام لعرضها]`;
+    }
+    if (msg.reply_to_message) {
+      const quoted = String(msg.reply_to_message.text || msg.reply_to_message.caption || "").slice(0, 200);
+      if (quoted) text = `↩️ رد على: «${quoted}»\n${text}`;
+    }
+    const fromName = [from.first_name, from.last_name].filter(Boolean).join(" ") ||
+      from.username || msg.sender_chat?.title || "تيليجرام";
+    this.majlisTgInsert(tokenHash, {
+      chat_id: String(msg.chat.id),
+      chat_title: String(msg.chat.title || msg.chat.first_name || msg.chat.username || ""),
+      chat_type: String(msg.chat.type || ""), from_name: fromName,
+      from_username: String(from.username || ""), text,
+      tg_message_id: String(msg.message_id || ""), direction: "in",
+      created: msg.date ? Number(msg.date) * 1000 : Date.now(),
+    });
+    return true;
+  }
+  private async majlisTgAuth(rawToken: unknown): Promise<{ token: string; hash: string; row: any }> {
+    const token = validateTelegramToken(rawToken);
+    const hash = await sha256Hex(token);
+    const row = this.majlisTgRowByHash(hash);
+    if (!row) {
+      throw new HttpError(401, "هالبوت مش مربوط بالمجلس بعد — اضغط «ربط البوت» أولاً، أو التوكن تغيّر");
+    }
+    return { token, hash, row };
+  }
+  private async majlisTelegramSetup(body: any): Promise<Response> {
+    const token = validateTelegramToken(body.token);
+    const origin = String(body.origin || "").replace(/\/$/, "");
+    if (!/^https:\/\//.test(origin)) return err("رابط المحرك https مطلوب لضبط Webhook");
+    const hash = await sha256Hex(token);
+    if (!this.tgRateOk(`majlis-tg-setup:${hash.slice(0, 16)}`, 10)) {
+      return err("محاولات ربط كتيرة بسرعة — انتظر دقيقة وجرّب من جديد", 429);
+    }
+    const me = await telegramApi(token, "getMe");
+    const hubRows = this.sql.exec(
+      "SELECT * FROM tg_bots WHERE token_hash=?", hash
+    ).toArray() as any[];
+    const existing = this.majlisTgRowByHash(hash);
+    const ref = existing ? String(existing.ref) : crypto.randomUUID();
+    const secret = randomHex(24);
+    const secretHash = await sha256Hex(secret);
+    if (existing) {
+      this.sql.exec(
+        `UPDATE majlis_tg_bots SET tg_bot_id=?, username=?, name=?,
+           secret_hash=?, updated=? WHERE token_hash=?`,
+        String(me.id), String(me.username || ""), String(me.first_name || ""),
+        secretHash, Date.now(), hash
+      );
+    } else {
+      this.sql.exec(
+        `INSERT INTO majlis_tg_bots(token_hash,ref,tg_bot_id,username,name,
+           secret_hash,created,updated) VALUES(?,?,?,?,?,?,?,?)`,
+        hash, ref, String(me.id), String(me.username || ""),
+        String(me.first_name || ""), secretHash, Date.now(), Date.now()
+      );
+    }
+    // نفس البوت مربوط بجسر المنظومة؟ يبقى الـwebhook على مسار الجسر بسر
+    // جديد مشترك، والرسائل تُنسخ للمجلس أيضًا. وإلا مسار المجلس الخاص.
+    const shared = hubRows.length > 0;
+    if (shared) {
+      this.sql.exec(
+        "UPDATE tg_bots SET webhook_secret_hash=? WHERE id=?",
+        secretHash, hubRows[0].id
+      );
+    }
+    await telegramApi(token, "setWebhook", {
+      url: shared
+        ? `${origin}/telegram/webhook/${hubRows[0].id}`
+        : `${origin}/majlis/telegram/webhook/${ref}`,
+      secret_token: secret,
+      allowed_updates: ["message", "callback_query"],
+      drop_pending_updates: false,
+    });
+    this.audit("majlis_telegram_linked", ref, `@${me.username || ""}${shared ? " (مشترك مع الجسر)" : ""}`);
+    return json({
+      ok: true, shared_with_hub: shared,
+      bot: { tg_bot_id: String(me.id), username: me.username || "", name: me.first_name || "" },
+      note: shared
+        ? "هالبوت مربوط بجسر المنظومة أصلاً، فالرسائل رح توصل للمكانين معاً بلا ما ينقطع أي واحد."
+        : "انربط البوت بالمجلس. ابعتله رسالة من تيليجرام أو ضيفه لمجموعة، ورح تظهر المحادثة هون.",
+    });
+  }
+  private async majlisTelegramInbox(body: any): Promise<Response> {
+    const { hash, row } = await this.majlisTgAuth(body.token);
+    const since = Math.max(0, Number(body.since || 0) || 0);
+    const limit = Math.min(200, Math.max(1, Number(body.limit || 100) || 100));
+    const messages = (this.sql.exec(
+      `SELECT id,chat_id,chat_title,chat_type,from_name,from_username,text,
+         tg_message_id,direction,created FROM majlis_tg_messages
+       WHERE token_hash=? AND id>? ORDER BY id ASC LIMIT ?`,
+      hash, since, limit
+    ).toArray() as any[]);
+    const chats = (this.sql.exec(
+      `SELECT chat_id, chat_title, chat_type, MAX(created) AS last_at, COUNT(*) AS n
+       FROM majlis_tg_messages WHERE token_hash=?
+       GROUP BY chat_id, chat_title, chat_type ORDER BY last_at DESC LIMIT 50`,
+      hash
+    ).toArray() as any[]);
+    return json({
+      ok: true,
+      bot: { tg_bot_id: row.tg_bot_id, username: row.username, name: row.name },
+      messages, chats,
+      cursor: messages.length ? Number(messages[messages.length - 1].id) : since,
+    });
+  }
+  private async majlisTelegramSend(body: any): Promise<Response> {
+    const { token, hash } = await this.majlisTgAuth(body.token);
+    const chatId = String(body.chat_id || "").trim();
+    const text = String(body.text || "").trim();
+    if (!/^-?\d+$/.test(chatId)) return err("رقم المحادثة chat_id مطلوب وصحيح الشكل");
+    if (!text) return err("الرسالة فاضية");
+    if (text.length > 4096) return err("الرسالة أطول من حد تيليجرام (4096 حرف) — قصّرها", 413);
+    if (!this.tgRateOk(`majlis-tg-send:${hash.slice(0, 16)}`, 20)) {
+      return err("رسائل كتيرة بسرعة — انتظر دقيقة وجرّب من جديد", 429);
+    }
+    let result: any;
+    try {
+      result = await telegramApi(token, "sendMessage", { chat_id: chatId, text });
+    } catch (e: any) {
+      const m = String(e.message || "");
+      if (/chat not found/i.test(m)) {
+        return err("تيليجرام ما لقى هالمحادثة — تأكد من الرقم، وإنو الشخص كبس Start عند البوت أو البوت مضاف للمجموعة", 400);
+      }
+      if (/bot was blocked|user is deactivated/i.test(m)) {
+        return err("الشخص حاظر البوت أو حسابه معطّل — ما فينا نوصّله", 400);
+      }
+      if (/not enough rights|need administrator|CHAT_WRITE_FORBIDDEN/i.test(m)) {
+        return err("البوت ما عندو صلاحية يكتب بهالمجموعة — راجع صلاحياته عند مشرف المجموعة", 400);
+      }
+      throw e;
+    }
+    const id = this.majlisTgInsert(hash, {
+      chat_id: chatId, chat_title: String(body.chat_title || ""),
+      chat_type: String(body.chat_type || ""), from_name: "أنت (من المجلس)",
+      from_username: "", text, tg_message_id: String(result?.message_id || ""),
+      direction: "out", created: Date.now(),
+    });
+    return json({ ok: true, message: { id, chat_id: chatId, text, direction: "out", created: Date.now() } });
+  }
+  private async majlisTelegramUnlink(body: any): Promise<Response> {
+    const { token, hash, row } = await this.majlisTgAuth(body.token);
+    const hubRows = this.sql.exec(
+      "SELECT id FROM tg_bots WHERE token_hash=?", hash
+    ).toArray() as any[];
+    this.sql.exec("DELETE FROM majlis_tg_messages WHERE token_hash=?", hash);
+    this.sql.exec("DELETE FROM majlis_tg_bots WHERE token_hash=?", hash);
+    let webhookRemoved = false;
+    if (!hubRows.length) {
+      try {
+        await telegramApi(token, "deleteWebhook", { drop_pending_updates: false });
+        webhookRemoved = true;
+      } catch { /* فك الربط المحلي يتم حتى لو تعذر إخبار تيليجرام */ }
+    }
+    this.audit("majlis_telegram_unlinked", String(row.ref || ""), `@${row.username || ""}`);
+    return json({
+      ok: true, unlinked: true, webhook_removed: webhookRemoved,
+      shared_with_hub: hubRows.length > 0,
+      note: hubRows.length
+        ? "انفك ربط المجلس وانمسحت رسائله من المحرك. جسر المنظومة بعده شغال بنفس البوت وما تأثر."
+        : "انفك الربط وانمسحت الرسائل من المحرك وانشال الـwebhook من تيليجرام.",
+    });
+  }
+  private async majlisTelegramWebhook(ref: string, body: any): Promise<Response> {
+    const rows = this.sql.exec(
+      "SELECT * FROM majlis_tg_bots WHERE ref=?", ref
+    ).toArray() as any[];
+    const secret = String(body.secret || "");
+    if (!rows.length || !secret ||
+      !timingSafeEqual(String(rows[0].secret_hash || ""), await sha256Hex(secret))) {
+      return err("سر Webhook تيليجرام غير صحيح", 401);
+    }
+    try {
+      const stored = this.majlisTgStoreUpdate(
+        String(rows[0].token_hash), body.update || {}, String(rows[0].tg_bot_id || "")
+      );
+      return json({ ok: true, stored });
+    } catch (e: any) {
+      this.audit("majlis_telegram_webhook_error", ref, String(e.message || "").slice(0, 200));
+      return json({ ok: true, error: "تعذر حفظ الرسالة" });
+    }
   }
 
   // ---------- MCP آمن (v3.25) ----------
@@ -2613,6 +2877,24 @@ export class Registry {
           "UPDATE tg_links SET enabled=? WHERE id=?", body.enabled ? 1 : 0, id
         );
         return json(this.telegramPublic());
+      }
+      if (path === "/internal/majlis/telegram/setup" && req.method === "POST") {
+        return await this.majlisTelegramSetup(await readBody(req));
+      }
+      if (path === "/internal/majlis/telegram/inbox" && req.method === "POST") {
+        return await this.majlisTelegramInbox(await readBody(req));
+      }
+      if (path === "/internal/majlis/telegram/send" && req.method === "POST") {
+        return await this.majlisTelegramSend(await readBody(req));
+      }
+      if (path === "/internal/majlis/telegram/unlink" && req.method === "POST") {
+        return await this.majlisTelegramUnlink(await readBody(req));
+      }
+      const majlisTgWebhook = path.match(/^\/internal\/majlis\/telegram\/webhook\/([^/]+)$/);
+      if (majlisTgWebhook && req.method === "POST") {
+        return await this.majlisTelegramWebhook(
+          decodeURIComponent(majlisTgWebhook[1]), await readBody(req)
+        );
       }
       const tgLinkDelete = path.match(/^\/internal\/telegram\/links\/([^/]+)$/);
       if (tgLinkDelete && req.method === "DELETE") {
@@ -4338,6 +4620,7 @@ export default {
           diagnostics: "/api/diagnostics", mcp_wizard: true,
           worker_keys: true,
           majlis_webhook: true, majlis_webhook_path: "/majlis/webhook",
+          majlis_telegram: true, majlis_telegram_path: "/majlis/telegram/setup|inbox|send|unlink",
           support_engine: "turso-mirror+r2-files+fallback-read",
           r2_bound: Boolean(env.FILES_R2),
           r2_bucket: "abd-bot-files",
@@ -4478,6 +4761,41 @@ export default {
       }
       if (path === "/majlis/webhook") {
         return await handleMajlisWebhook(req);
+      }
+      // مراسلة تيليجرام داخل مجلس الوكلاء: التوكن Bearer من التطبيق،
+      // يُقارن ببصمته في السجل ولا يُخزَّن أبدًا.
+      const majlisTgAction = path.match(/^\/majlis\/telegram\/(setup|inbox|send|unlink)$/);
+      if (majlisTgAction) {
+        if (req.method === "OPTIONS") {
+          return new Response(null, { status: 204, headers: BOT_CORS_HEADERS });
+        }
+        if (req.method !== "POST") {
+          return botErr("استعمل POST مع توكن بوت تيليجرام في ترويسة Authorization", 405);
+        }
+        const token = bearerToken(req).trim();
+        if (!token) {
+          return botErr("الصق توكن بوت تيليجرام جوّا المجلس أولاً — بينحفظ على جهازك بس", 401);
+        }
+        const body = await readBody(req);
+        body.token = token;
+        body.origin = url.origin;
+        const { status, data } = await registryCall(
+          env, `/internal/majlis/telegram/${majlisTgAction[1]}`, postJson(body)
+        );
+        return json(data, status, BOT_CORS_HEADERS);
+      }
+      const majlisTgPublicWebhook = path.match(/^\/majlis\/telegram\/webhook\/([^/]+)$/);
+      if (majlisTgPublicWebhook && req.method === "POST") {
+        const update = await readBody(req);
+        const { status, data } = await registryCall(
+          env,
+          `/internal/majlis/telegram/webhook/${encodeURIComponent(decodeURIComponent(majlisTgPublicWebhook[1]))}`,
+          postJson({
+            secret: req.headers.get("X-Telegram-Bot-Api-Secret-Token") || "",
+            update,
+          })
+        );
+        return json(data, status);
       }
       if (path.startsWith("/api/")) {
         return await handleAdminApi(req, env, url);
