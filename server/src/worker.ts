@@ -2983,8 +2983,14 @@ export class Registry {
       if (path === "/internal/majlis/telegram/setup" && req.method === "POST") {
         return await this.majlisTelegramSetup(await readBody(req));
       }
-      if (path === "/internal/majlis/telegram/updates" && req.method === "POST") {
-        return await this.majlisTelegramUpdates(req, await readBody(req));
+      if (path === "/internal/majlis/telegram/updates" && req.method === "GET") {
+        // ترقية WebSocket لازم GET: التوكن بترويسة داخلية والمعاملات بالرابط.
+        return await this.majlisTelegramUpdates(req, {
+          token: req.headers.get("X-Majlis-Tg-Token") || "",
+          offset: url.searchParams.get("offset") ?? undefined,
+          limit: url.searchParams.get("limit") ?? undefined,
+          timeout: url.searchParams.get("timeout") ?? undefined,
+        });
       }
       if (path === "/internal/majlis/telegram/inbox" && req.method === "POST") {
         return await this.majlisTelegramInbox(await readBody(req));
@@ -4886,18 +4892,16 @@ export default {
           MAX_LONG_POLL_SECONDS,
           Math.max(0, Number(url.searchParams.get("timeout") || 0) || 0)
         );
+        const waitParams = new URLSearchParams({ timeout: String(timeoutSec) });
+        if (url.searchParams.get("offset") !== null) {
+          waitParams.set("offset", String(url.searchParams.get("offset")));
+        }
+        if (url.searchParams.get("limit") !== null) {
+          waitParams.set("limit", String(url.searchParams.get("limit")));
+        }
         const waitRes = await registryStub(env).fetch(
-          "https://registry/internal/majlis/telegram/updates",
-          {
-            method: "POST",
-            headers: { Upgrade: "websocket", "Content-Type": "application/json" },
-            body: JSON.stringify({
-              token,
-              offset: url.searchParams.get("offset") ?? undefined,
-              limit: url.searchParams.get("limit") ?? undefined,
-              timeout: timeoutSec,
-            }),
-          }
+          `https://registry/internal/majlis/telegram/updates?${waitParams}`,
+          { headers: { Upgrade: "websocket", "X-Majlis-Tg-Token": token } }
         );
         if (waitRes.status !== 101 || !(waitRes as any).webSocket) {
           const data: any = await waitRes.json().catch(() => ({}));
