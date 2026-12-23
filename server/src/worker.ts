@@ -32,7 +32,7 @@ export interface Env {
   FILES_R2?: R2Bucket;
 }
 
-const VERSION = "3.32";
+const VERSION = "3.33";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -2196,6 +2196,40 @@ export class Registry {
       cursor: messages.length ? Number(messages[messages.length - 1].id) : since,
     });
   }
+  // ---------- v3.33: تشخيص ليش رسالة البوت ما بتظهر بديوان ----------
+  private async majlisTelegramDiag(body: any): Promise<Response> {
+    const { token, hash, row } = await this.majlisTgAuth(body.token);
+    if (!this.tgRateOk(`majlis-tg-diag:${hash.slice(0, 16)}`, 10)) {
+      return err("فحوص تشخيص كتيرة بسرعة — انتظر دقيقة", 429);
+    }
+    const origin = String(body.origin || "").replace(/\/$/, "");
+    const [me, info] = await Promise.all([
+      telegramApi(token, "getMe"),
+      telegramApi(token, "getWebhookInfo"),
+    ]);
+    const url = String(info?.url || "");
+    const webhookOk = !!origin && url.startsWith(origin + "/") &&
+      (url.includes("/majlis/telegram/webhook/") || url.includes("/telegram/webhook/"));
+    const last = this.sql.exec(
+      `SELECT MAX(created) AS last_at, COUNT(*) AS n FROM majlis_tg_messages
+       WHERE token_hash=? AND direction='in'`, hash
+    ).toArray() as any[];
+    return json({
+      ok: true,
+      bot: { tg_bot_id: row.tg_bot_id, username: row.username, name: row.name },
+      can_read_all_group_messages: me?.can_read_all_group_messages ?? null,
+      webhook_ok: webhookOk,
+      webhook_url: url ? url.replace(/\/webhook\/[^/]+$/, "/webhook/…") : "",
+      pending_update_count: Number(info?.pending_update_count || 0),
+      last_error_message: String(info?.last_error_message || ""),
+      last_error_date: info?.last_error_date ? Number(info.last_error_date) * 1000 : 0,
+      last_incoming_at: last.length ? Number(last[0].last_at || 0) : 0,
+      incoming_total: last.length ? Number(last[0].n || 0) : 0,
+      note: webhookOk
+        ? "الـwebhook على محركك والرسائل عم توصل الصندوق — كل تطبيق بيقرأ نسخته بمؤشره، ما في خطف بين ديوان ومجلس."
+        : "الـwebhook مش على محركك — الرسائل ما عم توصل الصندوق. أعد الربط من ديوان.",
+    });
+  }
   private async majlisTelegramSend(body: any): Promise<Response> {
     const { token, hash } = await this.majlisTgAuth(body.token);
     const chatId = String(body.chat_id || "").trim();
@@ -3053,6 +3087,9 @@ export class Registry {
       }
       if (path === "/internal/majlis/telegram/inbox" && req.method === "POST") {
         return await this.majlisTelegramInbox(await readBody(req));
+      }
+      if (path === "/internal/majlis/telegram/diag" && req.method === "POST") {
+        return await this.majlisTelegramDiag(await readBody(req));
       }
       if (path === "/internal/majlis/telegram/send" && req.method === "POST") {
         return await this.majlisTelegramSend(await readBody(req));
@@ -4793,7 +4830,7 @@ export default {
           diagnostics: "/api/diagnostics", mcp_wizard: true,
           worker_keys: true,
           majlis_webhook: true, majlis_webhook_path: "/majlis/webhook",
-          majlis_telegram: true, majlis_telegram_path: "/majlis/telegram/setup|inbox|send|inject|unlink|updates",
+          majlis_telegram: true, majlis_telegram_path: "/majlis/telegram/setup|inbox|send|inject|diag|unlink|updates",
           support_engine: "turso-mirror+r2-files+fallback-read",
           r2_bound: Boolean(env.FILES_R2),
           r2_bucket: "abd-bot-files",
@@ -5005,7 +5042,7 @@ export default {
         });
         return json(payload, 200, BOT_CORS_HEADERS);
       }
-      const majlisTgAction = path.match(/^\/majlis\/telegram\/(setup|inbox|send|inject|unlink)$/);
+      const majlisTgAction = path.match(/^\/majlis\/telegram\/(setup|inbox|send|inject|diag|unlink)$/);
       if (majlisTgAction) {
         if (req.method === "OPTIONS") {
           return new Response(null, { status: 204, headers: BOT_CORS_HEADERS });

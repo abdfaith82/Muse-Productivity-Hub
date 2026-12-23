@@ -6,7 +6,7 @@ const src = readFileSync(new URL("../src/worker.ts", import.meta.url), "utf8");
 
 // فحوص سورس: مسار عام وداخلي، مصادقة بصمة، وسم مصدر، إيقاظ، لا تيليجرام
 assert(src.includes('path === "/internal/majlis/telegram/inject"'), "internal route");
-assert(src.includes("(setup|inbox|send|inject|unlink)"), "public route");
+assert(src.includes("(setup|inbox|send|inject|diag|unlink)"), "public route");
 assert(src.includes("majlisTelegramInject"), "handler");
 assert(/majlisTelegramInject[\s\S]{0,400}majlisTgAuth\(body\.token\)/.test(src), "fingerprint auth");
 assert(src.includes('source: "injected"'), "source tag");
