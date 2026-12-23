@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import assert from "node:assert";
 const src = readFileSync(new URL("../src/worker.ts", import.meta.url), "utf8");
 assert(src.includes('path === "/internal/majlis/telegram/diag"'), "internal route");
-assert(src.includes("(setup|inbox|send|inject|diag|typing|unlink)"), "public route");
+assert(src.includes("(setup|inbox|send|inject|file|diag|typing|unlink)"), "public route");
 assert(/majlisTelegramDiag[\s\S]{0,300}majlisTgAuth\(body\.token\)/.test(src), "fingerprint auth");
 assert(src.includes('telegramApi(token, "getWebhookInfo")'), "real webhook check");
 assert(src.includes("can_read_all_group_messages"), "privacy check");

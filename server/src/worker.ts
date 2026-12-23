@@ -32,7 +32,7 @@ export interface Env {
   FILES_R2?: R2Bucket;
 }
 
-const VERSION = "3.35";
+const VERSION = "3.36";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -106,6 +106,56 @@ function botErr(description: string, status = 400, extra: Record<string, string>
 async function sha256Hex(text: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+/* v3.36 attachment guards: https links only, bounded count/size,
+   executable types refused in Arabic, never executed anywhere. */
+const ATTACH_MAX_COUNT = 5;
+const ATTACH_UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
+const ATTACH_BLOCKED_EXTS = ["exe","dll","bat","cmd","com","scr","msi","ps1","vbs","jar","sh"];
+function attachKindOf(name: string, mime: string): string {
+  const m = String(mime || "").toLowerCase();
+  if (m.startsWith("image/")) return "image";
+  if (m.startsWith("video/")) return "video";
+  if (m.startsWith("audio/")) return "audio";
+  const ext = String(name || "").split(".").pop()?.toLowerCase() || "";
+  if (["jpg","jpeg","png","gif","webp","bmp","avif","svg"].includes(ext)) return "image";
+  if (["mp4","webm","mov","m4v","3gp","mkv"].includes(ext)) return "video";
+  if (["mp3","ogg","wav","m4a","opus","flac","aac"].includes(ext)) return "audio";
+  return "file";
+}
+function sanitizeAttachments(raw: unknown): any[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw new HttpError(400, "attachments لازم تكون قائمة مرفقات");
+  if (raw.length > ATTACH_MAX_COUNT)
+    throw new HttpError(400, `المرفقات حدّها ${ATTACH_MAX_COUNT} بالرسالة الوحدة — قسّمها على رسائل`);
+  const out: any[] = [];
+  for (const a of raw) {
+    if (!a || typeof a !== "object") throw new HttpError(400, "مرفق غير صالح الشكل");
+    const url = String((a as any).url || "").trim();
+    if (!/^https:\/\/[^\s]{4,2048}$/i.test(url))
+      throw new HttpError(400, "رابط المرفق لازم يكون https صالحاً — أو ارفع الملف بنقطة upload");
+    let name = String((a as any).name || "").trim().slice(0, 180);
+    if (!name) {
+      try { name = decodeURIComponent(url.split(/[?#]/)[0].split("/").filter(Boolean).pop() || "ملف"); }
+      catch { name = "ملف"; }
+    }
+    name = name.replace(/[\\/:*?"<>|]/g, "-") || "ملف";
+    const ext = name.split(".").pop()?.toLowerCase() || "";
+    if (ATTACH_BLOCKED_EXTS.includes(ext))
+      throw new HttpError(400, `نوع الملف .${ext} تنفيذي ومرفوض أماناً — ابعته مضغوطاً zip إذا لازم`);
+    const mime = String((a as any).mime || "").slice(0, 120);
+    const size = Math.max(0, Number((a as any).size || 0) || 0);
+    const kind = ["image","video","audio","file"].includes(String((a as any).kind || ""))
+      ? String((a as any).kind) : attachKindOf(name, mime);
+    out.push({ url, name, kind, mime, size });
+  }
+  return out;
+}
+function parseAttachments(raw: unknown): any[] {
+  try {
+    const v = JSON.parse(String(raw || "[]"));
+    return Array.isArray(v) ? v : [];
+  } catch { return []; }
 }
 function randomHex(bytes: number): string {
   const buf = new Uint8Array(bytes);
@@ -681,6 +731,13 @@ export class Registry {
     // never sets them.
     addColumnIfMissing(this.sql, "majlis_tg_messages", "seen_at", "INTEGER DEFAULT 0");
     addColumnIfMissing(this.sql, "majlis_tg_messages", "seen_by", "TEXT DEFAULT ''");
+    // v3.36 (Diwan v3.1 attachments): JSON array of
+    // {url,name,kind,mime,size,tg_file_id} carried with the message.
+    // Injected https links and engine-uploaded files (SQLite chunks,
+    // /file/<id>) open inside Diwan; Telegram media keeps tg_file_id
+    // and Diwan resolves it through /majlis/telegram/file with its own
+    // token — the token never appears in a file URL.
+    addColumnIfMissing(this.sql, "majlis_tg_messages", "attachments", "TEXT DEFAULT ''");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS tg_callbacks(
       id TEXT PRIMARY KEY, room_id TEXT, target_bot_id TEXT, data TEXT,
       message_id TEXT, created INTEGER)`);
@@ -1961,14 +2018,15 @@ export class Registry {
   private majlisTgInsert(tokenHash: string, m: any): number {
     const res = this.sql.exec(
       `INSERT INTO majlis_tg_messages(token_hash,chat_id,chat_title,chat_type,
-         from_name,from_username,text,tg_message_id,direction,created,source,is_bot)
-       VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+         from_name,from_username,text,tg_message_id,direction,created,source,is_bot,attachments)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
       tokenHash, String(m.chat_id || ""), String(m.chat_title || "").slice(0, 120),
       String(m.chat_type || ""), String(m.from_name || "").slice(0, 120),
       String(m.from_username || "").slice(0, 64), String(m.text || "").slice(0, 4096),
       String(m.tg_message_id || ""), m.direction === "out" ? "out" : "in",
       Number(m.created || Date.now()),
-      m.source === "injected" ? "injected" : "telegram", m.is_bot ? 1 : 0
+      m.source === "injected" ? "injected" : "telegram", m.is_bot ? 1 : 0,
+      JSON.stringify(Array.isArray(m.attachments) ? m.attachments : []).slice(0, 8192)
     ).toArray() as any[];
     // سقف وتنظيف: آخر 500 رسالة و30 يومًا لكل بوت، بلا مسح كامل متكرر.
     try {
@@ -2035,7 +2093,28 @@ export class Registry {
       this.majlisTgMarkSeen(tokenHash,
         fromName + (reaction ? " (تفاعل)" : " (ردّ)"), String(msg.chat.id));
     }
+    // v3.36: keep Telegram media metadata (file_id only — the bot
+    // token is never stored, so Diwan resolves it later with its own
+    // token via /majlis/telegram/file and opens it inside the app).
+    const tgAtt: any[] = [];
+    const tgPush = (f: any, kind: string, name: string, mime: string) => {
+      if (f && f.file_id) tgAtt.push({
+        url: "", tg_file_id: String(f.file_id), kind,
+        name: String(f.file_name || name).slice(0, 180),
+        mime: String(f.mime_type || mime).slice(0, 120),
+        size: Number(f.file_size || 0) || 0,
+      });
+    };
+    if (Array.isArray(msg.photo) && msg.photo.length)
+      tgPush(msg.photo[msg.photo.length - 1], "image", "صورة-تيليجرام.jpg", "image/jpeg");
+    tgPush(msg.video, "video", "فيديو-تيليجرام.mp4", "video/mp4");
+    tgPush(msg.animation, "video", "حركة-تيليجرام.mp4", "video/mp4");
+    tgPush(msg.voice, "audio", "رسالة-صوتية.ogg", "audio/ogg");
+    tgPush(msg.audio, "audio", "صوت-تيليجرام.mp3", "audio/mpeg");
+    tgPush(msg.document, "file", "ملف-تيليجرام", "application/octet-stream");
+    tgPush(msg.sticker, "image", "ملصق-تيليجرام.webp", "image/webp");
     this.majlisTgInsert(tokenHash, {
+      attachments: tgAtt,
       chat_id: String(msg.chat.id),
       chat_title: String(msg.chat.title || msg.chat.first_name || msg.chat.username || ""),
       chat_type: String(msg.chat.type || ""), from_name: fromName,
@@ -2060,12 +2139,12 @@ export class Registry {
   // WebSocket داخلي مع hibernation متل getUpdates: طلب DO واحد للانتظار
   // الفارغ بدل استطلاع كل ثانية، وإيقاظ فوري عند أول رسالة جديدة.
   private majlisTgSince(hash: string, offset: number, limit: number): any[] {
-    return this.sql.exec(
+    return (this.sql.exec(
       `SELECT id,chat_id,chat_title,chat_type,from_name,from_username,text,
-         tg_message_id,direction,created,source,is_bot,seen_at,seen_by FROM majlis_tg_messages
+         tg_message_id,direction,created,source,is_bot,seen_at,seen_by,attachments FROM majlis_tg_messages
        WHERE token_hash=? AND id>? ORDER BY id ASC LIMIT ?`,
       hash, offset, limit
-    ).toArray() as any[];
+    ).toArray() as any[]).map((m: any) => ({ ...m, attachments: parseAttachments(m.attachments) }));
   }
   private majlisTgMaxId(hash: string): number {
     const rows = this.sql.exec(
@@ -2226,10 +2305,10 @@ export class Registry {
     const limit = Math.min(200, Math.max(1, Number(body.limit || 100) || 100));
     const messages = (this.sql.exec(
       `SELECT id,chat_id,chat_title,chat_type,from_name,from_username,text,
-         tg_message_id,direction,created,source,is_bot,seen_at,seen_by FROM majlis_tg_messages
+         tg_message_id,direction,created,source,is_bot,seen_at,seen_by,attachments FROM majlis_tg_messages
        WHERE token_hash=? AND id>? ORDER BY id ASC LIMIT ?`,
       hash, since, limit
-    ).toArray() as any[]);
+    ).toArray() as any[]).map((m: any) => ({ ...m, attachments: parseAttachments(m.attachments) }));
     const chats = (this.sql.exec(
       `SELECT chat_id, chat_title, chat_type, MAX(created) AS last_at, COUNT(*) AS n
        FROM majlis_tg_messages WHERE token_hash=?
@@ -2360,7 +2439,13 @@ export class Registry {
       return err("الحقن وارد فقط direction=in — ما في حقن رسائل صادرة باسم ديوان", 400);
     }
     const text = String(body.text || "").trim();
-    if (!text) return err("نص الرسالة text مطلوب ومش فاضي", 400);
+    // v3.36: attachments (https links) ride with the message and open
+    // inside Diwan; text may be empty when a file is attached.
+    let attachments: any[] = [];
+    try { attachments = sanitizeAttachments(body.attachments); }
+    catch (e: any) { return err(e.message, e.status || 400); }
+    if (!text && !attachments.length)
+      return err("نص الرسالة text أو مرفق attachments واحد على الأقل مطلوب", 400);
     if (text.length > 4096) return err("الرسالة أطول من حد تيليجرام (4096 حرف) — قصّرها أو قسّمها", 413);
     // chat_id اختياري: إن مرّرته Katy من رسائل updates يدخل المجلس
     // المثبّت على تلك المحادثة، وإن غاب فصفر يعني «أي محادثة واردة»
@@ -2390,8 +2475,9 @@ export class Registry {
       chat_id: chatId,
       chat_title: String(body.chat_title || "Katy — عبر المحرك").slice(0, 120),
       chat_type: "injected", from_name: fromName, from_username: "",
-      text, tg_message_id: "", direction: "in", created,
-      source: "injected", is_bot: 1,
+      text: text || attachments.map((a) => `📎 ${a.name}`).join("\n"),
+      tg_message_id: "", direction: "in", created,
+      source: "injected", is_bot: 1, attachments,
     });
     this.audit("majlis_telegram_injected", String(row.ref || ""),
       `@${row.username || ""} len=${text.length}`);
@@ -2400,7 +2486,7 @@ export class Registry {
       message: {
         id, chat_id: chatId, chat_title: String(body.chat_title || "Katy — عبر المحرك"),
         from_name: fromName, text, direction: "in", source: "injected",
-        is_bot: 1, created,
+        is_bot: 1, created, attachments,
       },
       note: "دخلت الرسالة صندوق ديوان/مجلس كواردة من Katy عبر المحرك — ديوان بيلتقطها وبيدخلها المجلس وبيشغّل الوكلاء. ما انبعتت لتيليجرام.",
     });
@@ -2418,6 +2504,109 @@ export class Registry {
     const marked = this.majlisTgMarkSeen(hash, "عم يكتب (typing)", chatId);
     return json({ ok: true, seen_marked: marked,
       note: "انبعتت إشارة «عم يكتب» وانوسمت الرسائل الصادرة السابقة 👀 شافها — إثبات مشاهدة موثق، مو إيصال قراءة رسمي من تيليجرام." });
+  }
+  // v3.36: upload one file (multipart outer -> raw bytes here) and
+  // inject it as an attachment message in one step. Stored in the
+  // existing SQLite file chunks under an unguessable /file/<id> URL,
+  // 10MB cap, executable types refused, 30-day cleanup on insert.
+  private async majlisTelegramUpload(req: Request, url: URL): Promise<Response> {
+    const token = req.headers.get("X-Majlis-Tg-Token") || "";
+    const { hash } = await this.majlisTgAuth(token);
+    if (!this.tgRateOk(`majlis-tg-upload:${hash.slice(0, 16)}`, 10)) {
+      return err("رفع ملفات كتير بسرعة — انتظر دقيقة", 429);
+    }
+    const name = (decodeURIComponent(url.searchParams.get("name") || "ملف"))
+      .replace(/[\\/:*?"<>|]/g, "-").slice(0, 180) || "ملف";
+    const ext = name.split(".").pop()?.toLowerCase() || "";
+    if (ATTACH_BLOCKED_EXTS.includes(ext))
+      return err(`نوع الملف .${ext} تنفيذي ومرفوض أماناً — ابعته مضغوطاً zip إذا لازم`, 400);
+    const mime = String(url.searchParams.get("mime") || "application/octet-stream").slice(0, 120);
+    const buf = new Uint8Array(await req.arrayBuffer());
+    if (!buf.length) return err("الملف فاضي", 400);
+    if (buf.length > ATTACH_UPLOAD_MAX_BYTES)
+      return err("الملف أكبر من حد الرفع للمحرك (١٠ ميغابايت) — ابعته برابط https بحقل attachments بدل الرفع", 413);
+    const kind = attachKindOf(name, mime);
+    const id = randomHex(16);
+    this.sql.exec(
+      "INSERT INTO files(id,bot_id,kind,file_name,mime,size,url,created,storage,r2_key) VALUES(?,?,?,?,?,?,?,?,?,?)",
+      id, "majlis:" + hash.slice(0, 16), kind === "file" ? "document" : kind,
+      name, mime, buf.length, "", Date.now(), "sqlite", ""
+    );
+    for (let i = 0, idx = 0; i < buf.length; i += 262144, idx++) {
+      this.sql.exec(
+        "INSERT OR REPLACE INTO file_chunks(file_id,idx,data) VALUES(?,?,?)",
+        id, idx, buf.slice(i, i + 262144)
+      );
+    }
+    // 30-day expiry for majlis uploads only (never Abd's own-bot files).
+    try {
+      const old = this.sql.exec(
+        "SELECT id FROM files WHERE bot_id LIKE 'majlis:%' AND created<? LIMIT 50",
+        Date.now() - 30 * 86400000
+      ).toArray() as any[];
+      for (const f of old) {
+        this.sql.exec("DELETE FROM file_chunks WHERE file_id=?", f.id);
+        this.sql.exec("DELETE FROM files WHERE id=?", f.id);
+      }
+    } catch { /* التنظيف لا يعطل الرفع */ }
+    const origin = String(url.searchParams.get("origin") || "").replace(/\/$/, "");
+    const fileUrl = `${origin}/file/${id}/${encodeURIComponent(name)}`;
+    const attachment = { url: fileUrl, name, kind, mime, size: buf.length };
+    const injectRes = await this.majlisTelegramInject({
+      token,
+      text: url.searchParams.get("text") || "",
+      chat_id: url.searchParams.get("chat_id") || undefined,
+      chat_title: url.searchParams.get("chat_title") || undefined,
+      from_name: url.searchParams.get("from_name") || undefined,
+      attachments: [attachment],
+    });
+    const data: any = await injectRes.json().catch(() => ({}));
+    if (!injectRes.ok || data.ok === false) return json(data, injectRes.status || 400);
+    return json({ ...data, attachment,
+      note: "انرفع الملف للمحرك ودخل المجلس كمرفق بيفتح جوّا ديوان. حد الرفع ١٠ ميغابايت وبينمسح بعد ٣٠ يوماً؛ الأكبر ابعته برابط https." });
+  }
+  // v3.36: resolve a Telegram file_id with Diwan's own token, proxy
+  // the bytes into engine storage, return a /file/<id> attachment.
+  // The Telegram file URL (which embeds the token) never leaves here.
+  private async majlisTelegramFile(body: any): Promise<Response> {
+    const { token, hash } = await this.majlisTgAuth(body.token);
+    const fileId = String(body.file_id || "").trim();
+    if (!fileId || fileId.length > 512) return err("معرّف ملف تيليجرام file_id مطلوب", 400);
+    if (!this.tgRateOk(`majlis-tg-file:${hash.slice(0, 16)}`, 20)) {
+      return err("جلب ملفات كتير بسرعة — انتظر دقيقة", 429);
+    }
+    const info = await telegramApi(token, "getFile", { file_id: fileId });
+    const filePath = String(info?.file_path || "");
+    const size = Number(info?.file_size || 0);
+    if (!filePath) return err("تيليجرام ما رجّع مسار الملف — يمكن انمسح", 404);
+    if (size > 20 * 1024 * 1024)
+      return err("الملف أكبر من حد تنزيل بوتات تيليجرام (٢٠ ميغابايت) — افتحه بتيليجرام", 413);
+    const res = await fetch(`https://api.telegram.org/file/bot${token}/${filePath}`);
+    if (!res.ok) return err("تعذّر تنزيل الملف من تيليجرام — جرّب بعد شوي", 502);
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf.length > 20 * 1024 * 1024)
+      return err("الملف أكبر من حد تنزيل بوتات تيليجرام (٢٠ ميغابايت)", 413);
+    const name = (String(body.name || filePath.split("/").pop() || "ملف-تيليجرام"))
+      .replace(/[\\/:*?"<>|]/g, "-").slice(0, 180);
+    const mime = String(body.mime || res.headers.get("Content-Type") ||
+      "application/octet-stream").slice(0, 120);
+    const kind = attachKindOf(name, mime);
+    const id = randomHex(16);
+    this.sql.exec(
+      "INSERT INTO files(id,bot_id,kind,file_name,mime,size,url,created,storage,r2_key) VALUES(?,?,?,?,?,?,?,?,?,?)",
+      id, "majlis:" + hash.slice(0, 16), kind === "file" ? "document" : kind,
+      name, mime, buf.length, "", Date.now(), "sqlite", ""
+    );
+    for (let i = 0, idx = 0; i < buf.length; i += 262144, idx++) {
+      this.sql.exec(
+        "INSERT OR REPLACE INTO file_chunks(file_id,idx,data) VALUES(?,?,?)",
+        id, idx, buf.slice(i, i + 262144)
+      );
+    }
+    const origin = String(body.origin || "").replace(/\/$/, "");
+    return json({ ok: true, attachment: {
+      url: `${origin}/file/${id}/${encodeURIComponent(name)}`,
+      name, kind, mime, size: buf.length } });
   }
   private async majlisTelegramUnlink(body: any): Promise<Response> {
     const { token, hash, row } = await this.majlisTgAuth(body.token);
@@ -3197,6 +3386,12 @@ export class Registry {
       }
       if (path === "/internal/majlis/telegram/inject" && req.method === "POST") {
         return await this.majlisTelegramInject(await readBody(req));
+      }
+      if (path === "/internal/majlis/telegram/upload" && req.method === "POST") {
+        return await this.majlisTelegramUpload(req, url);
+      }
+      if (path === "/internal/majlis/telegram/file" && req.method === "POST") {
+        return await this.majlisTelegramFile(await readBody(req));
       }
       if (path === "/internal/majlis/telegram/typing" && req.method === "POST") {
         return await this.majlisTelegramTyping(await readBody(req));
@@ -4934,7 +5129,7 @@ export default {
           diagnostics: "/api/diagnostics", mcp_wizard: true,
           worker_keys: true,
           majlis_webhook: true, majlis_webhook_path: "/majlis/webhook",
-          majlis_telegram: true, majlis_telegram_path: "/majlis/telegram/setup|inbox|send|inject|diag|typing|unlink|updates",
+          majlis_telegram: true, majlis_telegram_path: "/majlis/telegram/setup|inbox|send|inject|upload|file|diag|typing|unlink|updates",
           support_engine: "turso-mirror+r2-files+fallback-read",
           r2_bound: Boolean(env.FILES_R2),
           r2_bucket: "abd-bot-files",
@@ -5146,7 +5341,41 @@ export default {
         });
         return json(payload, 200, BOT_CORS_HEADERS);
       }
-      const majlisTgAction = path.match(/^\/majlis\/telegram\/(setup|inbox|send|inject|diag|typing|unlink)$/);
+      // v3.36: multipart upload (one file + optional text/chat fields),
+      // injected as an attachment message in one step.
+      if (path === "/majlis/telegram/upload") {
+        if (req.method === "OPTIONS") {
+          return new Response(null, { status: 204, headers: BOT_CORS_HEADERS });
+        }
+        if (req.method !== "POST") return botErr("استعمل POST multipart مع توكن البوت في Authorization: Bearer", 405);
+        const token = bearerToken(req).trim();
+        if (!token) return botErr("توكن بوت تيليجرام مطلوب في ترويسة Authorization: Bearer — لا تحطه بالرابط", 401);
+        let form: FormData;
+        try { form = await req.formData(); }
+        catch { return botErr("الطلب لازم يكون multipart/form-data وفيه حقل file", 400); }
+        const file = form.get("file");
+        if (!file || typeof file === "string")
+          return botErr("حقل file مطلوب (الملف نفسه)", 400);
+        const f = file as File;
+        if (f.size > ATTACH_UPLOAD_MAX_BYTES)
+          return botErr("الملف أكبر من حد الرفع للمحرك (١٠ ميغابايت) — ابعته برابط https بحقل attachments بنقطة inject", 413);
+        const q = new URLSearchParams({
+          name: f.name || "ملف", mime: f.type || "application/octet-stream",
+          origin: url.origin,
+        });
+        for (const k of ["text", "chat_id", "chat_title", "from_name"]) {
+          const v = form.get(k);
+          if (typeof v === "string" && v) q.set(k, v.slice(0, 4096));
+        }
+        const res = await registryStub(env).fetch(
+          `https://registry/internal/majlis/telegram/upload?${q}`,
+          { method: "POST", headers: { "X-Majlis-Tg-Token": token },
+            body: await f.arrayBuffer() }
+        );
+        const data: any = await res.json().catch(() => ({}));
+        return json(data, res.status || 500, BOT_CORS_HEADERS);
+      }
+      const majlisTgAction = path.match(/^\/majlis\/telegram\/(setup|inbox|send|inject|file|diag|typing|unlink)$/);
       if (majlisTgAction) {
         if (req.method === "OPTIONS") {
           return new Response(null, { status: 204, headers: BOT_CORS_HEADERS });

@@ -1,11 +1,11 @@
-// v3.35 reply_to: Diwan v2.6 long-press reply threads onto the
+// v3.36 reply_to: Diwan v2.6 long-press reply threads onto the
 // original Telegram message; gone original -> plain resend +
 // reply_dropped, never a fake thread. Source checks (live send
 // needs Abd's real bot token, never in tests).
 import fs from "fs";
 import assert from "assert";
 const src = fs.readFileSync(new URL("../src/worker.ts", import.meta.url), "utf8");
-assert(src.includes('const VERSION = "3.35"'), "engine version 3.35");
+assert(src.includes('const VERSION = "3.36"'), "engine version 3.36");
 assert(src.includes("body.reply_to_message_id"), "reads reply_to_message_id");
 assert(src.includes("sendBody.reply_parameters = { message_id: replyTo }"),
   "passes reply_parameters to Telegram sendMessage");
