@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import assert from "node:assert";
 const src = readFileSync(new URL("../src/worker.ts", import.meta.url), "utf8");
-assert(src.includes('const VERSION = "3.36"'), "engine version 3.36");
+assert(src.includes('const VERSION = "3.37"'), "engine version 3.36");
 assert(src.includes('path === "/majlis/telegram/upload"'), "public upload route");
 assert(src.includes('path === "/internal/majlis/telegram/upload"'), "internal upload route");
 assert(src.includes("(setup|inbox|send|inject|file|diag|typing|unlink)"), "file action route");
@@ -16,7 +16,7 @@ const fileBody = src.slice(src.indexOf("majlisTelegramFile(body"),
 assert(fileBody.includes("getFile"), "resolver uses getFile");
 assert(!/return json\([^)]*api\.telegram\.org\/file/.test(fileBody),
   "token-bearing telegram file URL never returned");
-assert(src.includes("seen_at,seen_by,attachments FROM majlis_tg_messages"),
+assert(src.includes("seen_at,seen_by,attachments,context,request_id FROM majlis_tg_messages"),
   "inbox+updates expose attachments");
 
 // logic sim mirroring sanitizeAttachments rules

@@ -4,7 +4,7 @@
 import fs from "fs";
 import assert from "assert";
 const src = fs.readFileSync(new URL("../src/worker.ts", import.meta.url), "utf8");
-assert(src.includes('const VERSION = "3.36"'), "engine version 3.36");
+assert(src.includes('const VERSION = "3.37"'), "engine version 3.36");
 assert(src.includes('"seen_at", "INTEGER DEFAULT 0"'), "seen_at column");
 assert(src.includes('"seen_by", "TEXT DEFAULT \'\'"'), "seen_by column");
 assert(src.includes("majlisTgMarkSeen"), "mark-seen helper");
@@ -17,6 +17,6 @@ assert(src.includes('String(cq.data || "") === "diwan_seen"'), "button callback 
 assert(src.includes('"message_reaction"'), "reaction updates allowed");
 assert(src.includes("majlisTelegramTyping"), "typing endpoint");
 assert(src.includes("عم يكتب (typing)"), "typing stamps seen");
-assert(src.includes("seen_at,seen_by,attachments FROM majlis_tg_messages"),
+assert(src.includes("seen_at,seen_by,attachments,context,request_id FROM majlis_tg_messages"),
   "inbox/updates expose seen fields");
 console.log("majlis-seen ALL PASSED");

@@ -18,7 +18,7 @@ assert(injectBody.length > 500, "inject body found");
 assert(!injectBody.includes("telegramApi("), "never sent to Telegram");
 assert(!injectBody.includes("deleteWebhook"), "webhook untouched");
 assert(src.includes("majlis-tg-inject:"), "rate limit key");
-assert(src.includes("source,is_bot,seen_at,seen_by,attachments FROM majlis_tg_messages"), "inbox+updates expose source");
+assert(src.includes("source,is_bot,seen_at,seen_by,attachments,context,request_id FROM majlis_tg_messages"), "inbox+updates expose source");
 
 // محاكاة قواعد الحقن بنفس منطق majlisTelegramInject
 function inject(box, body, authed = true) {

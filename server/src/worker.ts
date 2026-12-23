@@ -32,7 +32,7 @@ export interface Env {
   FILES_R2?: R2Bucket;
 }
 
-const VERSION = "3.36";
+const VERSION = "3.37";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -738,6 +738,11 @@ export class Registry {
     // and Diwan resolves it through /majlis/telegram/file with its own
     // token — the token never appears in a file URL.
     addColumnIfMissing(this.sql, "majlis_tg_messages", "attachments", "TEXT DEFAULT ''");
+    // v3.37 (Diwan v3.3 context leak fix): every ask/reply carries its
+    // context (private/group) + request_id, so a reply to a PRIVATE
+    // ask returns to the private chat — never silently the council.
+    addColumnIfMissing(this.sql, "majlis_tg_messages", "context", "TEXT DEFAULT ''");
+    addColumnIfMissing(this.sql, "majlis_tg_messages", "request_id", "TEXT DEFAULT ''");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS tg_callbacks(
       id TEXT PRIMARY KEY, room_id TEXT, target_bot_id TEXT, data TEXT,
       message_id TEXT, created INTEGER)`);
@@ -1313,7 +1318,7 @@ export class Registry {
       if (!updateVisibleToBot(botProfileFromRow(bot), candidate)) {
         continue;
       }
-      const created = Date.now();
+    const created = Date.now();
       const idRows = this.sql.exec(
         `INSERT INTO updates(bot_id,room_id,message_id,kind,text,from_name,callback_data,
            created,from_bot_id,from_username,reply_to_message_id,reply_to_bot_id)
@@ -2018,15 +2023,17 @@ export class Registry {
   private majlisTgInsert(tokenHash: string, m: any): number {
     const res = this.sql.exec(
       `INSERT INTO majlis_tg_messages(token_hash,chat_id,chat_title,chat_type,
-         from_name,from_username,text,tg_message_id,direction,created,source,is_bot,attachments)
-       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+         from_name,from_username,text,tg_message_id,direction,created,source,is_bot,attachments,context,request_id)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
       tokenHash, String(m.chat_id || ""), String(m.chat_title || "").slice(0, 120),
       String(m.chat_type || ""), String(m.from_name || "").slice(0, 120),
       String(m.from_username || "").slice(0, 64), String(m.text || "").slice(0, 4096),
       String(m.tg_message_id || ""), m.direction === "out" ? "out" : "in",
       Number(m.created || Date.now()),
       m.source === "injected" ? "injected" : "telegram", m.is_bot ? 1 : 0,
-      JSON.stringify(Array.isArray(m.attachments) ? m.attachments : []).slice(0, 8192)
+      JSON.stringify(Array.isArray(m.attachments) ? m.attachments : []).slice(0, 8192),
+      ["private","group"].includes(String(m.context||"")) ? String(m.context) : "",
+      String(m.request_id || "").slice(0, 80)
     ).toArray() as any[];
     // سقف وتنظيف: آخر 500 رسالة و30 يومًا لكل بوت، بلا مسح كامل متكرر.
     try {
@@ -2141,7 +2148,7 @@ export class Registry {
   private majlisTgSince(hash: string, offset: number, limit: number): any[] {
     return (this.sql.exec(
       `SELECT id,chat_id,chat_title,chat_type,from_name,from_username,text,
-         tg_message_id,direction,created,source,is_bot,seen_at,seen_by,attachments FROM majlis_tg_messages
+         tg_message_id,direction,created,source,is_bot,seen_at,seen_by,attachments,context,request_id FROM majlis_tg_messages
        WHERE token_hash=? AND id>? ORDER BY id ASC LIMIT ?`,
       hash, offset, limit
     ).toArray() as any[]).map((m: any) => ({ ...m, attachments: parseAttachments(m.attachments) }));
@@ -2305,7 +2312,7 @@ export class Registry {
     const limit = Math.min(200, Math.max(1, Number(body.limit || 100) || 100));
     const messages = (this.sql.exec(
       `SELECT id,chat_id,chat_title,chat_type,from_name,from_username,text,
-         tg_message_id,direction,created,source,is_bot,seen_at,seen_by,attachments FROM majlis_tg_messages
+         tg_message_id,direction,created,source,is_bot,seen_at,seen_by,attachments,context,request_id FROM majlis_tg_messages
        WHERE token_hash=? AND id>? ORDER BY id ASC LIMIT ?`,
       hash, since, limit
     ).toArray() as any[]).map((m: any) => ({ ...m, attachments: parseAttachments(m.attachments) }));
@@ -2420,10 +2427,16 @@ export class Registry {
       chat_type: String(body.chat_type || ""), from_name: "أنت (من المجلس)",
       from_username: "", text, tg_message_id: String(result?.message_id || ""),
       direction: "out", created: Date.now(),
+      context: ["private","group"].includes(String(body.context||""))
+        ? String(body.context) : (Number(chatId) > 0 ? "private" : "group"),
+      request_id: String(body.request_id || "").slice(0, 80),
     });
     return json({ ok: true, reply_dropped: replyDropped,
       seen_button: !!body.seen_button,
       message: { id, chat_id: chatId, text, direction: "out",
+        context: ["private","group"].includes(String(body.context||""))
+          ? String(body.context) : (Number(chatId) > 0 ? "private" : "group"),
+        request_id: String(body.request_id || "").slice(0, 80),
         created: Date.now(), seen_at: 0, seen_by: "" } });
   }
   // ---------- v3.32: حقن رسالة Katy إلى مجلس ديوان ----------
@@ -2466,6 +2479,28 @@ export class Registry {
     if (!this.tgRateOk(`majlis-tg-inject:${hash.slice(0, 16)}`, 20)) {
       return err("حقن كتير بسرعة — انتظر دقيقة وجرّب من جديد", 429);
     }
+      // v3.37: context/request_id bind the reply to its original ask.
+    // Absent both, inherit the latest outgoing ask's context+request
+    // (24h) instead of defaulting to the council.
+    let ctx = ["private","group"].includes(String(body.context||""))
+      ? String(body.context) : "";
+    let reqId = String(body.request_id || "").slice(0, 80);
+    if (body.context !== undefined && String(body.context).trim() !== "" && !ctx)
+      return err("context لازم يكون private أو group — أو اتركه فارغاً وبنرث سياق آخر طلب", 400);
+    if (!ctx || !reqId) {
+      try {
+        const last = this.sql.exec(
+          `SELECT context,request_id FROM majlis_tg_messages
+           WHERE token_hash=? AND direction='out' AND created>?
+             AND COALESCE(context,'')<>''
+           ORDER BY id DESC LIMIT 1`, hash, Date.now() - 24*3600000
+        ).toArray() as any[];
+        if (last.length) {
+          if (!ctx) ctx = String(last[0].context || "");
+          if (!reqId) reqId = String(last[0].request_id || "");
+        }
+      } catch { /* inheritance is best-effort, never blocks inject */ }
+    }
     const created = Date.now();
     // v3.35: injecting a reply proves the external side saw our
     // earlier outgoing messages (chat-scoped when chat_id given).
@@ -2478,6 +2513,7 @@ export class Registry {
       text: text || attachments.map((a) => `📎 ${a.name}`).join("\n"),
       tg_message_id: "", direction: "in", created,
       source: "injected", is_bot: 1, attachments,
+      context: ctx, request_id: reqId,
     });
     this.audit("majlis_telegram_injected", String(row.ref || ""),
       `@${row.username || ""} len=${text.length}`);
@@ -2486,9 +2522,11 @@ export class Registry {
       message: {
         id, chat_id: chatId, chat_title: String(body.chat_title || "Katy — عبر المحرك"),
         from_name: fromName, text, direction: "in", source: "injected",
-        is_bot: 1, created, attachments,
+        is_bot: 1, created, attachments, context: ctx, request_id: reqId,
       },
-      note: "دخلت الرسالة صندوق ديوان/مجلس كواردة من Katy عبر المحرك — ديوان بيلتقطها وبيدخلها المجلس وبيشغّل الوكلاء. ما انبعتت لتيليجرام.",
+      note: "دخلت الرسالة صندوق ديوان كواردة من Katy عبر المحرك وبترجع لسياق طلبها الأصلي (" +
+        (ctx === "private" ? "المحادثة الخاصة" : ctx === "group" ? "المجلس/الجماعية" : "آخر طلب غير مجاب، وإلا المحادثة الخاصة") +
+        "). ما انبعتت لتيليجرام.",
     });
   }
   // v3.35: external side signals typing — documented seen proof, and
@@ -2558,12 +2596,14 @@ export class Registry {
       chat_id: url.searchParams.get("chat_id") || undefined,
       chat_title: url.searchParams.get("chat_title") || undefined,
       from_name: url.searchParams.get("from_name") || undefined,
+      context: url.searchParams.get("context") || undefined,
+      request_id: url.searchParams.get("request_id") || undefined,
       attachments: [attachment],
     });
     const data: any = await injectRes.json().catch(() => ({}));
     if (!injectRes.ok || data.ok === false) return json(data, injectRes.status || 400);
     return json({ ...data, attachment,
-      note: "انرفع الملف للمحرك ودخل المجلس كمرفق بيفتح جوّا ديوان. حد الرفع ١٠ ميغابايت وبينمسح بعد ٣٠ يوماً؛ الأكبر ابعته برابط https." });
+      note: "انرفع الملف للمحرك ودخل سياق طلبه الأصلي كمرفق بيفتح جوّا ديوان. حد الرفع ١٠ ميغابايت وبينمسح بعد ٣٠ يوماً؛ الأكبر ابعته برابط https." });
   }
   // v3.36: resolve a Telegram file_id with Diwan's own token, proxy
   // the bytes into engine storage, return a /file/<id> attachment.
