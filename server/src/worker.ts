@@ -32,7 +32,7 @@ export interface Env {
   FILES_R2?: R2Bucket;
 }
 
-const VERSION = "3.33";
+const VERSION = "3.34";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -2240,9 +2240,27 @@ export class Registry {
     if (!this.tgRateOk(`majlis-tg-send:${hash.slice(0, 16)}`, 20)) {
       return err("رسائل كتيرة بسرعة — انتظر دقيقة وجرّب من جديد", 429);
     }
-    let result: any;
+    // v3.34 (Diwan v2.6 long-press reply): honour reply_to_message_id
+    // so Abd's reply threads onto the original Telegram message. If
+    // that message is gone, resend plain and say so (reply_dropped) —
+    // never fail the whole send, never claim a thread that is not there.
+    const replyTo = Number(body.reply_to_message_id || 0);
+    const sendBody: any = { chat_id: chatId, text };
+    if (Number.isInteger(replyTo) && replyTo > 0)
+      sendBody.reply_parameters = { message_id: replyTo };
+    let result: any, replyDropped = false;
     try {
-      result = await telegramApi(token, "sendMessage", { chat_id: chatId, text });
+      try {
+        result = await telegramApi(token, "sendMessage", sendBody);
+      } catch (e0: any) {
+        if (sendBody.reply_parameters &&
+            /message to be replied|reply.*not found|message_id_invalid/i
+              .test(String(e0.message || ""))) {
+          delete sendBody.reply_parameters;
+          replyDropped = true;
+          result = await telegramApi(token, "sendMessage", sendBody);
+        } else throw e0;
+      }
     } catch (e: any) {
       const m = String(e.message || "");
       if (/chat not found/i.test(m)) {
@@ -2262,7 +2280,7 @@ export class Registry {
       from_username: "", text, tg_message_id: String(result?.message_id || ""),
       direction: "out", created: Date.now(),
     });
-    return json({ ok: true, message: { id, chat_id: chatId, text, direction: "out", created: Date.now() } });
+    return json({ ok: true, reply_dropped: replyDropped, message: { id, chat_id: chatId, text, direction: "out", created: Date.now() } });
   }
   // ---------- v3.32: حقن رسالة Katy إلى مجلس ديوان ----------
   // تيليجرام لا يرجع للبوت رسائله هو، والبوتات لا تستقبل رسائل بوتات
