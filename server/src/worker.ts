@@ -32,7 +32,7 @@ export interface Env {
   FILES_R2?: R2Bucket;
 }
 
-const VERSION = "3.30";
+const VERSION = "3.31";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -1433,7 +1433,7 @@ export class Registry {
     try {
       const att = (ws as any).deserializeAttachment?.() || {};
       // مهلة Worker (4000) أو انقطاع العميل (4002) أو إغلاق شاذ: انتظار فارغ واحد
-      if (!att.counted && att.bot_id && code !== 1000) {
+      if (!att.counted && (att.bot_id || att.kind === "majlis_tg") && code !== 1000) {
         this.bumpUsage("getupdates_empty");
         try { (ws as any).serializeAttachment?.({ ...att, counted: true }); } catch { /* تجاهل */ }
       }
@@ -1967,7 +1967,10 @@ export class Registry {
         tokenHash, Date.now() - 30 * 86400000, tokenHash
       );
     } catch { /* التنظيف لا يعطل الاستقبال */ }
-    return res.length ? Number(res[0].id) : 0;
+    const newId = res.length ? Number(res[0].id) : 0;
+    // v3.31: إيقاظ قارئ خارجي منتظر (Katy) فور وصول رسالة، بلا استهلاكها.
+    if (newId) { try { this.wakeMajlisTgWaiter(tokenHash); } catch { /* الإيقاظ لا يعطل الحفظ */ } }
+    return newId;
   }
   private majlisTgStoreUpdate(tokenHash: string, update: any, ownBotId = ""): boolean {
     if (!tokenHash || !this.majlisTgRowByHash(tokenHash)) return false;
@@ -2008,6 +2011,105 @@ export class Registry {
       throw new HttpError(401, "هالبوت مش مربوط بالمجلس بعد — اضغط «ربط البوت» أولاً، أو التوكن تغيّر");
     }
     return { token, hash, row };
+  }
+  // ---------- v3.31: نقطة جلب فورية لقارئ خارجي (Katy) ----------
+  // قراءة فقط بمؤشر القارئ الخاص: لا تستهلك صندوق ديوان/مجلس ولا تقدّم
+  // مؤشرهما (inbox يقرأ بـsince خاص بكل تطبيق أصلاً). الانتظار الطويل
+  // WebSocket داخلي مع hibernation متل getUpdates: طلب DO واحد للانتظار
+  // الفارغ بدل استطلاع كل ثانية، وإيقاظ فوري عند أول رسالة جديدة.
+  private majlisTgSince(hash: string, offset: number, limit: number): any[] {
+    return this.sql.exec(
+      `SELECT id,chat_id,chat_title,chat_type,from_name,from_username,text,
+         tg_message_id,direction,created FROM majlis_tg_messages
+       WHERE token_hash=? AND id>? ORDER BY id ASC LIMIT ?`,
+      hash, offset, limit
+    ).toArray() as any[];
+  }
+  private majlisTgMaxId(hash: string): number {
+    const rows = this.sql.exec(
+      "SELECT COALESCE(MAX(id),0) AS m FROM majlis_tg_messages WHERE token_hash=?", hash
+    ).toArray() as any[];
+    return rows.length ? Number(rows[0].m || 0) : 0;
+  }
+  private majlisTgUpdatesPayload(hash: string, row: any, offset: number, limit: number): any {
+    const maxId = this.majlisTgMaxId(hash);
+    let from = offset;
+    let note = "";
+    if (offset > maxId) {
+      // مؤشر من المستقبل (بيانات انمسحت/ربط جديد): نرجع لآخر موجود بدل صمت.
+      from = maxId;
+      note = "المؤشر أكبر من آخر رسالة موجودة، فأعدناه لآخر رسالة — تابع من next_offset";
+    }
+    const messages = this.majlisTgSince(hash, from, limit);
+    const next = messages.length ? Number(messages[messages.length - 1].id) : from;
+    const gap = offset > 0 && messages.length > 0 && Number(messages[0].id) > offset + 1;
+    return {
+      ok: true,
+      bot: { tg_bot_id: row.tg_bot_id, username: row.username, name: row.name },
+      messages,
+      next_offset: next,
+      ...(gap ? { gap: true, note: "في رسائل أقدم من فترة الاحتفاظ (آخر ٥٠٠ رسالة/٣٠ يوماً) ما عادت موجودة" } : {}),
+      ...(note ? { note } : {}),
+    };
+  }
+  private async majlisTelegramUpdates(req: Request, body: any): Promise<Response> {
+    const { hash, row } = await this.majlisTgAuth(body.token);
+    const rawOffset = body.offset;
+    if (rawOffset !== undefined && rawOffset !== null && rawOffset !== "" &&
+        !/^\d+$/.test(String(rawOffset).trim())) {
+      return err("المؤشر offset لازم يكون رقماً صحيحاً صفراً أو أكبر — ابدأ بـ0 ثم استعمل next_offset", 400);
+    }
+    const offset = Math.max(0, Number(rawOffset || 0) || 0);
+    const limit = Math.min(100, Math.max(1, Number(body.limit || 100) || 100));
+    const timeoutSec = Math.min(
+      MAX_LONG_POLL_SECONDS, Math.max(0, Number(body.timeout || 0) || 0)
+    );
+    if (!this.tgRateOk(`majlis-tg-updates:${hash.slice(0, 16)}`, 30)) {
+      return err("طلبات جلب كتيرة بسرعة — استعمل الانتظار الطويل timeout=25 بدل الاستطلاع السريع", 429);
+    }
+    const payload = this.majlisTgUpdatesPayload(hash, row, offset, limit);
+    if (payload.messages.length || timeoutSec <= 0) {
+      this.bumpUsage(payload.messages.length ? "getupdates_full" : "getupdates_empty");
+      return json(payload);
+    }
+    const tag = "majlis-tg-waiter:" + hash;
+    const existing = this.ctx.getWebSockets(tag)
+      .filter((ws) => (ws as any).readyState === 1);
+    if (existing.length) {
+      return err("في قارئ منتظر نشط آخر لنفس البوت — أوقف أحدهما ثم أعد المحاولة", 409);
+    }
+    if (req.headers.get("Upgrade") !== "websocket") {
+      return err("يلزم ترقية WebSocket لانتظار الجلب الفوري", 426);
+    }
+    const pair = new WebSocketPair();
+    this.ctx.acceptWebSocket(pair[1], [tag]);
+    try {
+      (pair[1] as any).serializeAttachment?.({
+        kind: "majlis_tg", token_hash: hash, offset: payload.next_offset, limit,
+        waiter_id: randomHex(8), created: Date.now(), counted: false,
+      });
+    } catch { /* المرفق لازم للإيقاظ؛ غيابه يعني انتهاء بالمهلة فقط */ }
+    return new Response(null, { status: 101, webSocket: pair[0] });
+  }
+  private wakeMajlisTgWaiter(hash: string) {
+    let sockets: WebSocket[] = [];
+    try { sockets = this.ctx.getWebSockets("majlis-tg-waiter:" + hash); } catch { return; }
+    for (const ws of sockets) {
+      try {
+        const att = (ws as any).deserializeAttachment?.() || {};
+        if (att.counted || att.kind !== "majlis_tg") continue;
+        const row = this.majlisTgRowByHash(hash);
+        if (!row) continue;
+        const payload = this.majlisTgUpdatesPayload(
+          hash, row, Number(att.offset || 0), Number(att.limit || 100)
+        );
+        if (!payload.messages.length) continue;
+        this.bumpUsage("getupdates_full");
+        try { (ws as any).serializeAttachment?.({ ...att, counted: true }); } catch { /* تجاهل */ }
+        ws.send(JSON.stringify({ type: "update", payload }));
+        try { ws.close(1000, "update"); } catch { /* مغلق */ }
+      } catch { /* مقبس ميت يُنظف عند إغلاقه */ }
+    }
   }
   private async majlisTelegramSetup(body: any): Promise<Response> {
     const token = validateTelegramToken(body.token);
@@ -2880,6 +2982,9 @@ export class Registry {
       }
       if (path === "/internal/majlis/telegram/setup" && req.method === "POST") {
         return await this.majlisTelegramSetup(await readBody(req));
+      }
+      if (path === "/internal/majlis/telegram/updates" && req.method === "POST") {
+        return await this.majlisTelegramUpdates(req, await readBody(req));
       }
       if (path === "/internal/majlis/telegram/inbox" && req.method === "POST") {
         return await this.majlisTelegramInbox(await readBody(req));
@@ -4620,7 +4725,7 @@ export default {
           diagnostics: "/api/diagnostics", mcp_wizard: true,
           worker_keys: true,
           majlis_webhook: true, majlis_webhook_path: "/majlis/webhook",
-          majlis_telegram: true, majlis_telegram_path: "/majlis/telegram/setup|inbox|send|unlink",
+          majlis_telegram: true, majlis_telegram_path: "/majlis/telegram/setup|inbox|send|unlink|updates",
           support_engine: "turso-mirror+r2-files+fallback-read",
           r2_bound: Boolean(env.FILES_R2),
           r2_bucket: "abd-bot-files",
@@ -4764,6 +4869,76 @@ export default {
       }
       // مراسلة تيليجرام داخل مجلس الوكلاء: التوكن Bearer من التطبيق،
       // يُقارن ببصمته في السجل ولا يُخزَّن أبدًا.
+      // v3.31: جلب فوري لقارئ خارجي — GET بمؤشره الخاص وانتظار طويل،
+      // قراءة فقط لا تستهلك صندوق ديوان/مجلس ولا تحذف الـwebhook.
+      if (path === "/majlis/telegram/updates") {
+        if (req.method === "OPTIONS") {
+          return new Response(null, { status: 204, headers: BOT_CORS_HEADERS });
+        }
+        if (req.method !== "GET") {
+          return botErr("استعمل GET مع توكن بوت تيليجرام في ترويسة Authorization: Bearer", 405);
+        }
+        const token = bearerToken(req).trim();
+        if (!token) {
+          return botErr("توكن بوت تيليجرام مطلوب في ترويسة Authorization: Bearer — لا تحطه بالرابط", 401);
+        }
+        const timeoutSec = Math.min(
+          MAX_LONG_POLL_SECONDS,
+          Math.max(0, Number(url.searchParams.get("timeout") || 0) || 0)
+        );
+        const waitRes = await registryStub(env).fetch(
+          "https://registry/internal/majlis/telegram/updates",
+          {
+            method: "POST",
+            headers: { Upgrade: "websocket", "Content-Type": "application/json" },
+            body: JSON.stringify({
+              token,
+              offset: url.searchParams.get("offset") ?? undefined,
+              limit: url.searchParams.get("limit") ?? undefined,
+              timeout: timeoutSec,
+            }),
+          }
+        );
+        if (waitRes.status !== 101 || !(waitRes as any).webSocket) {
+          const data: any = await waitRes.json().catch(() => ({}));
+          return json(data, waitRes.status || 500, BOT_CORS_HEADERS);
+        }
+        const ws = (waitRes as any).webSocket as WebSocket;
+        ws.accept();
+        const payload = await new Promise<any>((resolve) => {
+          let done = false;
+          const finish = (p: any) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            try { req.signal?.removeEventListener?.("abort", onAbort); } catch { /* تجاهل */ }
+            resolve(p);
+          };
+          const empty = {
+            ok: true, messages: [],
+            next_offset: Math.max(0, Number(url.searchParams.get("offset") || 0) || 0),
+          };
+          const timer = setTimeout(() => {
+            try { ws.close(4000, "timeout"); } catch { /* مغلق */ }
+            finish(empty);
+          }, timeoutSec * 1000);
+          const onAbort = () => {
+            try { ws.close(4002, "client-aborted"); } catch { /* مغلق */ }
+            finish(empty);
+          };
+          if (req.signal?.aborted) { onAbort(); return; }
+          try { req.signal?.addEventListener?.("abort", onAbort); } catch { /* تجاهل */ }
+          ws.addEventListener("message", (ev: any) => {
+            try {
+              const p = JSON.parse(String(ev.data || "{}"));
+              finish(p.payload || empty);
+            } catch { finish(empty); }
+          });
+          ws.addEventListener("close", () => finish(empty));
+          ws.addEventListener("error", () => finish(empty));
+        });
+        return json(payload, 200, BOT_CORS_HEADERS);
+      }
       const majlisTgAction = path.match(/^\/majlis\/telegram\/(setup|inbox|send|unlink)$/);
       if (majlisTgAction) {
         if (req.method === "OPTIONS") {
