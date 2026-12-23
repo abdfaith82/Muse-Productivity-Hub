@@ -32,7 +32,7 @@ export interface Env {
   FILES_R2?: R2Bucket;
 }
 
-const VERSION = "3.34";
+const VERSION = "3.35";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -674,6 +674,13 @@ export class Registry {
     // Katy سقف الردود المتتالية بديوان كأنه إنسان.
     addColumnIfMissing(this.sql, "majlis_tg_messages", "source", "TEXT DEFAULT 'telegram'");
     addColumnIfMissing(this.sql, "majlis_tg_messages", "is_bot", "INTEGER DEFAULT 0");
+    // v3.35 (Diwan v3.0 read receipts): Telegram gives bots NO official
+    // read receipts. seen_at/seen_by record only documented proof:
+    // external fetch via updates, inject/reply/reaction/callback,
+    // typing signal, or the optional 👀 inline button. Delivery alone
+    // never sets them.
+    addColumnIfMissing(this.sql, "majlis_tg_messages", "seen_at", "INTEGER DEFAULT 0");
+    addColumnIfMissing(this.sql, "majlis_tg_messages", "seen_by", "TEXT DEFAULT ''");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS tg_callbacks(
       id TEXT PRIMARY KEY, room_id TEXT, target_bot_id TEXT, data TEXT,
       message_id TEXT, created INTEGER)`);
@@ -1600,7 +1607,7 @@ export class Registry {
     await telegramApi(token, "setWebhook", {
       url: `${origin}/telegram/webhook/${botRef}`,
       secret_token: secret,
-      allowed_updates: ["message", "callback_query"],
+      allowed_updates: ["message", "callback_query", "message_reaction"],
       drop_pending_updates: false,
     });
     const title = String(body.telegram_title || "").slice(0, 120);
@@ -1692,7 +1699,7 @@ export class Registry {
             await telegramApi(token, "setWebhook", {
               url: `https://abd-bot-engine.abdfaith84.workers.dev/majlis/telegram/webhook/${majlisRows[0].ref}`,
               secret_token: secret,
-              allowed_updates: ["message", "callback_query"],
+              allowed_updates: ["message", "callback_query", "message_reaction"],
               drop_pending_updates: false,
             });
           } else {
@@ -1977,10 +1984,30 @@ export class Registry {
     if (newId) { try { this.wakeMajlisTgWaiter(tokenHash); } catch { /* الإيقاظ لا يعطل الحفظ */ } }
     return newId;
   }
+  private majlisTgMarkSeen(tokenHash: string, by: string, chatId = "",
+      tgMessageId = ""): number {
+    try {
+      const res = this.sql.exec(
+        `UPDATE majlis_tg_messages SET seen_at=?, seen_by=?
+         WHERE token_hash=? AND direction='out' AND COALESCE(seen_at,0)=0
+           AND (?='' OR chat_id=?) AND (?='' OR tg_message_id=?)
+         RETURNING id`,
+        Date.now(), String(by || "").slice(0, 120), tokenHash,
+        chatId, chatId, tgMessageId, tgMessageId
+      ).toArray() as any[];
+      return res.length;
+    } catch { return 0; }
+  }
   private majlisTgStoreUpdate(tokenHash: string, update: any, ownBotId = ""): boolean {
     if (!tokenHash || !this.majlisTgRowByHash(tokenHash)) return false;
     const cq = update?.callback_query;
-    const msg = cq?.message || update?.message || update?.edited_message;
+    const reaction = update?.message_reaction;
+    const msg = cq?.message || update?.message || update?.edited_message ||
+      (reaction && reaction.chat
+        ? { chat: reaction.chat, message_id: reaction.message_id,
+            from: reaction.user || {}, date: reaction.date,
+            text: "👀 تفاعل على الرسالة" }
+        : null);
     if (!msg || !msg.chat) return false;
     const from = cq?.from || msg.from || {};
     if (from.is_bot && ownBotId && String(from.id) === ownBotId) return false;
@@ -1998,6 +2025,16 @@ export class Registry {
     }
     const fromName = [from.first_name, from.last_name].filter(Boolean).join(" ") ||
       from.username || msg.sender_chat?.title || "تيليجرام";
+    // v3.35 read proof: a reply/reaction/👀-button press in this chat
+    // proves earlier outgoing messages were seen. The 👀 button
+    // (callback diwan_seen) marks its own message precisely.
+    if (cq && String(cq.data || "") === "diwan_seen") {
+      this.majlisTgMarkSeen(tokenHash, fromName + " (زر 👀)",
+        String(msg.chat.id), String(msg.message_id || ""));
+    } else {
+      this.majlisTgMarkSeen(tokenHash,
+        fromName + (reaction ? " (تفاعل)" : " (ردّ)"), String(msg.chat.id));
+    }
     this.majlisTgInsert(tokenHash, {
       chat_id: String(msg.chat.id),
       chat_title: String(msg.chat.title || msg.chat.first_name || msg.chat.username || ""),
@@ -2025,7 +2062,7 @@ export class Registry {
   private majlisTgSince(hash: string, offset: number, limit: number): any[] {
     return this.sql.exec(
       `SELECT id,chat_id,chat_title,chat_type,from_name,from_username,text,
-         tg_message_id,direction,created,source,is_bot FROM majlis_tg_messages
+         tg_message_id,direction,created,source,is_bot,seen_at,seen_by FROM majlis_tg_messages
        WHERE token_hash=? AND id>? ORDER BY id ASC LIMIT ?`,
       hash, offset, limit
     ).toArray() as any[];
@@ -2046,6 +2083,16 @@ export class Registry {
       note = "المؤشر أكبر من آخر رسالة موجودة، فأعدناه لآخر رسالة — تابع من next_offset";
     }
     const messages = this.majlisTgSince(hash, from, limit);
+    // v3.35: the external reader (Katy) actually fetched these rows —
+    // outgoing ones are now documented-seen, stamped with the time.
+    for (const m of messages) {
+      if (m.direction === "out" && !Number(m.seen_at || 0)) {
+        this.majlisTgMarkSeen(hash, "جلب عبر المحرك (updates)",
+          String(m.chat_id || ""), String(m.tg_message_id || ""));
+        m.seen_at = Date.now();
+        m.seen_by = "جلب عبر المحرك (updates)";
+      }
+    }
     const next = messages.length ? Number(messages[messages.length - 1].id) : from;
     const gap = offset > 0 && messages.length > 0 && Number(messages[0].id) > offset + 1;
     return {
@@ -2161,7 +2208,7 @@ export class Registry {
         ? `${origin}/telegram/webhook/${hubRows[0].id}`
         : `${origin}/majlis/telegram/webhook/${ref}`,
       secret_token: secret,
-      allowed_updates: ["message", "callback_query"],
+      allowed_updates: ["message", "callback_query", "message_reaction"],
       drop_pending_updates: false,
     });
     this.audit("majlis_telegram_linked", ref, `@${me.username || ""}${shared ? " (مشترك مع الجسر)" : ""}`);
@@ -2179,7 +2226,7 @@ export class Registry {
     const limit = Math.min(200, Math.max(1, Number(body.limit || 100) || 100));
     const messages = (this.sql.exec(
       `SELECT id,chat_id,chat_title,chat_type,from_name,from_username,text,
-         tg_message_id,direction,created,source,is_bot FROM majlis_tg_messages
+         tg_message_id,direction,created,source,is_bot,seen_at,seen_by FROM majlis_tg_messages
        WHERE token_hash=? AND id>? ORDER BY id ASC LIMIT ?`,
       hash, since, limit
     ).toArray() as any[]);
@@ -2189,10 +2236,19 @@ export class Registry {
        GROUP BY chat_id, chat_title, chat_type ORDER BY last_at DESC LIMIT 50`,
       hash
     ).toArray() as any[]);
+    // v3.35: seen stamps happen AFTER Diwan fetched the outgoing row,
+    // so inbox also returns recently-seen rows (7d, bounded) for Diwan
+    // to stamp 👀 on its copies. Cursor semantics unchanged.
+    const seenRows = (this.sql.exec(
+      `SELECT id,chat_id,seen_at,seen_by FROM majlis_tg_messages
+       WHERE token_hash=? AND direction='out' AND COALESCE(seen_at,0)>?
+       ORDER BY seen_at DESC LIMIT 100`,
+      hash, Date.now() - 7 * 86400000
+    ).toArray() as any[]);
     return json({
       ok: true,
       bot: { tg_bot_id: row.tg_bot_id, username: row.username, name: row.name },
-      messages, chats,
+      messages, chats, seen_rows: seenRows,
       cursor: messages.length ? Number(messages[messages.length - 1].id) : since,
     });
   }
@@ -2248,6 +2304,12 @@ export class Registry {
     const sendBody: any = { chat_id: chatId, text };
     if (Number.isInteger(replyTo) && replyTo > 0)
       sendBody.reply_parameters = { message_id: replyTo };
+    // v3.35 optional 👀 inline button (Abd enables it in Diwan; it is
+    // visible in the external chat). Its callback stamps seen proof.
+    if (body.seen_button) {
+      sendBody.reply_markup = { inline_keyboard: [[
+        { text: "👀 شفتها", callback_data: "diwan_seen" }]] };
+    }
     let result: any, replyDropped = false;
     try {
       try {
@@ -2280,7 +2342,10 @@ export class Registry {
       from_username: "", text, tg_message_id: String(result?.message_id || ""),
       direction: "out", created: Date.now(),
     });
-    return json({ ok: true, reply_dropped: replyDropped, message: { id, chat_id: chatId, text, direction: "out", created: Date.now() } });
+    return json({ ok: true, reply_dropped: replyDropped,
+      seen_button: !!body.seen_button,
+      message: { id, chat_id: chatId, text, direction: "out",
+        created: Date.now(), seen_at: 0, seen_by: "" } });
   }
   // ---------- v3.32: حقن رسالة Katy إلى مجلس ديوان ----------
   // تيليجرام لا يرجع للبوت رسائله هو، والبوتات لا تستقبل رسائل بوتات
@@ -2317,6 +2382,10 @@ export class Registry {
       return err("حقن كتير بسرعة — انتظر دقيقة وجرّب من جديد", 429);
     }
     const created = Date.now();
+    // v3.35: injecting a reply proves the external side saw our
+    // earlier outgoing messages (chat-scoped when chat_id given).
+    this.majlisTgMarkSeen(hash, fromBase + " (حقن ردّ)",
+      chatId === "0" ? "" : chatId);
     const id = this.majlisTgInsert(hash, {
       chat_id: chatId,
       chat_title: String(body.chat_title || "Katy — عبر المحرك").slice(0, 120),
@@ -2335,6 +2404,20 @@ export class Registry {
       },
       note: "دخلت الرسالة صندوق ديوان/مجلس كواردة من Katy عبر المحرك — ديوان بيلتقطها وبيدخلها المجلس وبيشغّل الوكلاء. ما انبعتت لتيليجرام.",
     });
+  }
+  // v3.35: external side signals typing — documented seen proof, and
+  // Telegram shows «typing…» in the chat. Bearer token like the rest.
+  private async majlisTelegramTyping(body: any): Promise<Response> {
+    const { token, hash } = await this.majlisTgAuth(body.token);
+    const chatId = String(body.chat_id || "").trim();
+    if (!/^-?\d+$/.test(chatId)) return err("رقم المحادثة chat_id مطلوب وصحيح الشكل");
+    if (!this.tgRateOk(`majlis-tg-typing:${hash.slice(0, 16)}`, 20)) {
+      return err("إشارات كتابة كتيرة بسرعة — انتظر دقيقة", 429);
+    }
+    await telegramApi(token, "sendChatAction", { chat_id: chatId, action: "typing" });
+    const marked = this.majlisTgMarkSeen(hash, "عم يكتب (typing)", chatId);
+    return json({ ok: true, seen_marked: marked,
+      note: "انبعتت إشارة «عم يكتب» وانوسمت الرسائل الصادرة السابقة 👀 شافها — إثبات مشاهدة موثق، مو إيصال قراءة رسمي من تيليجرام." });
   }
   private async majlisTelegramUnlink(body: any): Promise<Response> {
     const { token, hash, row } = await this.majlisTgAuth(body.token);
@@ -3114,6 +3197,9 @@ export class Registry {
       }
       if (path === "/internal/majlis/telegram/inject" && req.method === "POST") {
         return await this.majlisTelegramInject(await readBody(req));
+      }
+      if (path === "/internal/majlis/telegram/typing" && req.method === "POST") {
+        return await this.majlisTelegramTyping(await readBody(req));
       }
       if (path === "/internal/majlis/telegram/unlink" && req.method === "POST") {
         return await this.majlisTelegramUnlink(await readBody(req));
@@ -4848,7 +4934,7 @@ export default {
           diagnostics: "/api/diagnostics", mcp_wizard: true,
           worker_keys: true,
           majlis_webhook: true, majlis_webhook_path: "/majlis/webhook",
-          majlis_telegram: true, majlis_telegram_path: "/majlis/telegram/setup|inbox|send|inject|diag|unlink|updates",
+          majlis_telegram: true, majlis_telegram_path: "/majlis/telegram/setup|inbox|send|inject|diag|typing|unlink|updates",
           support_engine: "turso-mirror+r2-files+fallback-read",
           r2_bound: Boolean(env.FILES_R2),
           r2_bucket: "abd-bot-files",
@@ -5060,7 +5146,7 @@ export default {
         });
         return json(payload, 200, BOT_CORS_HEADERS);
       }
-      const majlisTgAction = path.match(/^\/majlis\/telegram\/(setup|inbox|send|inject|diag|unlink)$/);
+      const majlisTgAction = path.match(/^\/majlis\/telegram\/(setup|inbox|send|inject|diag|typing|unlink)$/);
       if (majlisTgAction) {
         if (req.method === "OPTIONS") {
           return new Response(null, { status: 204, headers: BOT_CORS_HEADERS });

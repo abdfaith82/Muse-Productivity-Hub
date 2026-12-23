@@ -6,19 +6,19 @@ const src = readFileSync(new URL("../src/worker.ts", import.meta.url), "utf8");
 
 // فحوص سورس: مسار عام وداخلي، مصادقة بصمة، وسم مصدر، إيقاظ، لا تيليجرام
 assert(src.includes('path === "/internal/majlis/telegram/inject"'), "internal route");
-assert(src.includes("(setup|inbox|send|inject|diag|unlink)"), "public route");
+assert(src.includes("(setup|inbox|send|inject|diag|typing|unlink)"), "public route");
 assert(src.includes("majlisTelegramInject"), "handler");
 assert(/majlisTelegramInject[\s\S]{0,400}majlisTgAuth\(body\.token\)/.test(src), "fingerprint auth");
 assert(src.includes('source: "injected"'), "source tag");
 assert(src.includes("is_bot: 1"), "bot flag keeps streak cap");
 assert(src.includes("عبر المحرك"), "honest from_name label");
 const injectBody = src.slice(src.indexOf("majlisTelegramInject(body"),
-  src.indexOf("majlisTelegramUnlink(body"));
+  src.indexOf("majlisTelegramTyping(body"));
 assert(injectBody.length > 500, "inject body found");
 assert(!injectBody.includes("telegramApi("), "never sent to Telegram");
 assert(!injectBody.includes("deleteWebhook"), "webhook untouched");
 assert(src.includes("majlis-tg-inject:"), "rate limit key");
-assert(src.includes("source,is_bot FROM majlis_tg_messages"), "inbox+updates expose source");
+assert(src.includes("source,is_bot,seen_at,seen_by FROM majlis_tg_messages"), "inbox+updates expose source");
 
 // محاكاة قواعد الحقن بنفس منطق majlisTelegramInject
 function inject(box, body, authed = true) {
