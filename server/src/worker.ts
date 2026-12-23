@@ -32,7 +32,7 @@ export interface Env {
   FILES_R2?: R2Bucket;
 }
 
-const VERSION = "3.31";
+const VERSION = "3.32";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -670,6 +670,10 @@ export class Registry {
       id INTEGER PRIMARY KEY AUTOINCREMENT, token_hash TEXT, chat_id TEXT,
       chat_title TEXT, chat_type TEXT, from_name TEXT, from_username TEXT,
       text TEXT, tg_message_id TEXT, direction TEXT DEFAULT 'in', created INTEGER)`);
+    // v3.32: مصدر الرسالة (telegram/injected) وعلامة بوت حتى لا يصفّر حقن
+    // Katy سقف الردود المتتالية بديوان كأنه إنسان.
+    addColumnIfMissing(this.sql, "majlis_tg_messages", "source", "TEXT DEFAULT 'telegram'");
+    addColumnIfMissing(this.sql, "majlis_tg_messages", "is_bot", "INTEGER DEFAULT 0");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS tg_callbacks(
       id TEXT PRIMARY KEY, room_id TEXT, target_bot_id TEXT, data TEXT,
       message_id TEXT, created INTEGER)`);
@@ -1950,13 +1954,14 @@ export class Registry {
   private majlisTgInsert(tokenHash: string, m: any): number {
     const res = this.sql.exec(
       `INSERT INTO majlis_tg_messages(token_hash,chat_id,chat_title,chat_type,
-         from_name,from_username,text,tg_message_id,direction,created)
-       VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+         from_name,from_username,text,tg_message_id,direction,created,source,is_bot)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
       tokenHash, String(m.chat_id || ""), String(m.chat_title || "").slice(0, 120),
       String(m.chat_type || ""), String(m.from_name || "").slice(0, 120),
       String(m.from_username || "").slice(0, 64), String(m.text || "").slice(0, 4096),
       String(m.tg_message_id || ""), m.direction === "out" ? "out" : "in",
-      Number(m.created || Date.now())
+      Number(m.created || Date.now()),
+      m.source === "injected" ? "injected" : "telegram", m.is_bot ? 1 : 0
     ).toArray() as any[];
     // سقف وتنظيف: آخر 500 رسالة و30 يومًا لكل بوت، بلا مسح كامل متكرر.
     try {
@@ -2020,7 +2025,7 @@ export class Registry {
   private majlisTgSince(hash: string, offset: number, limit: number): any[] {
     return this.sql.exec(
       `SELECT id,chat_id,chat_title,chat_type,from_name,from_username,text,
-         tg_message_id,direction,created FROM majlis_tg_messages
+         tg_message_id,direction,created,source,is_bot FROM majlis_tg_messages
        WHERE token_hash=? AND id>? ORDER BY id ASC LIMIT ?`,
       hash, offset, limit
     ).toArray() as any[];
@@ -2174,7 +2179,7 @@ export class Registry {
     const limit = Math.min(200, Math.max(1, Number(body.limit || 100) || 100));
     const messages = (this.sql.exec(
       `SELECT id,chat_id,chat_title,chat_type,from_name,from_username,text,
-         tg_message_id,direction,created FROM majlis_tg_messages
+         tg_message_id,direction,created,source,is_bot FROM majlis_tg_messages
        WHERE token_hash=? AND id>? ORDER BY id ASC LIMIT ?`,
       hash, since, limit
     ).toArray() as any[]);
@@ -2224,6 +2229,60 @@ export class Registry {
       direction: "out", created: Date.now(),
     });
     return json({ ok: true, message: { id, chat_id: chatId, text, direction: "out", created: Date.now() } });
+  }
+  // ---------- v3.32: حقن رسالة Katy إلى مجلس ديوان ----------
+  // تيليجرام لا يرجع للبوت رسائله هو، والبوتات لا تستقبل رسائل بوتات
+  // أخرى بالمجموعات، فإرسال Katy باسم أي بوت لا يصل مجلس ديوان عبر
+  // الـwebhook أبدًا. الحقن يضع رسالتها بصندوق الوارد كواردة نظامية
+  // موسومة source=injected وis_bot=1، فيلتقطها ديوان ويدخلها المجلس
+  // بشارة 📥 ويشغّل الوكلاء، وتظهر بنقطة updates وتوقظ المنتظرين
+  // (majlisTgInsert). لا تُرسل لتيليجرام ولا يُحذف الـwebhook.
+  private async majlisTelegramInject(body: any): Promise<Response> {
+    const { hash, row } = await this.majlisTgAuth(body.token);
+    if (body.direction !== undefined && String(body.direction) !== "in") {
+      return err("الحقن وارد فقط direction=in — ما في حقن رسائل صادرة باسم ديوان", 400);
+    }
+    const text = String(body.text || "").trim();
+    if (!text) return err("نص الرسالة text مطلوب ومش فاضي", 400);
+    if (text.length > 4096) return err("الرسالة أطول من حد تيليجرام (4096 حرف) — قصّرها أو قسّمها", 413);
+    // chat_id اختياري: إن مرّرته Katy من رسائل updates يدخل المجلس
+    // المثبّت على تلك المحادثة، وإن غاب فصفر يعني «أي محادثة واردة»
+    // بديوان ولا يُلتقط كمحادثة صالحة للإرسال الخارجي.
+    let chatId = "0";
+    if (body.chat_id !== undefined && body.chat_id !== null && String(body.chat_id).trim() !== "") {
+      chatId = String(body.chat_id).trim();
+      if (!/^-?\d{1,20}$/.test(chatId) || Number(chatId) === 0) {
+        return err("رقم المحادثة chat_id لازم يكون رقماً صحيحاً غير صفر، أو اتركه فارغاً", 400);
+      }
+    }
+    const fromBase = String(body.from_name || "Katy").trim().slice(0, 60) || "Katy";
+    if (/^(عبد|abd|أنت|انت|you)$/i.test(fromBase)) {
+      return err("اسم المرسل from_name ما بيصير ينتحل عبد — اكتب اسمك الحقيقي", 400);
+    }
+    // وسم صادق دائم بالعرض بديوان حتى بلا تحديث تطبيق.
+    const fromName = fromBase.includes("عبر المحرك") ? fromBase : `${fromBase} (عبر المحرك)`;
+    if (!this.tgRateOk(`majlis-tg-inject:${hash.slice(0, 16)}`, 20)) {
+      return err("حقن كتير بسرعة — انتظر دقيقة وجرّب من جديد", 429);
+    }
+    const created = Date.now();
+    const id = this.majlisTgInsert(hash, {
+      chat_id: chatId,
+      chat_title: String(body.chat_title || "Katy — عبر المحرك").slice(0, 120),
+      chat_type: "injected", from_name: fromName, from_username: "",
+      text, tg_message_id: "", direction: "in", created,
+      source: "injected", is_bot: 1,
+    });
+    this.audit("majlis_telegram_injected", String(row.ref || ""),
+      `@${row.username || ""} len=${text.length}`);
+    return json({
+      ok: true,
+      message: {
+        id, chat_id: chatId, chat_title: String(body.chat_title || "Katy — عبر المحرك"),
+        from_name: fromName, text, direction: "in", source: "injected",
+        is_bot: 1, created,
+      },
+      note: "دخلت الرسالة صندوق ديوان/مجلس كواردة من Katy عبر المحرك — ديوان بيلتقطها وبيدخلها المجلس وبيشغّل الوكلاء. ما انبعتت لتيليجرام.",
+    });
   }
   private async majlisTelegramUnlink(body: any): Promise<Response> {
     const { token, hash, row } = await this.majlisTgAuth(body.token);
@@ -2997,6 +3056,9 @@ export class Registry {
       }
       if (path === "/internal/majlis/telegram/send" && req.method === "POST") {
         return await this.majlisTelegramSend(await readBody(req));
+      }
+      if (path === "/internal/majlis/telegram/inject" && req.method === "POST") {
+        return await this.majlisTelegramInject(await readBody(req));
       }
       if (path === "/internal/majlis/telegram/unlink" && req.method === "POST") {
         return await this.majlisTelegramUnlink(await readBody(req));
@@ -4731,7 +4793,7 @@ export default {
           diagnostics: "/api/diagnostics", mcp_wizard: true,
           worker_keys: true,
           majlis_webhook: true, majlis_webhook_path: "/majlis/webhook",
-          majlis_telegram: true, majlis_telegram_path: "/majlis/telegram/setup|inbox|send|unlink|updates",
+          majlis_telegram: true, majlis_telegram_path: "/majlis/telegram/setup|inbox|send|inject|unlink|updates",
           support_engine: "turso-mirror+r2-files+fallback-read",
           r2_bound: Boolean(env.FILES_R2),
           r2_bucket: "abd-bot-files",
@@ -4943,7 +5005,7 @@ export default {
         });
         return json(payload, 200, BOT_CORS_HEADERS);
       }
-      const majlisTgAction = path.match(/^\/majlis\/telegram\/(setup|inbox|send|unlink)$/);
+      const majlisTgAction = path.match(/^\/majlis\/telegram\/(setup|inbox|send|inject|unlink)$/);
       if (majlisTgAction) {
         if (req.method === "OPTIONS") {
           return new Response(null, { status: 204, headers: BOT_CORS_HEADERS });
