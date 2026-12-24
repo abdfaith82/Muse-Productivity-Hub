@@ -32,7 +32,7 @@ export interface Env {
   FILES_R2?: R2Bucket;
 }
 
-const VERSION = "3.37";
+const VERSION = "3.38";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -2377,7 +2377,12 @@ export class Registry {
     const chatId = String(body.chat_id || "").trim();
     const text = String(body.text || "").trim();
     if (!/^-?\d+$/.test(chatId)) return err("رقم المحادثة chat_id مطلوب وصحيح الشكل");
-    if (!text) return err("الرسالة فاضية");
+    // v3.38 (Diwan v3.5): Abd's attachment goes OUT through his bot —
+    // sendPhoto/Video/Audio/Document with the text as caption.
+    let attachments: any[] = [];
+    try { attachments = sanitizeAttachments(body.attachments); }
+    catch (e: any) { return err(e.message, e.status || 400); }
+    if (!text && !attachments.length) return err("الرسالة فاضية");
     if (text.length > 4096) return err("الرسالة أطول من حد تيليجرام (4096 حرف) — قصّرها", 413);
     if (!this.tgRateOk(`majlis-tg-send:${hash.slice(0, 16)}`, 20)) {
       return err("رسائل كتيرة بسرعة — انتظر دقيقة وجرّب من جديد", 429);
@@ -2398,7 +2403,36 @@ export class Registry {
     }
     let result: any, replyDropped = false;
     try {
-      try {
+      if (attachments.length) {
+        let first = true;
+        for (const a of attachments) {
+          const method = a.kind === "image" ? "sendPhoto"
+            : a.kind === "video" ? "sendVideo"
+            : a.kind === "audio" ? "sendAudio" : "sendDocument";
+          const field = method === "sendPhoto" ? "photo"
+            : method === "sendVideo" ? "video"
+            : method === "sendAudio" ? "audio" : "document";
+          const payload: any = { chat_id: chatId, [field]: a.url };
+          if (first && text) payload.caption = text.slice(0, 1024);
+          if (first && sendBody.reply_parameters)
+            payload.reply_parameters = sendBody.reply_parameters;
+          try {
+            result = await telegramApi(token, method, payload);
+          } catch (e0: any) {
+            if (payload.reply_parameters &&
+                /message to be replied|reply.*not found|message_id_invalid/i
+                  .test(String(e0.message || ""))) {
+              delete payload.reply_parameters;
+              replyDropped = true;
+              result = await telegramApi(token, method, payload);
+            } else throw e0;
+          }
+          first = false;
+        }
+        if (text.length > 1024)
+          result = await telegramApi(token, "sendMessage",
+            { chat_id: chatId, text });
+      } else try {
         result = await telegramApi(token, "sendMessage", sendBody);
       } catch (e0: any) {
         if (sendBody.reply_parameters &&
@@ -2426,14 +2460,14 @@ export class Registry {
       chat_id: chatId, chat_title: String(body.chat_title || ""),
       chat_type: String(body.chat_type || ""), from_name: "أنت (من المجلس)",
       from_username: "", text, tg_message_id: String(result?.message_id || ""),
-      direction: "out", created: Date.now(),
+      direction: "out", created: Date.now(), attachments,
       context: ["private","group"].includes(String(body.context||""))
         ? String(body.context) : (Number(chatId) > 0 ? "private" : "group"),
       request_id: String(body.request_id || "").slice(0, 80),
     });
     return json({ ok: true, reply_dropped: replyDropped,
       seen_button: !!body.seen_button,
-      message: { id, chat_id: chatId, text, direction: "out",
+      message: { id, chat_id: chatId, text, direction: "out", attachments,
         context: ["private","group"].includes(String(body.context||""))
           ? String(body.context) : (Number(chatId) > 0 ? "private" : "group"),
         request_id: String(body.request_id || "").slice(0, 80),
@@ -2559,7 +2593,20 @@ export class Registry {
     if (ATTACH_BLOCKED_EXTS.includes(ext))
       return err(`نوع الملف .${ext} تنفيذي ومرفوض أماناً — ابعته مضغوطاً zip إذا لازم`, 400);
     const mime = String(url.searchParams.get("mime") || "application/octet-stream").slice(0, 120);
-    const buf = new Uint8Array(await req.arrayBuffer());
+    // v3.38: Diwan uploads Abd's file to store it (mode=store, base64
+    // body from the app bridge) and then sends it out through the bot
+    // — no inject, so it never lands in the council as a fake incoming.
+    let buf: Uint8Array;
+    if (url.searchParams.get("b64") === "1") {
+      const b64 = (await req.text()).replace(/\s/g, "");
+      try {
+        const bin = atob(b64);
+        buf = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
+      } catch { return err("بيانات الملف base64 غير صالحة", 400); }
+    } else {
+      buf = new Uint8Array(await req.arrayBuffer());
+    }
     if (!buf.length) return err("الملف فاضي", 400);
     if (buf.length > ATTACH_UPLOAD_MAX_BYTES)
       return err("الملف أكبر من حد الرفع للمحرك (١٠ ميغابايت) — ابعته برابط https بحقل attachments بدل الرفع", 413);
@@ -2590,6 +2637,10 @@ export class Registry {
     const origin = String(url.searchParams.get("origin") || "").replace(/\/$/, "");
     const fileUrl = `${origin}/file/${id}/${encodeURIComponent(name)}`;
     const attachment = { url: fileUrl, name, kind, mime, size: buf.length };
+    if (url.searchParams.get("mode") === "store") {
+      return json({ ok: true, attachment,
+        note: "انخزّن الملف بمحركك (بينمسح بعد ٣٠ يوماً) بلا حقن — جاهز ينبعت عبر بوتك لمحادثته." });
+    }
     const injectRes = await this.majlisTelegramInject({
       token,
       text: url.searchParams.get("text") || "",
@@ -4344,6 +4395,51 @@ async function handleBotApi(
           id: fileId, bot_id: bot.id, kind: spec.kind, file_name: fileName, mime, size, url: "",
           storage: storedOnR2 ? "r2" : "sqlite",
           r2_key: storedOnR2 ? r2Key : "",
+        }));
+        if (!created.data.ok) return botErr("تعذر حفظ الملف في المحرك", 500, rateHeaders);
+        if (!storedOnR2) {
+          const CHUNK = 262144;
+          for (let i = 0, idx = 0; i < bytes.length; i += CHUNK, idx++) {
+            const res = await registryStub(env).fetch(
+              `https://registry/internal/files/${fileId}/chunk?idx=${idx}`,
+              { method: "POST", body: bytes.slice(i, i + CHUNK) }
+            );
+            if (!res.ok) return botErr("تعذر حفظ أجزاء الملف في المحرك", 500, rateHeaders);
+          }
+        }
+        fileUrl = `${url.origin}/file/${fileId}/${encodeURIComponent(fileName)}`;
+      } else if (typeof rawValue === "string" &&
+          /^data:[^;]+;base64,/i.test(rawValue.trim())) {
+        // v3.38 (Diwan v3.5): Abd's own file from his phone as data URL.
+        const m = rawValue.trim().match(/^data:([^;]+);base64,(.*)$/s)!;
+        mime = m[1].slice(0, 120);
+        let bytes: Uint8Array;
+        try {
+          const bin = atob(m[2].replace(/\s/g, ""));
+          bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        } catch { return botErr("بيانات الملف base64 غير صالحة", 400, rateHeaders); }
+        size = bytes.length;
+        if (!size) return botErr("الملف المرفوع فارغ", 400, rateHeaders);
+        if (size > spec.maxBytes)
+          return botErr(`${spec.label} أكبر من الحد ${Math.round(spec.maxBytes / 1048576)} ميغابايت`, 413, rateHeaders);
+        const givenName = String(body.file_name || "");
+        const ext = extOf(givenName) ||
+          Object.keys(MIME_BY_EXT).find(k => MIME_BY_EXT[k] === mime) || "";
+        checkKind(ext, mime);
+        fileName = safeFileName(givenName, spec.kind, ext);
+        fileId = randomHex(16);
+        let storedOnR2 = false;
+        const r2Key = `files/${fileId}/${fileName}`;
+        if (env.FILES_R2) {
+          try {
+            await env.FILES_R2.put(r2Key, bytes, { httpMetadata: { contentType: mime } });
+            storedOnR2 = true;
+          } catch { storedOnR2 = false; }
+        }
+        const created = await registryCall(env, "/internal/files", postJson({
+          id: fileId, bot_id: bot.id, kind: spec.kind, file_name: fileName, mime, size, url: "",
+          storage: storedOnR2 ? "r2" : "sqlite", r2_key: storedOnR2 ? r2Key : "",
         }));
         if (!created.data.ok) return botErr("تعذر حفظ الملف في المحرك", 500, rateHeaders);
         if (!storedOnR2) {
