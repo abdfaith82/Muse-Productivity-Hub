@@ -5486,27 +5486,52 @@ export default {
         if (req.method !== "POST") return botErr("استعمل POST multipart مع توكن البوت في Authorization: Bearer", 405);
         const token = bearerToken(req).trim();
         if (!token) return botErr("توكن بوت تيليجرام مطلوب في ترويسة Authorization: Bearer — لا تحطه بالرابط", 401);
-        let form: FormData;
-        try { form = await req.formData(); }
-        catch { return botErr("الطلب لازم يكون multipart/form-data وفيه حقل file", 400); }
-        const file = form.get("file");
-        if (!file || typeof file === "string")
-          return botErr("حقل file مطلوب (الملف نفسه)", 400);
-        const f = file as File;
-        if (f.size > ATTACH_UPLOAD_MAX_BYTES)
-          return botErr("الملف أكبر من حد الرفع للمحرك (١٠ ميغابايت) — ابعته برابط https بحقل attachments بنقطة inject", 413);
-        const q = new URLSearchParams({
-          name: f.name || "ملف", mime: f.type || "application/octet-stream",
-          origin: url.origin,
-        });
-        for (const k of ["text", "chat_id", "chat_title", "from_name"]) {
-          const v = form.get(k);
-          if (typeof v === "string" && v) q.set(k, v.slice(0, 4096));
+        // v3.38: Diwan app bridge sends JSON {name,mime,data_base64,
+        // mode:"store"}; Katy/scripts keep multipart file upload.
+        let upName = "ملف", upMime = "application/octet-stream";
+        let upBytes: ArrayBuffer | Uint8Array;
+        const q = new URLSearchParams({ origin: url.origin });
+        if ((req.headers.get("Content-Type") || "").includes("application/json")) {
+          const body = await readBody(req);
+          upName = String(body.name || "ملف").slice(0, 180);
+          upMime = String(body.mime || upMime).slice(0, 120);
+          const b64 = String(body.data_base64 || "").replace(/\s/g, "");
+          if (!b64) return botErr("data_base64 مطلوب برفع JSON", 400);
+          try {
+            const bin = atob(b64);
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            upBytes = bytes;
+          } catch { return botErr("data_base64 غير صالح", 400); }
+          for (const k of ["text", "chat_id", "chat_title", "from_name",
+                           "context", "request_id", "mode"]) {
+            const v = body[k];
+            if (typeof v === "string" && v) q.set(k, v.slice(0, 4096));
+          }
+        } else {
+          let form: FormData;
+          try { form = await req.formData(); }
+          catch { return botErr("الطلب لازم يكون multipart/form-data وفيه حقل file، أو JSON فيه data_base64", 400); }
+          const file = form.get("file");
+          if (!file || typeof file === "string")
+            return botErr("حقل file مطلوب (الملف نفسه)", 400);
+          const f = file as File;
+          upName = f.name || "ملف";
+          upMime = f.type || upMime;
+          upBytes = await f.arrayBuffer();
+          for (const k of ["text", "chat_id", "chat_title", "from_name",
+                           "context", "request_id", "mode"]) {
+            const v = form.get(k);
+            if (typeof v === "string" && v) q.set(k, v.slice(0, 4096));
+          }
         }
+        if (upBytes.byteLength > ATTACH_UPLOAD_MAX_BYTES)
+          return botErr("الملف أكبر من حد الرفع للمحرك (١٠ ميغابايت) — ابعته برابط https بحقل attachments بنقطة inject", 413);
+        q.set("name", upName); q.set("mime", upMime);
         const res = await registryStub(env).fetch(
           `https://registry/internal/majlis/telegram/upload?${q}`,
           { method: "POST", headers: { "X-Majlis-Tg-Token": token },
-            body: await f.arrayBuffer() }
+            body: upBytes as any }
         );
         const data: any = await res.json().catch(() => ({}));
         return json(data, res.status || 500, BOT_CORS_HEADERS);
