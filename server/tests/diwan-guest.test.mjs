@@ -6,7 +6,7 @@ const src = readFileSync(new URL("../src/worker.ts", import.meta.url), "utf8");
 
 // source checks: routes, hashed tokens, approval gate, isolation, caps
 for (const marker of [
-  '"/diwan/guest/create|join|post|read|owner|decide|push|revoke"',
+  '"/diwan/guest/create|join|post|read|owner|decide|push|revoke|page"',
   "guest_invites", "guest_messages", "invite_hash", "owner_hash",
   "guestCreate", "guestJoin", "guestRead", "guestPost", "guestOwner",
   "guestDecide", "guestPush", "guestRevoke", "guestExpire",
@@ -175,3 +175,16 @@ e3.join(G, "ضيف"); e3.decide(O, true);
 assert.equal(e3.post(G, "بعد البقاء").status, 410, "stay ended");
 
 console.log("diwan guest engine tests: ALL PASSED");
+
+// v3.41 human guest: same machinery, browser page, fragment token.
+for (const marker of [
+  "guestHumanPage", "/diwan/guest/page", "diwan_human_guest",
+  "👤 ضيف مجلس عبد", "location.hash", "sessionStorage",
+  "في انتظار موافقة عبد", "kind === \"human\"",
+]) assert(src.includes(marker), "human marker " + marker);
+assert(!src.includes("searchParams.get(\"t\")"), "token never from query");
+const pageBody = src.slice(src.indexOf("function guestHumanPage"),
+  src.indexOf("export default"));
+assert(pageBody.includes("Authorization"), "page sends token in header");
+assert(!pageBody.includes("telegramApi("), "human page never touches Telegram/Katy");
+console.log("diwan human guest engine checks PASSED");

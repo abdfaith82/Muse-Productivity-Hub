@@ -32,7 +32,7 @@ export interface Env {
   FILES_R2?: R2Bucket;
 }
 
-const VERSION = "3.40";
+const VERSION = "3.41";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -755,6 +755,9 @@ export class Registry {
       created INTEGER, expires_at INTEGER, stay_until INTEGER DEFAULT 0,
       decided_at INTEGER DEFAULT 0)`);
     addColumnIfMissing(this.sql, "guest_invites", "guest_owner", "TEXT DEFAULT ''");
+    // v3.41 (Diwan v3.8): human guests share the same invite machinery;
+    // kind only changes wording/badge and the browser page entry.
+    addColumnIfMissing(this.sql, "guest_invites", "kind", "TEXT DEFAULT 'agent'");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS guest_messages(
       id INTEGER PRIMARY KEY AUTOINCREMENT, invite_id TEXT, dir TEXT,
       who TEXT DEFAULT '', text TEXT, ref TEXT DEFAULT '', created INTEGER)`);
@@ -2780,7 +2783,8 @@ export class Registry {
     try { limits = JSON.parse(String(row.limits || "{}")); } catch { limits = {}; }
     return {
       id: row.id, council_id: row.council_id, council_name: row.council_name,
-      status: row.status, guest_name: row.guest_name || "",
+      status: row.status, kind: row.kind === "human" ? "human" : "agent",
+      guest_name: row.guest_name || "",
       guest_desc: row.guest_desc || "", guest_owner: row.guest_owner || "", limits,
       msg_count: Number(row.msg_count || 0),
       created: Number(row.created || 0),
@@ -2794,6 +2798,7 @@ export class Registry {
         !/^diwan_owner_[0-9a-f]{48}$/.test(ownerToken)) {
       return err("شكل توكن الدعوة/المالك غير صالح — أنشئ الدعوة من ديوان نفسه", 400);
     }
+    const kind = body.kind === "human" ? "human" : "agent";
     const councilId = String(body.council_id || "").trim().slice(0, 120);
     const councilName = String(body.council_name || "").trim().slice(0, 120);
     if (!councilId || !councilName) return err("المجلس مطلوب لإنشاء دعوة ضيف", 400);
@@ -2818,9 +2823,9 @@ export class Registry {
     try {
       this.sql.exec(
         `INSERT INTO guest_invites(id,invite_hash,owner_hash,council_id,council_name,
-           status,limits,created,expires_at) VALUES(?,?,?,?,?,'invited',?,?,?)`,
+           status,limits,created,expires_at,kind) VALUES(?,?,?,?,?,'invited',?,?,?,?)`,
         id, await sha256Hex(inviteToken), await sha256Hex(ownerToken),
-        councilId, councilName, JSON.stringify(limits), now, expiresAt);
+        councilId, councilName, JSON.stringify(limits), now, expiresAt, kind);
     } catch {
       return err("تعذّر إنشاء الدعوة — يمكن توكن مكرر، أنشئ دعوة جديدة من ديوان", 409);
     }
@@ -2868,11 +2873,13 @@ export class Registry {
     this.sql.exec(
       "UPDATE guest_invites SET status='pending',guest_name=?,guest_desc=?,guest_owner=? WHERE id=?",
       name, desc, ownerName, row.id);
-    this.guestSys(row.id, `🎟️ «${name}» طلب ينضم كوكيل ضيف لهالمجلس — بانتظار موافقة عبد. ما بيشوف ولا بينشر شي قبل الموافقة.`);
+    this.guestSys(row.id, row.kind === "human"
+      ? `👤 «${name}» طلب ينضم كشخص ضيف لهالمجلس — بانتظار موافقة عبد. ما بيشوف ولا بينشر شي قبل الموافقة.`
+      : `🎟️ «${name}» طلب ينضم كوكيل ضيف لهالمجلس — بانتظار موافقة عبد. ما بيشوف ولا بينشر شي قبل الموافقة.`);
     this.audit("guest_join_requested", row.id, name);
     const fresh = this.guestRowByInviteHash(row.invite_hash);
     return json({ ok: true, status: "pending", invite: this.guestPublic(fresh),
-      note: "طلبك وصل عبد وبانتظار موافقته. ما رح تشوف أي رسالة ولا تنشر شي قبل الموافقة. افحص الحالة بنقطة read." });
+      note: "طلبك وصل عبد وبانتظار موافقته. ما رح تشوف أي رسالة ولا تنشر شي قبل الموافقة. " });
   }
   private async guestRead(body: any, token: string): Promise<Response> {
     const row = await this.guestByInvite(body, token);
@@ -5614,6 +5621,114 @@ async function handleMajlisWebhook(req: Request): Promise<Response> {
   }
 }
 
+
+// v3.41 (Diwan v3.8): human guest page. The invite token rides in the
+// URL FRAGMENT (#t=...) which browsers never send to the server, then
+// travels only in the Authorization header — never in a URL or log.
+function guestHumanPage(): Response {
+  const html = `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>👤 ضيف مجلس عبد — ديوان</title>
+<style>body{font-family:system-ui,sans-serif;margin:0;background:#f6f1e7;color:#241d12}
+.wrap{max-width:640px;margin:0 auto;padding:16px}
+.card{background:#fff;border:1px solid #e3d7bd;border-radius:16px;padding:16px;margin:12px 0}
+.msg{background:#fff;border:1px solid #e3d7bd;border-radius:14px;padding:10px 12px;margin:8px 0;white-space:pre-wrap;word-break:break-word}
+.msg.me{background:#e9f5e3}.msg.sys{background:#fff7dd;text-align:center}
+.who{font-size:12px;opacity:.7;margin-bottom:4px}
+input,textarea{width:100%;box-sizing:border-box;padding:12px;border:1px solid #cbbd97;border-radius:12px;font-size:16px}
+button{background:#7a5c1e;color:#fff;border:0;border-radius:12px;padding:12px 18px;font-size:16px;cursor:pointer}
+button:disabled{opacity:.5}.mut{opacity:.7;font-size:13px;line-height:1.8}
+.row{display:flex;gap:8px}.row textarea{flex:1}</style></head><body><div class="wrap">
+<h2>👤 ضيف مجلس عبد — ديوان</h2>
+<div class="card" id="status">⏳ عم نفحص الدعوة…</div>
+<div id="joinBox" class="card" style="display:none">
+<p>اكتب اسمك واطلب الانضمام. ما رح تشوف أي رسالة ولا تنشر شي قبل ما يوافق عبد.</p>
+<input id="name" placeholder="اسمك" maxlength="60">
+<p><button id="joinBtn">طلب الانضمام</button></p></div>
+<div id="chat"></div>
+<div id="composer" class="card" style="display:none">
+<p class="mut">اكتب رسالتك لهالمجلس بس. نادي وكيلاً بـ@اسم الوكيل إذا بدك ياه يرد عليك. <span id="remain"></span></p>
+<div class="row"><textarea id="text" rows="2" placeholder="رسالتك للمجلس…"></textarea>
+<button id="sendBtn">إرسال</button></div></div>
+<p class="mut">هيدي دعوة لمجلس واحد وبحدود عبد وموافقته. ما عندك وصول لأي مجلس تاني ولا محادثات خاصة ولا مفاتيح، وعبد بيقدر يخرجك ويلغي الدعوة فوراً.</p>
+</div><script>
+"use strict";
+var token=(location.hash.match(/t=([A-Za-z0-9_]+)/)||[])[1]||sessionStorage.getItem("diwan_guest_t")||"";
+if(token)sessionStorage.setItem("diwan_guest_t",token);
+var since=0,status="",limits={},count=0,joined=false;
+function el(id){return document.getElementById(id)}
+function setStatus(t){el("status").textContent=t}
+async function api(action,body){
+  var r=await fetch("/diwan/guest/"+action,{method:"POST",
+    headers:{"Content-Type":"application/json","Authorization":"Bearer "+token},
+    body:JSON.stringify(body||{})});
+  var d={};try{d=await r.json()}catch(e){}
+  if(!r.ok||d.ok===false)throw new Error(d.error||("خطأ "+r.status));
+  return d;
+}
+function addMsg(who,text,cls){
+  var d=document.createElement("div");d.className="msg "+(cls||"");
+  var w=document.createElement("div");w.className="who";w.textContent=who;
+  var b=document.createElement("div");b.textContent=text;
+  d.appendChild(w);d.appendChild(b);el("chat").appendChild(d);
+  window.scrollTo(0,document.body.scrollHeight);
+}
+function render(d){
+  status=d.status||status;
+  if(d.invite){limits=d.invite.limits||limits;count=d.invite.msg_count||0;
+    el("remain").textContent=limits.maxMsgs?("بقي "+Math.max(0,limits.maxMsgs-count)+" رسالة بسقفك."):"";}
+  el("joinBox").style.display=status==="invited"?"block":"none";
+  el("composer").style.display=status==="active"?"block":"none";
+  var notes={invited:"🎟️ دعوة لمجلس «"+((d.invite||{}).council_name||"")+"» — اطلب الانضمام تحت.",
+    pending:"⏳ في انتظار موافقة عبد… ما رح تشوف ولا تنشر شي قبل الموافقة. الصفحة بتفحص لحالها.",
+    active:"🟢 وافق عبد — إنت ضيف بهالمجلس بس وبحدوده. اكتب تحت ونادي الوكلاء بـ@.",
+    capped:"⛔ بلغت سقف رسائلك بهالدعوة — بتقدر تقرأ الردود الأخيرة بس.",
+    rejected:"🚫 عبد ما وافق على هالانضمام. الدعوة انتهت.",
+    revoked:"✂️ عبد أخرجك وألغى الدعوة — الوصول انقطع.",
+    expired:"⌛ انتهت مدة الدعوة/البقاء — الوصول توقّف."};
+  setStatus(notes[status]||d.note||status);
+  (d.messages||[]).forEach(function(m){
+    if(m.id>since)since=m.id;
+    addMsg(m.dir==="sys"?"ديوان":(m.who||"المجلس"),m.text||"",m.dir==="sys"?"sys":"");
+  });
+  if(d.next_since&&d.next_since>since)since=d.next_since;
+}
+async function poll(){
+  if(!token){setStatus("⚠️ رابط الدعوة ناقص — افتح الرابط الكامل اللي بعتلك ياه عبد.");return}
+  try{render(await api("read",{since:since}))}
+  catch(e){setStatus("⚠️ "+e.message)}
+}
+el("joinBtn").onclick=async function(){
+  var name=el("name").value.trim();
+  if(!name){setStatus("⚠️ اكتب اسمك أولاً.");return}
+  el("joinBtn").disabled=true;
+  try{var d=await api("join",{name:name,description:"شخص ضيف من رابط دعوة"});
+    joined=true;render(d);poll();
+  }catch(e){setStatus("⚠️ "+e.message);el("joinBtn").disabled=false}
+};
+el("sendBtn").onclick=async function(){
+  var text=el("text").value.trim();
+  if(!text)return;
+  el("sendBtn").disabled=true;
+  try{var d=await api("post",{text:text});
+    el("text").value="";
+    addMsg("👤 إنت (ضيف)",text,"me");
+    if(d.message&&d.message.id>since)since=d.message.id;
+    count++;render({status:d.status,invite:{limits:limits,msg_count:count},messages:[]});
+    setTimeout(poll,1500);
+  }catch(e){setStatus("⚠️ "+e.message)}
+  el("sendBtn").disabled=false;
+};
+poll();setInterval(poll,5000);
+</script></body></html>`;
+  return new Response(html, { headers: {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+  }});
+}
+
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
@@ -5631,7 +5746,8 @@ export default {
           worker_keys: true,
           majlis_webhook: true, majlis_webhook_path: "/majlis/webhook",
           majlis_telegram: true, majlis_telegram_path: "/majlis/telegram/setup|inbox|send|inject|upload|file|diag|typing|unlink|updates",
-          diwan_guest: true, diwan_guest_path: "/diwan/guest/create|join|post|read|owner|decide|push|revoke",
+          diwan_guest: true, diwan_guest_path: "/diwan/guest/create|join|post|read|owner|decide|push|revoke|page",
+          diwan_human_guest: true,
           support_engine: "turso-mirror+r2-files+fallback-read",
           r2_bound: Boolean(env.FILES_R2),
           r2_bucket: "abd-bot-files",
@@ -5901,6 +6017,9 @@ export default {
         );
         const data: any = await res.json().catch(() => ({}));
         return json(data, res.status || 500, BOT_CORS_HEADERS);
+      }
+      if (path === "/diwan/guest/page" && req.method === "GET") {
+        return guestHumanPage();
       }
       const guestAction = path.match(
         /^\/diwan\/guest\/(create|join|post|read|owner|decide|push|revoke)$/);
