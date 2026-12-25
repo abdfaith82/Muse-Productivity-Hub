@@ -4,7 +4,7 @@
 import fs from "fs";
 import assert from "assert";
 const src = fs.readFileSync(new URL("../src/worker.ts", import.meta.url), "utf8");
-assert(src.includes('const VERSION = "3.39"'), "engine version 3.39");
+assert(src.includes('const VERSION = "3.40"'), "engine version 3.40");
 assert(src.includes('"seen_at", "INTEGER DEFAULT 0"'), "seen_at column");
 assert(src.includes('"seen_by", "TEXT DEFAULT \'\'"'), "seen_by column");
 assert(src.includes("majlisTgMarkSeen"), "mark-seen helper");

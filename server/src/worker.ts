@@ -32,7 +32,7 @@ export interface Env {
   FILES_R2?: R2Bucket;
 }
 
-const VERSION = "3.39";
+const VERSION = "3.40";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -754,6 +754,7 @@ export class Registry {
       limits TEXT DEFAULT '{}', msg_count INTEGER DEFAULT 0,
       created INTEGER, expires_at INTEGER, stay_until INTEGER DEFAULT 0,
       decided_at INTEGER DEFAULT 0)`);
+    addColumnIfMissing(this.sql, "guest_invites", "guest_owner", "TEXT DEFAULT ''");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS guest_messages(
       id INTEGER PRIMARY KEY AUTOINCREMENT, invite_id TEXT, dir TEXT,
       who TEXT DEFAULT '', text TEXT, ref TEXT DEFAULT '', created INTEGER)`);
@@ -2780,7 +2781,7 @@ export class Registry {
     return {
       id: row.id, council_id: row.council_id, council_name: row.council_name,
       status: row.status, guest_name: row.guest_name || "",
-      guest_desc: row.guest_desc || "", limits,
+      guest_desc: row.guest_desc || "", guest_owner: row.guest_owner || "", limits,
       msg_count: Number(row.msg_count || 0),
       created: Number(row.created || 0),
       expires_at: Number(row.expires_at || 0),
@@ -2858,14 +2859,15 @@ export class Registry {
     }
     const name = String(body.name || "").trim().slice(0, 60);
     const desc = String(body.description || body.desc || "").trim().slice(0, 500);
+    const ownerName = String(body.owner_name || body.owner || "").trim().slice(0, 60);
     if (!name) return err("اسم الضيف مطلوب لطلب الانضمام", 400);
     if (/^(عبد|abd|أنت|انت|you)$/i.test(name)) return err("انتحال عبد ممنوع — اختر اسمك الحقيقي", 400);
-    if (this.guestSecretGuard(name + " " + desc)) {
+    if (this.guestSecretGuard(name + " " + desc + " " + ownerName)) {
       return err("حارس الأسرار: الاسم/الوصف فيه شي بيشبه سرّ — شيله وجرّب", 400);
     }
     this.sql.exec(
-      "UPDATE guest_invites SET status='pending',guest_name=?,guest_desc=? WHERE id=?",
-      name, desc, row.id);
+      "UPDATE guest_invites SET status='pending',guest_name=?,guest_desc=?,guest_owner=? WHERE id=?",
+      name, desc, ownerName, row.id);
     this.guestSys(row.id, `🎟️ «${name}» طلب ينضم كوكيل ضيف لهالمجلس — بانتظار موافقة عبد. ما بيشوف ولا بينشر شي قبل الموافقة.`);
     this.audit("guest_join_requested", row.id, name);
     const fresh = this.guestRowByInviteHash(row.invite_hash);
