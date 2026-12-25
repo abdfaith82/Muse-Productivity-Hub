@@ -32,7 +32,7 @@ export interface Env {
   FILES_R2?: R2Bucket;
 }
 
-const VERSION = "3.42";
+const VERSION = "3.43";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -761,6 +761,10 @@ export class Registry {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS guest_messages(
       id INTEGER PRIMARY KEY AUTOINCREMENT, invite_id TEXT, dir TEXT,
       who TEXT DEFAULT '', text TEXT, ref TEXT DEFAULT '', created INTEGER)`);
+    // v3.43 (Diwan v3.11): a guest message may carry ONE real
+    // attachment (image/video/audio/file) stored on Abd's engine;
+    // JSON {url,name,kind,mime,size} like majlis_tg_messages.
+    addColumnIfMissing(this.sql, "guest_messages", "attachments", "TEXT DEFAULT ''");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS tg_callbacks(
       id TEXT PRIMARY KEY, room_id TEXT, target_bot_id TEXT, data TEXT,
       message_id TEXT, created INTEGER)`);
@@ -2918,16 +2922,143 @@ export class Registry {
         note: "انتهت مدة الدعوة/البقاء — الوصول توقّف." });
     }
     const since = Math.max(0, Number(body.since || 0) || 0);
-    const messages = this.sql.exec(
-      `SELECT id,dir,who,text,created FROM guest_messages
+    const messages = (this.sql.exec(
+      `SELECT id,dir,who,text,created,attachments FROM guest_messages
        WHERE invite_id=? AND id>? AND dir IN ('out','sys') ORDER BY id ASC LIMIT 50`,
-      row.id, since).toArray() as any[];
+      row.id, since).toArray() as any[]).map((m: any) =>
+      ({ ...m, attachments: parseAttachments(m.attachments) }));
     const next = messages.length ? Number(messages[messages.length - 1].id) : since;
     return json({ ok: true, status: row.status, invite: pub, messages,
       next_since: next, has_more: messages.length >= 50,
       note: row.status === "capped"
         ? "بلغت سقف رسائلك بهالدعوة — بتقدر تقرأ الردود الأخيرة بس ما تنشر جديد."
         : "إنت ضيف بمجلس واحد بس وبحدود عبد. انشر بنقطة post وافحص الردود هون." });
+  }
+  // v3.43: guest attachment allowlist. One attachment per message,
+  // counts as that one message. Executables and everything outside
+  // the list are refused in Arabic; magic bytes must match the type
+  // so a renamed executable cannot ride in as a "photo".
+  private guestAttachmentPlan(raw: any): any {
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw !== "object") throw new HttpError(400, "attachment لازم يكون كائن {name,mime,data_base64}");
+    const MB = 1024 * 1024;
+    const ALLOW: Record<string, { kind: string; mimes: string[]; max: number }> = {
+      jpg: { kind: "image", mimes: ["image/jpeg"], max: 5 * MB },
+      jpeg: { kind: "image", mimes: ["image/jpeg"], max: 5 * MB },
+      png: { kind: "image", mimes: ["image/png"], max: 5 * MB },
+      webp: { kind: "image", mimes: ["image/webp"], max: 5 * MB },
+      gif: { kind: "image", mimes: ["image/gif"], max: 5 * MB },
+      mp4: { kind: "video", mimes: ["video/mp4"], max: 10 * MB },
+      webm: { kind: "video", mimes: ["video/webm"], max: 10 * MB },
+      mov: { kind: "video", mimes: ["video/quicktime"], max: 10 * MB },
+      mp3: { kind: "audio", mimes: ["audio/mpeg", "audio/mp3"], max: 10 * MB },
+      m4a: { kind: "audio", mimes: ["audio/mp4", "audio/x-m4a", "audio/m4a"], max: 10 * MB },
+      ogg: { kind: "audio", mimes: ["audio/ogg", "application/ogg"], max: 10 * MB },
+      opus: { kind: "audio", mimes: ["audio/opus", "audio/ogg"], max: 10 * MB },
+      wav: { kind: "audio", mimes: ["audio/wav", "audio/x-wav", "audio/wave"], max: 10 * MB },
+      pdf: { kind: "file", mimes: ["application/pdf"], max: 10 * MB },
+      txt: { kind: "file", mimes: ["text/plain"], max: 2 * MB },
+      md: { kind: "file", mimes: ["text/markdown", "text/plain", "text/x-markdown"], max: 2 * MB },
+      csv: { kind: "file", mimes: ["text/csv", "text/plain", "application/csv"], max: 2 * MB },
+      xlsx: { kind: "file", max: 5 * MB, mimes: [
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"] },
+      docx: { kind: "file", max: 5 * MB, mimes: [
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"] },
+      zip: { kind: "file", mimes: ["application/zip", "application/x-zip-compressed"], max: 10 * MB },
+    };
+    const name = String(raw.name || "").trim()
+      .replace(/[\\/:*?"<>|]/g, "-").slice(0, 180);
+    const ext = name.split(".").pop()?.toLowerCase() || "";
+    const spec = ALLOW[ext];
+    if (!name || !spec) {
+      throw new HttpError(400,
+        "نوع المرفق غير مسموح للضيف — المسموح: صورة jpg/png/webp/gif، فيديو mp4/webm/mov، " +
+        "صوت mp3/m4a/ogg/opus/wav، وملفات pdf/txt/md/csv/xlsx/docx/zip. التنفيذيات مرفوضة دائماً.");
+    }
+    const mimeIn = String(raw.mime || "").trim().toLowerCase().slice(0, 120);
+    if (mimeIn && !spec.mimes.includes(mimeIn)) {
+      throw new HttpError(400,
+        `mime المرفق (${mimeIn}) ما بيطابق امتداده .${ext} — ابعته بنوعه الحقيقي`);
+    }
+    const mime = mimeIn || spec.mimes[0];
+    const b64 = String(raw.data_base64 || "").replace(/\s/g, "");
+    if (!b64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {
+      throw new HttpError(400, "data_base64 للمرفق مطلوبة وصالحة الشكل");
+    }
+    if (b64.length > Math.ceil(spec.max / 3) * 4 + 8) {
+      throw new HttpError(413,
+        `المرفق أكبر من حد نوعه (${Math.round(spec.max / MB)} ميغابايت لـ.${ext}) — صغّره وجرّب`);
+    }
+    let buf: Uint8Array;
+    try {
+      const bin = atob(b64);
+      buf = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
+    } catch { throw new HttpError(400, "بيانات المرفق base64 غير صالحة"); }
+    if (!buf.length) throw new HttpError(400, "المرفق فاضي");
+    if (buf.length > spec.max) {
+      throw new HttpError(413,
+        `المرفق أكبر من حد نوعه (${Math.round(spec.max / MB)} ميغابايت لـ.${ext}) — صغّره وجرّب`);
+    }
+    const head = (n: number) => [...buf.slice(0, n)];
+    const ascii = (from: number, len: number) =>
+      String.fromCharCode(...buf.slice(from, from + len));
+    const magicOk = (() => {
+      switch (ext) {
+        case "jpg": case "jpeg":
+          return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+        case "png":
+          return head(4).join(",") === "137,80,78,71";
+        case "gif": return ascii(0, 4) === "GIF8";
+        case "webp": return ascii(0, 4) === "RIFF" && ascii(8, 4) === "WEBP";
+        case "wav": return ascii(0, 4) === "RIFF" && ascii(8, 4) === "WAVE";
+        case "mp4": case "mov": case "m4a": return ascii(4, 4) === "ftyp";
+        case "webm":
+          return head(4).join(",") === "26,69,223,163";
+        case "mp3":
+          return ascii(0, 3) === "ID3" ||
+            (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0);
+        case "ogg": case "opus": return ascii(0, 4) === "OggS";
+        case "pdf": return ascii(0, 4) === "%PDF";
+        case "xlsx": case "docx": case "zip":
+          return buf[0] === 0x50 && buf[1] === 0x4b;
+        case "txt": case "md": case "csv":
+          return !buf.slice(0, 8192).includes(0);
+        default: return false;
+      }
+    })();
+    if (!magicOk) {
+      throw new HttpError(400,
+        `محتوى المرفق ما بيطابق نوعه .${ext} — ابعت الملف الحقيقي بامتداده الصحيح`);
+    }
+    return { name, ext, mime, kind: spec.kind, buf };
+  }
+  private guestStoreAttachment(inviteId: string, plan: any, origin: string): any {
+    const id = randomHex(16);
+    const buf: Uint8Array = plan.buf;
+    this.sql.exec(
+      "INSERT INTO files(id,bot_id,kind,file_name,mime,size,url,created,storage,r2_key) VALUES(?,?,?,?,?,?,?,?,?,?)",
+      id, "guest:" + inviteId, plan.kind === "file" ? "document" : plan.kind,
+      plan.name, plan.mime, buf.length, "", Date.now(), "sqlite", "");
+    for (let i = 0, idx = 0; i < buf.length; i += 262144, idx++) {
+      this.sql.exec(
+        "INSERT OR REPLACE INTO file_chunks(file_id,idx,data) VALUES(?,?,?)",
+        id, idx, buf.slice(i, i + 262144));
+    }
+    // 30-day expiry for guest + majlis uploads (never Abd's own files).
+    try {
+      const old = this.sql.exec(
+        `SELECT id FROM files WHERE (bot_id LIKE 'guest:%' OR bot_id LIKE 'majlis:%')
+         AND created<? LIMIT 50`,
+        Date.now() - 30 * 86400000).toArray() as any[];
+      for (const f of old) {
+        this.sql.exec("DELETE FROM file_chunks WHERE file_id=?", f.id);
+        this.sql.exec("DELETE FROM files WHERE id=?", f.id);
+      }
+    } catch { /* التنظيف لا يعطل النشر */ }
+    const base = String(origin || "").replace(/\/$/, "");
+    return { url: `${base}/file/${id}/${encodeURIComponent(plan.name)}`,
+      name: plan.name, kind: plan.kind, mime: plan.mime, size: buf.length };
   }
   private async guestPost(body: any, token: string): Promise<Response> {
     const row = await this.guestByInvite(body, token);
@@ -2950,17 +3081,32 @@ export class Registry {
       }
       return err(`بلغت سقف رسائلك بهالدعوة (${limits.maxMsgs}) — توقّف النشر`, 429);
     }
-    const text = String(body.text || "").trim();
-    if (!text) return err("text مطلوب لنشر رسالة الضيف", 400);
+    let text = String(body.text || "").trim();
+    let attachment: any = null;
+    let plan: any = null;
+    try { plan = this.guestAttachmentPlan(body.attachment); }
+    catch (e: any) {
+      if (e instanceof HttpError) return err(e.message, e.status);
+      throw e;
+    }
+    if (plan && !this.tgRateOk(`guest-attach:${row.id}`, 10)) {
+      return err("مرفقات كتيرة بسرعة — انتظر دقيقة", 429);
+    }
+    if (!text && !plan) return err("text أو attachment مطلوب لنشر رسالة الضيف", 400);
     if (text.length > limits.maxChars) {
       return err(`رسالتك أطول من سقف عبد (${limits.maxChars} حرف) — اختصرها`, 413);
     }
-    if (this.guestSecretGuard(text)) {
+    if (this.guestSecretGuard(text + " " + (plan ? plan.name : ""))) {
       return err("حارس الأسرار منع النشر — الرسالة فيها شي بيشبه سرّ/مفتاح", 400);
     }
+    if (plan) {
+      attachment = this.guestStoreAttachment(row.id, plan, String(body._origin || ""));
+      if (!text) text = `📎 بعت مرفقاً: ${plan.name}`;
+    }
     this.sql.exec(
-      "INSERT INTO guest_messages(invite_id,dir,who,text,ref,created) VALUES(?,'in',?,?,'',?)",
-      row.id, row.guest_name || "ضيف", text, Date.now());
+      "INSERT INTO guest_messages(invite_id,dir,who,text,ref,created,attachments) VALUES(?,'in',?,?,'',?,?)",
+      row.id, row.guest_name || "ضيف", text, Date.now(),
+      JSON.stringify(attachment ? [attachment] : []));
     const count = Number(row.msg_count || 0) + 1;
     this.sql.exec("UPDATE guest_invites SET msg_count=? WHERE id=?", count, row.id);
     let capped = false;
@@ -2970,11 +3116,13 @@ export class Registry {
       this.guestSys(row.id, `🎟️ بلغ الضيف سقف رسائله (${limits.maxMsgs}) — توقّف النشر، والردود الأخيرة بتنقرأ.`);
       this.audit("guest_capped", row.id, row.guest_name || "");
     }
-    const msgs = this.sql.exec(
-      "SELECT id,dir,who,text,created FROM guest_messages WHERE invite_id=? AND dir='in' ORDER BY id DESC LIMIT 1",
-      row.id).toArray() as any[];
+    const msgs = (this.sql.exec(
+      "SELECT id,dir,who,text,created,attachments FROM guest_messages WHERE invite_id=? AND dir='in' ORDER BY id DESC LIMIT 1",
+      row.id).toArray() as any[]).map((m: any) =>
+      ({ ...m, attachments: parseAttachments(m.attachments) }));
     return json({ ok: true, status: capped ? "capped" : "active",
       message: msgs.length ? msgs[0] : null,
+      ...(attachment ? { attachment } : {}),
       remaining: Math.max(0, limits.maxMsgs - count),
       note: capped ? "هيدي آخر رسالة بالسقف — اقرأ الردود بنقطة read."
         : "وصلت رسالتك مجلس عبد. افحص الردود بنقطة read." });
@@ -2986,10 +3134,11 @@ export class Registry {
       return err("فحص كتير بسرعة من ديوان — تراجع هادئ", 429);
     }
     const since = Math.max(0, Number(body.since || 0) || 0);
-    const messages = this.sql.exec(
-      `SELECT id,dir,who,text,created FROM guest_messages
+    const messages = (this.sql.exec(
+      `SELECT id,dir,who,text,created,attachments FROM guest_messages
        WHERE invite_id=? AND id>? ORDER BY id ASC LIMIT 50`,
-      row.id, since).toArray() as any[];
+      row.id, since).toArray() as any[]).map((m: any) =>
+      ({ ...m, attachments: parseAttachments(m.attachments) }));
     const next = messages.length ? Number(messages[messages.length - 1].id) : since;
     return json({ ok: true, invite: this.guestPublic(row), messages, next_since: next });
   }
@@ -3031,7 +3180,10 @@ export class Registry {
       const text = String(m?.text || "").trim().slice(0, 8000);
       const who = String(m?.who || "المجلس").trim().slice(0, 80);
       const ref = String(m?.ref || "").trim().slice(0, 120);
-      if (!text) { skipped++; continue; }
+      let atts: any[] = [];
+      try { atts = sanitizeAttachments(m?.attachments); }
+      catch { skipped++; continue; }
+      if (!text && !atts.length) { skipped++; continue; }
       if (this.guestSecretGuard(text)) { skipped++; continue; }
       if (ref) {
         const dup = this.sql.exec(
@@ -3040,8 +3192,9 @@ export class Registry {
         if (dup.length) { skipped++; continue; }
       }
       this.sql.exec(
-        "INSERT INTO guest_messages(invite_id,dir,who,text,ref,created) VALUES(?,'out',?,?,?,?)",
-        row.id, who, text, ref, Date.now());
+        "INSERT INTO guest_messages(invite_id,dir,who,text,ref,created,attachments) VALUES(?,'out',?,?,?,?,?)",
+        row.id, who, text || `📎 مرفق من المجلس: ${atts[0]?.name || "ملف"}`,
+        ref, Date.now(), JSON.stringify(atts));
       pushed++;
     }
     return json({ ok: true, pushed, skipped });
@@ -5658,7 +5811,13 @@ button:disabled{opacity:.5}.mut{opacity:.7;font-size:13px;line-height:1.8}
 <div id="composer" class="card" style="display:none">
 <p class="mut">اكتب رسالتك لهالمجلس بس. نادي وكيلاً بـ@اسم الوكيل إذا بدك ياه يرد عليك. <span id="remain"></span></p>
 <div class="row"><textarea id="text" rows="2" placeholder="رسالتك للمجلس…"></textarea>
-<button id="sendBtn">إرسال</button></div></div>
+<button id="sendBtn">إرسال</button></div>
+<p class="mut">📎 بتقدر تبعت مرفقاً واحداً مع رسالتك: صورة/فيديو/صوت/ملف
+(pdf/txt/md/csv/xlsx/docx/zip) بحدود الحجم المعلنة، وبيتحسب رسالة وحدة من سقفك
+وبينخزّن على محرك عبد ٣٠ يوماً.</p>
+<input type="file" id="file"
+ accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime,audio/*,.pdf,.txt,.md,.csv,.xlsx,.docx,.zip">
+<div id="fileNote" class="mut"></div></div>
 <p class="mut">هيدي دعوة لمجلس واحد وبحدود عبد وموافقته. ما عندك وصول لأي مجلس تاني ولا محادثات خاصة ولا مفاتيح، وعبد بيقدر يخرجك ويلغي الدعوة فوراً.</p>
 </div><script>
 "use strict";
@@ -5675,11 +5834,26 @@ async function api(action,body){
   if(!r.ok||d.ok===false)throw new Error(d.error||("خطأ "+r.status));
   return d;
 }
-function addMsg(who,text,cls){
+function addMsg(who,text,cls,atts){
   var d=document.createElement("div");d.className="msg "+(cls||"");
   var w=document.createElement("div");w.className="who";w.textContent=who;
   var b=document.createElement("div");b.textContent=text;
-  d.appendChild(w);d.appendChild(b);el("chat").appendChild(d);
+  d.appendChild(w);d.appendChild(b);
+  (atts||[]).forEach(function(a){
+    if(!a||!a.url)return;
+    var box=document.createElement("div");box.style.marginTop="8px";
+    if(a.kind==="image"){var im=document.createElement("img");im.src=a.url;
+      im.style.maxWidth="100%";im.style.borderRadius="10px";box.appendChild(im);}
+    else if(a.kind==="video"){var v=document.createElement("video");v.src=a.url;
+      v.controls=true;v.playsInline=true;v.preload="metadata";
+      v.style.maxWidth="100%";box.appendChild(v);}
+    else if(a.kind==="audio"){var au=document.createElement("audio");au.src=a.url;
+      au.controls=true;au.style.width="100%";box.appendChild(au);}
+    var link=document.createElement("a");link.href=a.url;link.target="_blank";
+    link.rel="noopener";link.textContent="📎 "+(a.name||"مرفق")+" — فتح/تنزيل";
+    box.appendChild(link);d.appendChild(box);
+  });
+  el("chat").appendChild(d);
   window.scrollTo(0,document.body.scrollHeight);
 }
 function render(d){
@@ -5698,7 +5872,7 @@ function render(d){
   setStatus(notes[status]||d.note||status);
   (d.messages||[]).forEach(function(m){
     if(m.id>since)since=m.id;
-    addMsg(m.dir==="sys"?"ديوان":(m.who||"المجلس"),m.text||"",m.dir==="sys"?"sys":"");
+    addMsg(m.dir==="sys"?"ديوان":(m.who||"المجلس"),m.text||"",m.dir==="sys"?"sys":"",m.attachments);
   });
   if(d.next_since&&d.next_since>since)since=d.next_since;
 }
@@ -5717,11 +5891,24 @@ el("joinBtn").onclick=async function(){
 };
 el("sendBtn").onclick=async function(){
   var text=el("text").value.trim();
-  if(!text)return;
+  var f=el("file").files&&el("file").files[0];
+  if(!text&&!f)return;
   el("sendBtn").disabled=true;
-  try{var d=await api("post",{text:text});
-    el("text").value="";
-    addMsg("👤 إنت (ضيف)",text,"me");
+  try{
+    var body={text:text};
+    if(f){
+      if(f.size>10*1024*1024)throw new Error("المرفق أكبر من ١٠ ميغابايت — صغّره");
+      var dataUrl=await new Promise(function(res,rej){
+        var r=new FileReader();r.onload=function(){res(String(r.result||""))};
+        r.onerror=function(){rej(new Error("ما قدرت أقرأ الملف"))};
+        r.readAsDataURL(f);});
+      body.attachment={name:f.name,mime:f.type||"",
+        data_base64:dataUrl.split(",")[1]||""};
+    }
+    var d=await api("post",body);
+    el("text").value="";el("file").value="";el("fileNote").textContent="";
+    addMsg("👤 إنت (ضيف)",text||("📎 "+(f?f.name:"مرفق")),"me",
+      d.attachment?[d.attachment]:[]);
     if(d.message&&d.message.id>since)since=d.message.id;
     count++;render({status:d.status,invite:{limits:limits,msg_count:count},messages:[]});
     setTimeout(poll,1500);
@@ -5756,7 +5943,7 @@ export default {
           majlis_webhook: true, majlis_webhook_path: "/majlis/webhook",
           majlis_telegram: true, majlis_telegram_path: "/majlis/telegram/setup|inbox|send|inject|upload|file|diag|typing|unlink|updates",
           diwan_guest: true, diwan_guest_path: "/diwan/guest/create|join|post|read|owner|decide|push|revoke|page",
-          diwan_human_guest: true,
+          diwan_human_guest: true, diwan_guest_attachments: true,
           support_engine: "turso-mirror+r2-files+fallback-read",
           r2_bound: Boolean(env.FILES_R2),
           r2_bucket: "abd-bot-files",
@@ -5784,6 +5971,7 @@ export default {
                 `${String(f.kind || "document") === "document" ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(String(f.file_name || "file"))}`,
               "X-Content-Type-Options": "nosniff",
               "Cache-Control": "private, max-age=86400",
+              "Access-Control-Allow-Origin": "*",
               "Accept-Ranges": "bytes",
             });
             if (rm && size > 0) {
@@ -5837,6 +6025,7 @@ export default {
           `${kind === "document" ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(name)}`);
         headers.set("X-Content-Type-Options", "nosniff");
         headers.set("Cache-Control", "private, max-age=86400");
+        headers.set("Access-Control-Allow-Origin", "*");
         // v3.23: تشغيل متدفق — دعم Range حتى لا يعطي مشغل الفيديو شاشة سوداء
         headers.set("Accept-Ranges", "bytes");
         const buf = new Uint8Array(await res.arrayBuffer());
@@ -6048,6 +6237,7 @@ export default {
         }
         const body = await readBody(req);
         body._token = token;
+        body._origin = url.origin;
         if (guestAction[1] === "create") {
           const ip = req.headers.get("CF-Connecting-IP") || "unknown";
           body._ip = (await sha256Hex(ip)).slice(0, 16);

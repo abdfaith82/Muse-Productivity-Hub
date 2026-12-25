@@ -190,10 +190,35 @@ assert(!pageBody.includes("telegramApi("), "human page never touches Telegram/Ka
 console.log("diwan human guest engine checks PASSED");
 
 // v3.42: open/custom-days expiry + historyAll
-assert(src.includes('const VERSION = "3.42"'), "engine v3.42");
+assert(src.includes('const VERSION = "3.43"'), "engine v3.43 (was 3.42)");
 assert(src.includes("historyAll"), "historyAll limit kept");
 assert(src.includes("expiresAt !== 0"), "open invite expires_at=0 accepted");
 assert(src.includes("3650 * 86400000"), "custom days cap");
 assert(src.includes("has_more: messages.length >= 50"), "read pagination flag");
 assert(src.includes("جميع الرسائل السابقة بهالمجلس"), "decide wording");
 console.log("✓ v3.42 open expiry + historyAll source checks");
+
+// v3.43 guest real attachments: image/video/audio/files, allowlist,
+// size caps, magic bytes, engine storage 30 days, owner/read return.
+assert(src.includes('const VERSION = "3.43"'), "engine v3.43");
+for (const marker of [
+  "guestAttachmentPlan", "guestStoreAttachment", "diwan_guest_attachments",
+  'addColumnIfMissing(this.sql, "guest_messages", "attachments"',
+  "data_base64", "نوع المرفق غير مسموح للضيف", "محتوى المرفق ما بيطابق نوعه",
+  "guest-attach:", "bot_id LIKE 'guest:%'", "30 * 86400000",
+  "text أو attachment مطلوب", "parseAttachments(m.attachments)",
+  'body._origin = url.origin', "Access-Control-Allow-Origin",
+  'id="file"', "accept=\"image/jpeg,image/png,image/webp,image/gif,video/mp4",
+]) assert(src.includes(marker), "attach marker " + marker);
+const planBody = src.slice(src.indexOf("private guestAttachmentPlan"),
+  src.indexOf("private async guestPost"));
+for (const ext of ["jpg", "png", "webp", "gif", "mp4", "webm", "mov",
+  "mp3", "m4a", "ogg", "opus", "wav", "pdf", "txt", "md", "csv",
+  "xlsx", "docx", "zip"])
+  assert(planBody.includes(ext + ":"), "allowlist ext " + ext);
+for (const bad of ["exe:", "dll:", "bat:", "sh:", "jar:", "svg:", "html:"])
+  assert(!planBody.includes(bad), "blocked ext absent " + bad);
+assert(planBody.includes("5 * MB") && planBody.includes("10 * MB") &&
+  planBody.includes("2 * MB"), "per-type size caps");
+assert(!planBody.includes("telegramApi("), "guest attach never touches Telegram/Katy");
+console.log("✓ v3.43 guest attachments source checks");
