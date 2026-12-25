@@ -176,7 +176,7 @@ assert.equal(e3.post(G, "بعد البقاء").status, 410, "stay ended");
 
 console.log("diwan guest engine tests: ALL PASSED");
 
-// v3.41 human guest: same machinery, browser page, fragment token.
+// v3.42 human guest: same machinery, browser page, fragment token.
 for (const marker of [
   "guestHumanPage", "/diwan/guest/page", "diwan_human_guest",
   "👤 ضيف مجلس عبد", "location.hash", "sessionStorage",
@@ -188,3 +188,12 @@ const pageBody = src.slice(src.indexOf("function guestHumanPage"),
 assert(pageBody.includes("Authorization"), "page sends token in header");
 assert(!pageBody.includes("telegramApi("), "human page never touches Telegram/Katy");
 console.log("diwan human guest engine checks PASSED");
+
+// v3.42: open/custom-days expiry + historyAll
+assert(src.includes('const VERSION = "3.42"'), "engine v3.42");
+assert(src.includes("historyAll"), "historyAll limit kept");
+assert(src.includes("expiresAt !== 0"), "open invite expires_at=0 accepted");
+assert(src.includes("3650 * 86400000"), "custom days cap");
+assert(src.includes("has_more: messages.length >= 50"), "read pagination flag");
+assert(src.includes("جميع الرسائل السابقة بهالمجلس"), "decide wording");
+console.log("✓ v3.42 open expiry + historyAll source checks");

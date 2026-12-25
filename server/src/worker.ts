@@ -32,7 +32,7 @@ export interface Env {
   FILES_R2?: R2Bucket;
 }
 
-const VERSION = "3.41";
+const VERSION = "3.42";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -2743,6 +2743,10 @@ export class Registry {
       stayHours: num(r.stayHours, 24, 1, 168),
       listen: r.listen === "all" ? "all" : "mention",
       history: num(r.history, 0, 0, 20),
+      // v3.42: Abd may grant the guest this council's FULL history;
+      // delivery is batched by Diwan (push 20/request) and read is
+      // paginated (50/request + next_since/has_more), secret-guarded.
+      historyAll: r.historyAll === true || r.history === "all",
     };
   }
   private guestRowByInviteHash(hash: string): any | null {
@@ -2802,10 +2806,15 @@ export class Registry {
     const councilId = String(body.council_id || "").trim().slice(0, 120);
     const councilName = String(body.council_name || "").trim().slice(0, 120);
     if (!councilId || !councilName) return err("المجلس مطلوب لإنشاء دعوة ضيف", 400);
+    // v3.42: expires_at 0 = open invite (no time expiry until Abd
+    // revokes or it is used); otherwise future, up to 3650 days
+    // (custom-days option in Diwan).
     const expiresAt = Number(body.expires_at || 0);
     const now = Date.now();
-    if (!expiresAt || expiresAt <= now || expiresAt > now + 8 * 86400000) {
-      return err("انتهاء الدعوة لازم يكون بالمستقبل وبحد أقصى أسبوع", 400);
+    if (expiresAt !== 0 &&
+        (!Number.isFinite(expiresAt) || expiresAt <= now ||
+         expiresAt > now + 3650 * 86400000)) {
+      return err("انتهاء الدعوة لازم يكون بالمستقبل (أو ٠ لدعوة مفتوحة) وبحد أقصى ٣٦٥٠ يوم", 400);
     }
     const ipKey = String(body._ip || "unknown").slice(0, 32);
     if (!this.tgRateOk(`guest-create-ip:${ipKey}`, 5) ||
@@ -2915,7 +2924,7 @@ export class Registry {
       row.id, since).toArray() as any[];
     const next = messages.length ? Number(messages[messages.length - 1].id) : since;
     return json({ ok: true, status: row.status, invite: pub, messages,
-      next_since: next,
+      next_since: next, has_more: messages.length >= 50,
       note: row.status === "capped"
         ? "بلغت سقف رسائلك بهالدعوة — بتقدر تقرأ الردود الأخيرة بس ما تنشر جديد."
         : "إنت ضيف بمجلس واحد بس وبحدود عبد. انشر بنقطة post وافحص الردود هون." });
@@ -2997,7 +3006,7 @@ export class Registry {
       this.sql.exec(
         "UPDATE guest_invites SET status='active',limits=?,stay_until=?,decided_at=? WHERE id=?",
         JSON.stringify(limits), stayUntil, Date.now(), row.id);
-      this.guestSys(row.id, `🎟️ وافق عبد على انضمام «${row.guest_name}» ضيفاً لهالمجلس بس — سقف ${limits.maxMsgs} رسالة، ${limits.maxChars} حرف للرسالة، بقاء ${limits.stayHours} ساعة، استماع ${limits.listen === "all" ? "يقرأ كل رسائل هالمجلس" : "مناداة فقط + ردود جولاته"}.`);
+      this.guestSys(row.id, `🎟️ وافق عبد على انضمام «${row.guest_name}» ضيفاً لهالمجلس بس — سقف ${limits.maxMsgs} رسالة، ${limits.maxChars} حرف للرسالة، بقاء ${limits.stayHours} ساعة، استماع ${limits.listen === "all" ? "يقرأ كل رسائل هالمجلس" : "مناداة فقط + ردود جولاته"}، رسائل سابقة: ${limits.historyAll ? "📚 جميع الرسائل السابقة بهالمجلس" : limits.history}.`);
       this.audit("guest_approved", row.id, row.guest_name || "");
     } else {
       this.sql.exec(
