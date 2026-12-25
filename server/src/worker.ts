@@ -32,7 +32,7 @@ export interface Env {
   FILES_R2?: R2Bucket;
 }
 
-const VERSION = "3.38";
+const VERSION = "3.39";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -743,6 +743,20 @@ export class Registry {
     // ask returns to the private chat — never silently the council.
     addColumnIfMissing(this.sql, "majlis_tg_messages", "context", "TEXT DEFAULT ''");
     addColumnIfMissing(this.sql, "majlis_tg_messages", "request_id", "TEXT DEFAULT ''");
+    // v3.39 (Diwan v3.7 guest agent): capability-token invites. Only
+    // SHA-256 hashes of invite/owner tokens live here; the tokens
+    // themselves never stored/logged/put in a URL. One invite binds
+    // ONE council and ONE guest; pending guests read nothing.
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS guest_invites(
+      id TEXT PRIMARY KEY, invite_hash TEXT UNIQUE, owner_hash TEXT UNIQUE,
+      council_id TEXT, council_name TEXT, status TEXT DEFAULT 'invited',
+      guest_name TEXT DEFAULT '', guest_desc TEXT DEFAULT '',
+      limits TEXT DEFAULT '{}', msg_count INTEGER DEFAULT 0,
+      created INTEGER, expires_at INTEGER, stay_until INTEGER DEFAULT 0,
+      decided_at INTEGER DEFAULT 0)`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS guest_messages(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, invite_id TEXT, dir TEXT,
+      who TEXT DEFAULT '', text TEXT, ref TEXT DEFAULT '', created INTEGER)`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS tg_callbacks(
       id TEXT PRIMARY KEY, room_id TEXT, target_bot_id TEXT, data TEXT,
       message_id TEXT, created INTEGER)`);
@@ -808,6 +822,8 @@ export class Registry {
       "CREATE INDEX IF NOT EXISTS idx_mcp_tokens_created ON mcp_tokens(created)",
       "CREATE INDEX IF NOT EXISTS idx_majlis_tg_msg ON majlis_tg_messages(token_hash, id)",
       "CREATE INDEX IF NOT EXISTS idx_majlis_tg_ref ON majlis_tg_bots(ref)",
+      "CREATE INDEX IF NOT EXISTS idx_guest_msg ON guest_messages(invite_id, id)",
+      "CREATE INDEX IF NOT EXISTS idx_guest_status ON guest_invites(status, expires_at)",
     ]) {
       try { this.sql.exec(ddl); } catch { /* فهرس موجود أو جدول قديم: لا نعطل التشغيل */ }
     }
@@ -2699,6 +2715,331 @@ export class Registry {
       url: `${origin}/file/${id}/${encodeURIComponent(name)}`,
       name, kind, mime, size: buf.length } });
   }
+
+  // ---------- v3.39: دعوة وكيل ضيف لديوان ----------
+  private guestSecretGuard(text: string): boolean {
+    const pats = [
+      /sk-(or-|ant-|proj-)?[A-Za-z0-9_-]{16,}/, /xai-[A-Za-z0-9]{16,}/,
+      /ghp_[A-Za-z0-9]{20,}/, /github_pat_[A-Za-z0-9_]{20,}/,
+      /AIza[A-Za-z0-9_-]{20,}/, /gsk_[A-Za-z0-9]{20,}/,
+      /Bearer\s+[A-Za-z0-9._-]{20,}/,
+      /(password|كلمة السر|كلمة المرور)\s*[:=]\s*\S+/i,
+      /\b\d{5,}:[A-Za-z0-9_-]{30,}\b/, /[^\s:]+:abd_[0-9a-f]{64}/i,
+      /\babd_[0-9a-f]{32,}\b/i, /\bdiwan_(guest|owner)_[0-9a-f]{32,}\b/i,
+    ];
+    return pats.some((re) => re.test(String(text || "")));
+  }
+  private guestLimits(raw: any): any {
+    const r = raw && typeof raw === "object" ? raw : {};
+    const num = (v: any, d: number, lo: number, hi: number) =>
+      Math.min(hi, Math.max(lo, Math.floor(Number(v) || d)));
+    return {
+      maxMsgs: num(r.maxMsgs, 20, 1, 200),
+      maxChars: num(r.maxChars, 2000, 200, 8000),
+      stayHours: num(r.stayHours, 24, 1, 168),
+      listen: r.listen === "all" ? "all" : "mention",
+      history: num(r.history, 0, 0, 20),
+    };
+  }
+  private guestRowByInviteHash(hash: string): any | null {
+    const rows = this.sql.exec(
+      "SELECT * FROM guest_invites WHERE invite_hash=?", hash).toArray() as any[];
+    return rows.length ? rows[0] : null;
+  }
+  private guestRowByOwnerHash(hash: string): any | null {
+    const rows = this.sql.exec(
+      "SELECT * FROM guest_invites WHERE owner_hash=?", hash).toArray() as any[];
+    return rows.length ? rows[0] : null;
+  }
+  private guestSys(id: string, text: string) {
+    this.sql.exec(
+      "INSERT INTO guest_messages(invite_id,dir,who,text,ref,created) VALUES(?,'sys','ديوان',?,'',?)",
+      id, text.slice(0, 1000), Date.now());
+  }
+  private guestExpire(row: any): any {
+    if (!row) return row;
+    const now = Date.now();
+    if ((row.status === "invited" || row.status === "pending") &&
+        Number(row.expires_at || 0) > 0 && now > Number(row.expires_at)) {
+      this.sql.exec("UPDATE guest_invites SET status='expired' WHERE id=?", row.id);
+      this.guestSys(row.id, "🎟️ انتهت صلاحية دعوة الضيف قبل الموافقة — الدعوة أُلغيت تلقائياً.");
+      this.audit("guest_expired", row.id, row.council_name || "");
+      row = { ...row, status: "expired" };
+    } else if ((row.status === "active" || row.status === "capped") &&
+        Number(row.stay_until || 0) > 0 && now > Number(row.stay_until)) {
+      this.sql.exec("UPDATE guest_invites SET status='expired' WHERE id=?", row.id);
+      this.guestSys(row.id, "🎟️ انتهت مدة بقاء الضيف بهالمجلس — توقّف وصوله. شكراً لمشاركته.");
+      this.audit("guest_stay_ended", row.id, row.guest_name || "");
+      row = { ...row, status: "expired" };
+    }
+    return row;
+  }
+  private guestPublic(row: any): any {
+    let limits = {};
+    try { limits = JSON.parse(String(row.limits || "{}")); } catch { limits = {}; }
+    return {
+      id: row.id, council_id: row.council_id, council_name: row.council_name,
+      status: row.status, guest_name: row.guest_name || "",
+      guest_desc: row.guest_desc || "", limits,
+      msg_count: Number(row.msg_count || 0),
+      created: Number(row.created || 0),
+      expires_at: Number(row.expires_at || 0),
+      stay_until: Number(row.stay_until || 0),
+    };
+  }
+  private async guestCreate(body: any, ownerToken: string): Promise<Response> {
+    const inviteToken = String(body.invite_token || "").trim();
+    if (!/^diwan_guest_[0-9a-f]{48}$/.test(inviteToken) ||
+        !/^diwan_owner_[0-9a-f]{48}$/.test(ownerToken)) {
+      return err("شكل توكن الدعوة/المالك غير صالح — أنشئ الدعوة من ديوان نفسه", 400);
+    }
+    const councilId = String(body.council_id || "").trim().slice(0, 120);
+    const councilName = String(body.council_name || "").trim().slice(0, 120);
+    if (!councilId || !councilName) return err("المجلس مطلوب لإنشاء دعوة ضيف", 400);
+    const expiresAt = Number(body.expires_at || 0);
+    const now = Date.now();
+    if (!expiresAt || expiresAt <= now || expiresAt > now + 8 * 86400000) {
+      return err("انتهاء الدعوة لازم يكون بالمستقبل وبحد أقصى أسبوع", 400);
+    }
+    const ipKey = String(body._ip || "unknown").slice(0, 32);
+    if (!this.tgRateOk(`guest-create-ip:${ipKey}`, 5) ||
+        !this.tgRateOk(`guest-create-owner:${(await sha256Hex(ownerToken)).slice(0, 16)}`, 10)) {
+      return err("إنشاء دعوات كتير بسرعة — انتظر دقيقة وجرّب من جديد", 429);
+    }
+    const active = this.sql.exec(
+      "SELECT COUNT(*) AS c FROM guest_invites WHERE status IN ('invited','pending','active','capped')"
+    ).toArray() as any[];
+    if (active.length && Number(active[0].c || 0) >= 50) {
+      return err("في دعوات ضيوف مفتوحة كتيرة على المحرك — ألغِ القديمة أولاً", 429);
+    }
+    const id = "guest-" + randomHex(8);
+    const limits = this.guestLimits(body.limits);
+    try {
+      this.sql.exec(
+        `INSERT INTO guest_invites(id,invite_hash,owner_hash,council_id,council_name,
+           status,limits,created,expires_at) VALUES(?,?,?,?,?,'invited',?,?,?)`,
+        id, await sha256Hex(inviteToken), await sha256Hex(ownerToken),
+        councilId, councilName, JSON.stringify(limits), now, expiresAt);
+    } catch {
+      return err("تعذّر إنشاء الدعوة — يمكن توكن مكرر، أنشئ دعوة جديدة من ديوان", 409);
+    }
+    this.audit("guest_invite_created", id, councilName);
+    const row = this.guestRowByOwnerHash(await sha256Hex(ownerToken));
+    return json({ ok: true, invite: this.guestPublic(row) });
+  }
+  private async guestByInvite(body: any, token: string): Promise<any> {
+    if (!/^diwan_guest_[0-9a-f]{48}$/.test(token)) return null;
+    let row = this.guestRowByInviteHash(await sha256Hex(token));
+    if (!row) return null;
+    // عزل صارم: توكن ضيف مجلس لا يفتح مجلساً ثانياً ولو عرف معرّفه.
+    if (body.council_id && String(body.council_id) !== String(row.council_id)) {
+      throw new HttpError(403, "هالدعوة لمجلس واحد بس — ما بتفتح أي مجلس تاني");
+    }
+    if (body.invite_id && String(body.invite_id) !== String(row.id)) {
+      throw new HttpError(403, "هالدعوة ما بتطابق هالمعرّف");
+    }
+    row = this.guestExpire(row);
+    return row;
+  }
+  private async guestByOwner(token: string): Promise<any> {
+    if (!/^diwan_owner_[0-9a-f]{48}$/.test(token)) return null;
+    const row = this.guestRowByOwnerHash(await sha256Hex(token));
+    return row ? this.guestExpire(row) : null;
+  }
+  private async guestJoin(body: any, token: string): Promise<Response> {
+    const row = await this.guestByInvite(body, token);
+    if (!row) return err("دعوة الضيف غير موجودة أو توكنها غلط", 401);
+    if (!this.tgRateOk(`guest-join:${row.id}`, 10)) {
+      return err("محاولات انضمام كتيرة بسرعة — انتظر دقيقة", 429);
+    }
+    if (row.status === "expired") return err("انتهت صلاحية هالدعوة — اطلب دعوة جديدة من عبد", 410);
+    if (row.status !== "invited") {
+      return err("هالدعوة استُعملت أصلاً (استعمال واحد) — اطلب دعوة جديدة من عبد", 409);
+    }
+    const name = String(body.name || "").trim().slice(0, 60);
+    const desc = String(body.description || body.desc || "").trim().slice(0, 500);
+    if (!name) return err("اسم الضيف مطلوب لطلب الانضمام", 400);
+    if (/^(عبد|abd|أنت|انت|you)$/i.test(name)) return err("انتحال عبد ممنوع — اختر اسمك الحقيقي", 400);
+    if (this.guestSecretGuard(name + " " + desc)) {
+      return err("حارس الأسرار: الاسم/الوصف فيه شي بيشبه سرّ — شيله وجرّب", 400);
+    }
+    this.sql.exec(
+      "UPDATE guest_invites SET status='pending',guest_name=?,guest_desc=? WHERE id=?",
+      name, desc, row.id);
+    this.guestSys(row.id, `🎟️ «${name}» طلب ينضم كوكيل ضيف لهالمجلس — بانتظار موافقة عبد. ما بيشوف ولا بينشر شي قبل الموافقة.`);
+    this.audit("guest_join_requested", row.id, name);
+    const fresh = this.guestRowByInviteHash(row.invite_hash);
+    return json({ ok: true, status: "pending", invite: this.guestPublic(fresh),
+      note: "طلبك وصل عبد وبانتظار موافقته. ما رح تشوف أي رسالة ولا تنشر شي قبل الموافقة. افحص الحالة بنقطة read." });
+  }
+  private async guestRead(body: any, token: string): Promise<Response> {
+    const row = await this.guestByInvite(body, token);
+    if (!row) return err("دعوة الضيف غير موجودة أو توكنها غلط", 401);
+    if (!this.tgRateOk(`guest-read:${row.id}`, 60)) {
+      return err("فحص كتير بسرعة — افحص كل ١٠ ثوانٍ على الأكثر", 429);
+    }
+    const pub = this.guestPublic(row);
+    if (row.status === "invited") {
+      return json({ ok: true, status: "invited", invite: pub, messages: [],
+        note: "لسا ما طلبت الانضمام — ابعت join باسمك ووصف قدراتك أولاً." });
+    }
+    if (row.status === "pending") {
+      return json({ ok: true, status: "pending", invite: pub, messages: [],
+        note: "بانتظار موافقة عبد — ما في رسائل تنقرأ قبل الموافقة." });
+    }
+    if (row.status === "rejected") {
+      return json({ ok: true, status: "rejected", invite: pub, messages: [],
+        note: "عبد ما وافق على هالانضمام. الدعوة انتهت." });
+    }
+    if (row.status === "revoked") {
+      return json({ ok: true, status: "revoked", invite: pub, messages: [],
+        note: "عبد أخرج الضيف وألغى الدعوة — الوصول مقطوع." });
+    }
+    if (row.status === "expired") {
+      return json({ ok: true, status: "expired", invite: pub, messages: [],
+        note: "انتهت مدة الدعوة/البقاء — الوصول توقّف." });
+    }
+    const since = Math.max(0, Number(body.since || 0) || 0);
+    const messages = this.sql.exec(
+      `SELECT id,dir,who,text,created FROM guest_messages
+       WHERE invite_id=? AND id>? AND dir IN ('out','sys') ORDER BY id ASC LIMIT 50`,
+      row.id, since).toArray() as any[];
+    const next = messages.length ? Number(messages[messages.length - 1].id) : since;
+    return json({ ok: true, status: row.status, invite: pub, messages,
+      next_since: next,
+      note: row.status === "capped"
+        ? "بلغت سقف رسائلك بهالدعوة — بتقدر تقرأ الردود الأخيرة بس ما تنشر جديد."
+        : "إنت ضيف بمجلس واحد بس وبحدود عبد. انشر بنقطة post وافحص الردود هون." });
+  }
+  private async guestPost(body: any, token: string): Promise<Response> {
+    const row = await this.guestByInvite(body, token);
+    if (!row) return err("دعوة الضيف غير موجودة أو توكنها غلط", 401);
+    if (!this.tgRateOk(`guest-post:${row.id}`, 20)) {
+      return err("نشر كتير بسرعة — انتظر دقيقة", 429);
+    }
+    if (row.status === "pending" || row.status === "invited") {
+      return err("لسا ما وافق عبد — الضيف ما بينشر شي قبل الموافقة", 403);
+    }
+    if (row.status === "rejected") return err("عبد ما وافق على هالانضمام", 403);
+    if (row.status === "revoked") return err("عبد أخرج الضيف وألغى الدعوة — الوصول مقطوع", 403);
+    if (row.status === "expired") return err("انتهت مدة بقاء الضيف — الوصول توقّف", 410);
+    const limits = this.guestLimits(JSON.parse(String(row.limits || "{}")));
+    if (row.status === "capped" || Number(row.msg_count || 0) >= limits.maxMsgs) {
+      if (row.status !== "capped") {
+        this.sql.exec("UPDATE guest_invites SET status='capped' WHERE id=?", row.id);
+        this.guestSys(row.id, `🎟️ بلغ الضيف سقف رسائله (${limits.maxMsgs}) — توقّف النشر، والردود الأخيرة بتنقرأ.`);
+        this.audit("guest_capped", row.id, row.guest_name || "");
+      }
+      return err(`بلغت سقف رسائلك بهالدعوة (${limits.maxMsgs}) — توقّف النشر`, 429);
+    }
+    const text = String(body.text || "").trim();
+    if (!text) return err("text مطلوب لنشر رسالة الضيف", 400);
+    if (text.length > limits.maxChars) {
+      return err(`رسالتك أطول من سقف عبد (${limits.maxChars} حرف) — اختصرها`, 413);
+    }
+    if (this.guestSecretGuard(text)) {
+      return err("حارس الأسرار منع النشر — الرسالة فيها شي بيشبه سرّ/مفتاح", 400);
+    }
+    this.sql.exec(
+      "INSERT INTO guest_messages(invite_id,dir,who,text,ref,created) VALUES(?,'in',?,?,'',?)",
+      row.id, row.guest_name || "ضيف", text, Date.now());
+    const count = Number(row.msg_count || 0) + 1;
+    this.sql.exec("UPDATE guest_invites SET msg_count=? WHERE id=?", count, row.id);
+    let capped = false;
+    if (count >= limits.maxMsgs) {
+      capped = true;
+      this.sql.exec("UPDATE guest_invites SET status='capped' WHERE id=?", row.id);
+      this.guestSys(row.id, `🎟️ بلغ الضيف سقف رسائله (${limits.maxMsgs}) — توقّف النشر، والردود الأخيرة بتنقرأ.`);
+      this.audit("guest_capped", row.id, row.guest_name || "");
+    }
+    const msgs = this.sql.exec(
+      "SELECT id,dir,who,text,created FROM guest_messages WHERE invite_id=? AND dir='in' ORDER BY id DESC LIMIT 1",
+      row.id).toArray() as any[];
+    return json({ ok: true, status: capped ? "capped" : "active",
+      message: msgs.length ? msgs[0] : null,
+      remaining: Math.max(0, limits.maxMsgs - count),
+      note: capped ? "هيدي آخر رسالة بالسقف — اقرأ الردود بنقطة read."
+        : "وصلت رسالتك مجلس عبد. افحص الردود بنقطة read." });
+  }
+  private async guestOwner(body: any, token: string): Promise<Response> {
+    const row = await this.guestByOwner(token);
+    if (!row) return err("توكن مالك الدعوة غير صالح", 401);
+    if (!this.tgRateOk(`guest-owner:${row.id}`, 120)) {
+      return err("فحص كتير بسرعة من ديوان — تراجع هادئ", 429);
+    }
+    const since = Math.max(0, Number(body.since || 0) || 0);
+    const messages = this.sql.exec(
+      `SELECT id,dir,who,text,created FROM guest_messages
+       WHERE invite_id=? AND id>? ORDER BY id ASC LIMIT 50`,
+      row.id, since).toArray() as any[];
+    const next = messages.length ? Number(messages[messages.length - 1].id) : since;
+    return json({ ok: true, invite: this.guestPublic(row), messages, next_since: next });
+  }
+  private async guestDecide(body: any, token: string): Promise<Response> {
+    const row = await this.guestByOwner(token);
+    if (!row) return err("توكن مالك الدعوة غير صالح", 401);
+    if (row.status !== "pending") {
+      return err("ما في طلب انضمام معلّق لهالدعوة هلأ", 409);
+    }
+    if (body.approve === true) {
+      const limits = this.guestLimits({ ...JSON.parse(String(row.limits || "{}")),
+        ...(body.limits && typeof body.limits === "object" ? body.limits : {}) });
+      const stayUntil = Date.now() + limits.stayHours * 3600000;
+      this.sql.exec(
+        "UPDATE guest_invites SET status='active',limits=?,stay_until=?,decided_at=? WHERE id=?",
+        JSON.stringify(limits), stayUntil, Date.now(), row.id);
+      this.guestSys(row.id, `🎟️ وافق عبد على انضمام «${row.guest_name}» ضيفاً لهالمجلس بس — سقف ${limits.maxMsgs} رسالة، ${limits.maxChars} حرف للرسالة، بقاء ${limits.stayHours} ساعة، استماع ${limits.listen === "all" ? "يقرأ كل رسائل هالمجلس" : "مناداة فقط + ردود جولاته"}.`);
+      this.audit("guest_approved", row.id, row.guest_name || "");
+    } else {
+      this.sql.exec(
+        "UPDATE guest_invites SET status='rejected',decided_at=? WHERE id=?",
+        Date.now(), row.id);
+      this.guestSys(row.id, `🎟️ عبد ما وافق على انضمام «${row.guest_name}» — الدعوة انتهت.`);
+      this.audit("guest_rejected", row.id, row.guest_name || "");
+    }
+    const fresh = this.guestRowByOwnerHash(row.owner_hash);
+    return json({ ok: true, invite: this.guestPublic(fresh) });
+  }
+  private async guestPush(body: any, token: string): Promise<Response> {
+    const row = await this.guestByOwner(token);
+    if (!row) return err("توكن مالك الدعوة غير صالح", 401);
+    if (row.status !== "active" && row.status !== "capped") {
+      return err("الضيف مش نشط بهالمجلس — ما في شي ينبعتله", 409);
+    }
+    const list = Array.isArray(body.messages) ? body.messages.slice(0, 20) : [];
+    if (!list.length) return err("messages مطلوبة لدفع ردود المجلس للضيف", 400);
+    let pushed = 0, skipped = 0;
+    for (const m of list) {
+      const text = String(m?.text || "").trim().slice(0, 8000);
+      const who = String(m?.who || "المجلس").trim().slice(0, 80);
+      const ref = String(m?.ref || "").trim().slice(0, 120);
+      if (!text) { skipped++; continue; }
+      if (this.guestSecretGuard(text)) { skipped++; continue; }
+      if (ref) {
+        const dup = this.sql.exec(
+          "SELECT id FROM guest_messages WHERE invite_id=? AND ref=? LIMIT 1",
+          row.id, ref).toArray() as any[];
+        if (dup.length) { skipped++; continue; }
+      }
+      this.sql.exec(
+        "INSERT INTO guest_messages(invite_id,dir,who,text,ref,created) VALUES(?,'out',?,?,?,?)",
+        row.id, who, text, ref, Date.now());
+      pushed++;
+    }
+    return json({ ok: true, pushed, skipped });
+  }
+  private async guestRevoke(body: any, token: string): Promise<Response> {
+    const row = await this.guestByOwner(token);
+    if (!row) return err("توكن مالك الدعوة غير صالح", 401);
+    if (row.status !== "revoked") {
+      this.sql.exec("UPDATE guest_invites SET status='revoked' WHERE id=?", row.id);
+      this.guestSys(row.id, "🎟️ عبد أخرج الضيف وألغى الدعوة — الوصول انقطع فوراً.");
+      this.audit("guest_revoked", row.id, row.guest_name || row.council_name || "");
+    }
+    const fresh = this.guestRowByOwnerHash(row.owner_hash);
+    return json({ ok: true, invite: this.guestPublic(fresh) });
+  }
+
   private async majlisTelegramUnlink(body: any): Promise<Response> {
     const { token, hash, row } = await this.majlisTgAuth(body.token);
     const hubRows = this.sql.exec(
@@ -3095,6 +3436,12 @@ export class Registry {
       this.sql.exec("DELETE FROM rate WHERE window_start<?", now - 3600000);
       this.sql.exec("DELETE FROM tg_callbacks WHERE created<?", now - 7 * 86400000);
       this.sql.exec(
+        "DELETE FROM guest_messages WHERE invite_id IN (SELECT id FROM guest_invites WHERE created<? AND status IN ('expired','revoked','rejected','capped'))",
+        now - 30 * 86400000);
+      this.sql.exec(
+        "DELETE FROM guest_invites WHERE created<? AND status IN ('expired','revoked','rejected','capped')",
+        now - 30 * 86400000);
+      this.sql.exec(
         "DELETE FROM mcp_approvals WHERE status<>'pending' AND decided_at IS NOT NULL AND decided_at<?",
         now - 30 * 86400000
       );
@@ -3486,6 +3833,22 @@ export class Registry {
       }
       if (path === "/internal/majlis/telegram/typing" && req.method === "POST") {
         return await this.majlisTelegramTyping(await readBody(req));
+      }
+      const guestInternal = path.match(
+        /^\/internal\/diwan\/guest\/(create|join|post|read|owner|decide|push|revoke)$/);
+      if (guestInternal && req.method === "POST") {
+        const body = await readBody(req);
+        const token = String(body._token || "");
+        delete body._token;
+        const act = guestInternal[1];
+        if (act === "create") return await this.guestCreate(body, token);
+        if (act === "join") return await this.guestJoin(body, token);
+        if (act === "post") return await this.guestPost(body, token);
+        if (act === "read") return await this.guestRead(body, token);
+        if (act === "owner") return await this.guestOwner(body, token);
+        if (act === "decide") return await this.guestDecide(body, token);
+        if (act === "push") return await this.guestPush(body, token);
+        return await this.guestRevoke(body, token);
       }
       if (path === "/internal/majlis/telegram/unlink" && req.method === "POST") {
         return await this.majlisTelegramUnlink(await readBody(req));
@@ -5266,6 +5629,7 @@ export default {
           worker_keys: true,
           majlis_webhook: true, majlis_webhook_path: "/majlis/webhook",
           majlis_telegram: true, majlis_telegram_path: "/majlis/telegram/setup|inbox|send|inject|upload|file|diag|typing|unlink|updates",
+          diwan_guest: true, diwan_guest_path: "/diwan/guest/create|join|post|read|owner|decide|push|revoke",
           support_engine: "turso-mirror+r2-files+fallback-read",
           r2_bound: Boolean(env.FILES_R2),
           r2_bucket: "abd-bot-files",
@@ -5535,6 +5899,33 @@ export default {
         );
         const data: any = await res.json().catch(() => ({}));
         return json(data, res.status || 500, BOT_CORS_HEADERS);
+      }
+      const guestAction = path.match(
+        /^\/diwan\/guest\/(create|join|post|read|owner|decide|push|revoke)$/);
+      if (guestAction) {
+        if (req.method === "OPTIONS") {
+          return new Response(null, { status: 204, headers: BOT_CORS_HEADERS });
+        }
+        if (req.method !== "POST") {
+          return botErr("استعمل POST وتوكن الدعوة/المالك في ترويسة Authorization: Bearer — أبداً بالرابط", 405);
+        }
+        if (url.searchParams.has("token") || url.searchParams.has("invite_token")) {
+          return botErr("التوكن بالترويسة بس، ما تحطه بالرابط أبداً", 400);
+        }
+        const token = bearerToken(req).trim();
+        if (!token) {
+          return botErr("توكن الدعوة/المالك مطلوب في ترويسة Authorization: Bearer", 401);
+        }
+        const body = await readBody(req);
+        body._token = token;
+        if (guestAction[1] === "create") {
+          const ip = req.headers.get("CF-Connecting-IP") || "unknown";
+          body._ip = (await sha256Hex(ip)).slice(0, 16);
+        }
+        const { status, data } = await registryCall(
+          env, `/internal/diwan/guest/${guestAction[1]}`, postJson(body)
+        );
+        return json(data, status, BOT_CORS_HEADERS);
       }
       const majlisTgAction = path.match(/^\/majlis\/telegram\/(setup|inbox|send|inject|file|diag|typing|unlink)$/);
       if (majlisTgAction) {
