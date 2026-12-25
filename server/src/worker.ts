@@ -32,7 +32,7 @@ export interface Env {
   FILES_R2?: R2Bucket;
 }
 
-const VERSION = "3.43";
+const VERSION = "3.44";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -758,6 +758,9 @@ export class Registry {
     // v3.41 (Diwan v3.8): human guests share the same invite machinery;
     // kind only changes wording/badge and the browser page entry.
     addColumnIfMissing(this.sql, "guest_invites", "kind", "TEXT DEFAULT 'agent'");
+    // v3.44 (Diwan v3.12): temporary pause by Abd — not a revoke.
+    addColumnIfMissing(this.sql, "guest_invites", "paused_from", "TEXT DEFAULT ''");
+    addColumnIfMissing(this.sql, "guest_invites", "paused_at", "INTEGER DEFAULT 0");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS guest_messages(
       id INTEGER PRIMARY KEY AUTOINCREMENT, invite_id TEXT, dir TEXT,
       who TEXT DEFAULT '', text TEXT, ref TEXT DEFAULT '', created INTEGER)`);
@@ -2798,6 +2801,7 @@ export class Registry {
       created: Number(row.created || 0),
       expires_at: Number(row.expires_at || 0),
       stay_until: Number(row.stay_until || 0),
+      paused_at: Number(row.paused_at || 0),
     };
   }
   private async guestCreate(body: any, ownerToken: string): Promise<Response> {
@@ -2826,7 +2830,7 @@ export class Registry {
       return err("إنشاء دعوات كتير بسرعة — انتظر دقيقة وجرّب من جديد", 429);
     }
     const active = this.sql.exec(
-      "SELECT COUNT(*) AS c FROM guest_invites WHERE status IN ('invited','pending','active','capped')"
+      "SELECT COUNT(*) AS c FROM guest_invites WHERE status IN ('invited','pending','active','capped','paused')"
     ).toArray() as any[];
     if (active.length && Number(active[0].c || 0) >= 50) {
       return err("في دعوات ضيوف مفتوحة كتيرة على المحرك — ألغِ القديمة أولاً", 429);
@@ -2920,6 +2924,11 @@ export class Registry {
     if (row.status === "expired") {
       return json({ ok: true, status: "expired", invite: pub, messages: [],
         note: "انتهت مدة الدعوة/البقاء — الوصول توقّف." });
+    }
+    if (row.status === "paused") {
+      return json({ ok: true, status: "paused", invite: pub, messages: [],
+        next_since: Math.max(0, Number(body.since || 0) || 0),
+        note: "⏸️ موقوف مؤقتاً من عبد — ما بتقرأ رسائل جديدة ولا بتنشر حتى يعيد تشغيلك بزر ▶️ إعادة. دعوتك وحدودك وعدّادك محفوظة، هيدا مش إلغاء." });
     }
     const since = Math.max(0, Number(body.since || 0) || 0);
     const messages = (this.sql.exec(
@@ -3072,6 +3081,9 @@ export class Registry {
     if (row.status === "rejected") return err("عبد ما وافق على هالانضمام", 403);
     if (row.status === "revoked") return err("عبد أخرج الضيف وألغى الدعوة — الوصول مقطوع", 403);
     if (row.status === "expired") return err("انتهت مدة بقاء الضيف — الوصول توقّف", 410);
+    if (row.status === "paused") {
+      return err("⏸️ موقوف مؤقتاً من عبد — النشر والمرفقات واقفة حتى يعيد تشغيلك بزر ▶️ إعادة. دعوتك وحدودك وعدّاد رسائلك محفوظة، هيدا مش إلغاء.", 403);
+    }
     const limits = this.guestLimits(JSON.parse(String(row.limits || "{}")));
     if (row.status === "capped" || Number(row.msg_count || 0) >= limits.maxMsgs) {
       if (row.status !== "capped") {
@@ -3169,6 +3181,10 @@ export class Registry {
   }
   private async guestPush(body: any, token: string): Promise<Response> {
     const row = await this.guestByOwner(token);
+    if (row && row.status === "paused") {
+      return json({ ok: true, pushed: 0, skipped: 0, paused: true,
+        note: "⏸️ الضيف موقوف مؤقتاً — ما انبعتله شي جديد." });
+    }
     if (!row) return err("توكن مالك الدعوة غير صالح", 401);
     if (row.status !== "active" && row.status !== "capped") {
       return err("الضيف مش نشط بهالمجلس — ما في شي ينبعتله", 409);
@@ -3198,6 +3214,49 @@ export class Registry {
       pushed++;
     }
     return json({ ok: true, pushed, skipped });
+  }
+  // v3.44: Abd pauses/resumes a guest temporarily. Pause keeps the
+  // invite, limits, remaining counter and stay; the stay clock is
+  // frozen (extended by the paused span on resume). Never a revoke.
+  private async guestPause(body: any, token: string): Promise<Response> {
+    const row = await this.guestByOwner(token);
+    if (!row) return err("توكن مالك الدعوة غير صالح", 401);
+    if (!this.tgRateOk(`guest-pause:${row.id}`, 30)) {
+      return err("إيقاف/إعادة كتير بسرعة — انتظر دقيقة", 429);
+    }
+    const wantPaused = body.paused === true;
+    const now = Date.now();
+    if (wantPaused) {
+      if (row.status === "paused") {
+        return json({ ok: true, invite: this.guestPublic(row),
+          note: "⏸️ الضيف موقوف مؤقتاً أصلاً." });
+      }
+      if (row.status !== "active" && row.status !== "capped") {
+        return err("الإيقاف المؤقت لضيف نشط بس — هالدعوة حالتها " + row.status, 409);
+      }
+      this.sql.exec(
+        "UPDATE guest_invites SET status='paused',paused_from=?,paused_at=? WHERE id=?",
+        row.status, now, row.id);
+      this.guestSys(row.id, "⏸️ عبد أوقف الضيف مؤقتاً — ما بينشر ولا بيقرأ رسائل جديدة حتى يعيد تشغيله بزر ▶️ إعادة. الدعوة والحدود والعدّاد محفوظة.");
+      this.audit("guest_paused", row.id, row.guest_name || "");
+    } else {
+      if (row.status !== "paused") {
+        return err("الضيف مش موقوف مؤقتاً — حالته " + row.status, 409);
+      }
+      const limits = this.guestLimits(JSON.parse(String(row.limits || "{}")));
+      const back = (row.paused_from === "capped" ||
+        Number(row.msg_count || 0) >= limits.maxMsgs) ? "capped" : "active";
+      const pausedSpan = Math.max(0, now - Number(row.paused_at || now));
+      const stayUntil = Number(row.stay_until || 0) > 0
+        ? Number(row.stay_until) + pausedSpan : 0;
+      this.sql.exec(
+        "UPDATE guest_invites SET status=?,paused_from='',paused_at=0,stay_until=? WHERE id=?",
+        back, stayUntil, row.id);
+      this.guestSys(row.id, "▶️ عبد أعاد تشغيل الضيف — رجع نشطاً بنفس حدوده وعدّاده المتبقي.");
+      this.audit("guest_resumed", row.id, row.guest_name || "");
+    }
+    const fresh = this.guestRowByOwnerHash(row.owner_hash);
+    return json({ ok: true, invite: this.guestPublic(fresh) });
   }
   private async guestRevoke(body: any, token: string): Promise<Response> {
     const row = await this.guestByOwner(token);
@@ -4006,7 +4065,7 @@ export class Registry {
         return await this.majlisTelegramTyping(await readBody(req));
       }
       const guestInternal = path.match(
-        /^\/internal\/diwan\/guest\/(create|join|post|read|owner|decide|push|revoke)$/);
+        /^\/internal\/diwan\/guest\/(create|join|post|read|owner|decide|push|pause|revoke)$/);
       if (guestInternal && req.method === "POST") {
         const body = await readBody(req);
         const token = String(body._token || "");
@@ -4019,6 +4078,7 @@ export class Registry {
         if (act === "owner") return await this.guestOwner(body, token);
         if (act === "decide") return await this.guestDecide(body, token);
         if (act === "push") return await this.guestPush(body, token);
+        if (act === "pause") return await this.guestPause(body, token);
         return await this.guestRevoke(body, token);
       }
       if (path === "/internal/majlis/telegram/unlink" && req.method === "POST") {
@@ -5866,6 +5926,7 @@ function render(d){
     pending:"⏳ في انتظار موافقة عبد… ما رح تشوف ولا تنشر شي قبل الموافقة. الصفحة بتفحص لحالها.",
     active:"🟢 وافق عبد — إنت ضيف بهالمجلس بس وبحدوده. اكتب تحت ونادي الوكلاء بـ@.",
     capped:"⛔ بلغت سقف رسائلك بهالدعوة — بتقدر تقرأ الردود الأخيرة بس.",
+    paused:"⏸️ عبد أوقفك مؤقتاً — ما بتقرأ جديد ولا بتنشر حتى يعيد تشغيلك. دعوتك وحدودك محفوظة، الصفحة بتفحص لحالها.",
     rejected:"🚫 عبد ما وافق على هالانضمام. الدعوة انتهت.",
     revoked:"✂️ عبد أخرجك وألغى الدعوة — الوصول انقطع.",
     expired:"⌛ انتهت مدة الدعوة/البقاء — الوصول توقّف."};
@@ -5942,8 +6003,8 @@ export default {
           worker_keys: true,
           majlis_webhook: true, majlis_webhook_path: "/majlis/webhook",
           majlis_telegram: true, majlis_telegram_path: "/majlis/telegram/setup|inbox|send|inject|upload|file|diag|typing|unlink|updates",
-          diwan_guest: true, diwan_guest_path: "/diwan/guest/create|join|post|read|owner|decide|push|revoke|page",
-          diwan_human_guest: true, diwan_guest_attachments: true,
+          diwan_guest: true, diwan_guest_path: "/diwan/guest/create|join|post|read|owner|decide|push|pause|revoke|page",
+          diwan_human_guest: true, diwan_guest_attachments: true, diwan_guest_pause: true,
           support_engine: "turso-mirror+r2-files+fallback-read",
           r2_bound: Boolean(env.FILES_R2),
           r2_bucket: "abd-bot-files",
@@ -6220,7 +6281,7 @@ export default {
         return guestHumanPage();
       }
       const guestAction = path.match(
-        /^\/diwan\/guest\/(create|join|post|read|owner|decide|push|revoke)$/);
+        /^\/diwan\/guest\/(create|join|post|read|owner|decide|push|pause|revoke)$/);
       if (guestAction) {
         if (req.method === "OPTIONS") {
           return new Response(null, { status: 204, headers: BOT_CORS_HEADERS });

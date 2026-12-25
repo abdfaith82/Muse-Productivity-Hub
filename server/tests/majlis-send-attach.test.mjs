@@ -2,7 +2,7 @@
 // upload mode=store never injects; own-bot media accepts data URL.
 import { readFileSync } from "node:fs"; import assert from "node:assert";
 const src = readFileSync(new URL("../src/worker.ts", import.meta.url), "utf8");
-assert(src.includes('const VERSION = "3.43"'));
+assert(src.includes('const VERSION = "3.44"'));
 const send = src.slice(src.indexOf("private async majlisTelegramSend"),
   src.indexOf("private async majlisTelegramInject"));
 assert(send.includes("sanitizeAttachments(body.attachments)"), "send accepts attachments");

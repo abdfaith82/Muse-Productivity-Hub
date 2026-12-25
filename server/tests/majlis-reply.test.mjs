@@ -5,7 +5,7 @@
 import fs from "fs";
 import assert from "assert";
 const src = fs.readFileSync(new URL("../src/worker.ts", import.meta.url), "utf8");
-assert(src.includes('const VERSION = "3.43"'), "engine version 3.43");
+assert(src.includes('const VERSION = "3.44"'), "engine version 3.44");
 assert(src.includes("body.reply_to_message_id"), "reads reply_to_message_id");
 assert(src.includes("sendBody.reply_parameters = { message_id: replyTo }"),
   "passes reply_parameters to Telegram sendMessage");

@@ -6,10 +6,10 @@ const src = readFileSync(new URL("../src/worker.ts", import.meta.url), "utf8");
 
 // source checks: routes, hashed tokens, approval gate, isolation, caps
 for (const marker of [
-  '"/diwan/guest/create|join|post|read|owner|decide|push|revoke|page"',
+  '"/diwan/guest/create|join|post|read|owner|decide|push|pause|revoke|page"',
   "guest_invites", "guest_messages", "invite_hash", "owner_hash",
   "guestCreate", "guestJoin", "guestRead", "guestPost", "guestOwner",
-  "guestDecide", "guestPush", "guestRevoke", "guestExpire",
+  "guestDecide", "guestPush", "guestPause", "guestRevoke", "guestExpire",
   "بانتظار موافقة عبد", "استعمال واحد", "بلغت سقف رسائلك",
   "هالدعوة لمجلس واحد بس", "حارس الأسرار", "guest-create-ip:",
   "التوكن بالترويسة بس",
@@ -190,7 +190,7 @@ assert(!pageBody.includes("telegramApi("), "human page never touches Telegram/Ka
 console.log("diwan human guest engine checks PASSED");
 
 // v3.42: open/custom-days expiry + historyAll
-assert(src.includes('const VERSION = "3.43"'), "engine v3.43 (was 3.42)");
+assert(src.includes('const VERSION = "3.44"'), "engine v3.44 (was 3.42)");
 assert(src.includes("historyAll"), "historyAll limit kept");
 assert(src.includes("expiresAt !== 0"), "open invite expires_at=0 accepted");
 assert(src.includes("3650 * 86400000"), "custom days cap");
@@ -200,7 +200,7 @@ console.log("✓ v3.42 open expiry + historyAll source checks");
 
 // v3.43 guest real attachments: image/video/audio/files, allowlist,
 // size caps, magic bytes, engine storage 30 days, owner/read return.
-assert(src.includes('const VERSION = "3.43"'), "engine v3.43");
+assert(src.includes('const VERSION = "3.44"'), "engine v3.44");
 for (const marker of [
   "guestAttachmentPlan", "guestStoreAttachment", "diwan_guest_attachments",
   'addColumnIfMissing(this.sql, "guest_messages", "attachments"',
@@ -222,3 +222,11 @@ assert(planBody.includes("5 * MB") && planBody.includes("10 * MB") &&
   planBody.includes("2 * MB"), "per-type size caps");
 assert(!planBody.includes("telegramApi("), "guest attach never touches Telegram/Katy");
 console.log("✓ v3.43 guest attachments source checks");
+
+// v3.44 pause/resume source checks (Diwan v3.12)
+for (const marker of [
+  "paused_from", "paused_at", "guest_paused", "guest_resumed",
+  "موقوف مؤقتاً من عبد", "مش إلغاء", "diwan_guest_pause",
+]) assert(src.includes(marker), "pause marker " + marker);
+assert(src.includes('row.status === "paused"'), "paused gate present");
+console.log("guest pause markers ok");
