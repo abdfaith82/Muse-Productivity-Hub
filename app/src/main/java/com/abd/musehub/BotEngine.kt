@@ -1185,6 +1185,8 @@ internal object HostedClient {
                         401, 403 -> "توكن الإدارة مرفوض ($code). تحقق من ADMIN_TOKEN داخل شاشة المحرك المستضاف."
                         404 -> "غير موجود (404). تحقق من رابط المحرك وأنه نُشر بالإصدار الأحدث، أو أن البوت/الغرفة حُذف."
                         409 -> "تعارض (409): ${json.optString("error", "ربما @username مستخدم من بوت آخر.")}"
+                        423 -> json.optString("description",
+                            "محرك عبد موقوف مؤقتاً عن المنظومة — المحلي شغال، والرسائل محفوظة حتى الاستئناف")
                         else -> "المحرك المستضاف رد بخطأ $code: ${json.optString("error", text.take(200))}"
                     }
                 )
@@ -1197,6 +1199,19 @@ internal object HostedClient {
 
     fun usage(url: String, token: String): JSONObject =
         request(url, "/api/usage", token)
+
+    // v3.32: إيقاف محرك عبد لكل تطبيق مع حفظ الرسائل (توكن الإدارة الحالي)
+    fun appPause(url: String, token: String): JSONObject =
+        request(url, "/api/app-pause", token)
+
+    fun setAppPause(
+        url: String, token: String, app: String,
+        paused: Boolean? = null, autoThreshold: Int? = null
+    ): JSONObject = request(url, "/api/app-pause", token, JSONObject().apply {
+        put("app", app)
+        if (paused != null) put("paused", paused)
+        if (autoThreshold != null) put("auto_threshold", autoThreshold)
+    })
 
     /** نداء إدارة عام (v3.25 MCP): نفس توكن الإدارة الحالي، بلا أسرار جديدة. */
     fun adminJson(

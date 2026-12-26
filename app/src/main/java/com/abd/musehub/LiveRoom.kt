@@ -15,7 +15,7 @@ import java.util.concurrent.TimeUnit
 // الآن: WebSocket أثناء فتح الغرفة فقط (توفير بيانات وبطارية)، إعادة اتصال
 // تلقائية بتراجع تدريجي، واستطلاع احتياطي قصير عند تعذر الاتصال الحي.
 
-internal enum class LiveState { CONNECTING, LIVE, POLLING }
+internal enum class LiveState { CONNECTING, LIVE, POLLING, PAUSED }
 
 internal sealed class LiveEvent {
     data class NewMessage(val msg: HostedMsg) : LiveEvent()

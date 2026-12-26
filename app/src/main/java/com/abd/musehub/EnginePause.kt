@@ -1,0 +1,412 @@
+package com.abd.musehub
+
+// v3.32: لوحة «⏸️ إيقاف محرك عبد» لكل تطبيق (ديوان/المجلس/المنظومة)
+// مع حفظ الرسائل — تخفيف استهلاك المحرك بلا فقدان أي رسالة. إيقاف
+// المنظومة نفسها يوقف polling وفحص الخلفية فورًا على الهاتف كمان،
+// والمحلي يبقى شغالًا. الحالة محفوظة محليًا وتبقى بعد إعادة الفتح،
+// وعند الاستئناف تُسحب الرسائل المحفوظة. الحد الصريح: رسالة تيليجرام
+// الواصلة طلب Worker واحد حتى مع الرد الفوري؛ التوفير polling+قاعدة+ذكاء.
+
+import android.content.Context
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+
+/** حالة إيقاف المنظومة على الهاتف: محفوظة محليًا وتبقى بعد إعادة
+ *  الفتح حتى لو ما في شبكة، وخدمة الخلفية تقرأها فلا تفحص المحرك. */
+internal object EnginePauseStore {
+    var hubPaused by mutableStateOf(false)
+        private set
+    private var loaded = false
+
+    private fun prefs(ctx: Context) =
+        ctx.getSharedPreferences("engine-pause", Context.MODE_PRIVATE)
+
+    fun init(ctx: Context) {
+        if (loaded) return
+        hubPaused = prefs(ctx).getBoolean("hubPaused", false)
+        loaded = true
+    }
+
+    /** قراءة مباشرة من الحفظ لخيط الخلفية (بلا اعتماد على حالة واجهة). */
+    fun hubPausedPersisted(ctx: Context): Boolean =
+        prefs(ctx).getBoolean("hubPaused", false)
+
+    fun setHubPaused(ctx: Context, paused: Boolean) {
+        hubPaused = paused
+        loaded = true
+        prefs(ctx).edit().putBoolean("hubPaused", paused).apply()
+        HubBackgroundService.refreshNotification(ctx)
+    }
+}
+
+internal data class AppPauseInfo(
+    val paused: Boolean,
+    val pausedAt: Long,
+    val autoThreshold: Int
+)
+
+internal data class EnginePauseStatus(
+    val apps: Map<String, AppPauseInfo>,
+    val usagePercentToday: Double,
+    val note: String
+)
+
+internal fun parseEnginePause(j: JSONObject): EnginePauseStatus {
+    val appsObj = j.optJSONObject("apps") ?: JSONObject()
+    val apps = mutableMapOf<String, AppPauseInfo>()
+    for (app in listOf("diwan", "majlis", "hub")) {
+        val o = appsObj.optJSONObject(app) ?: JSONObject()
+        apps[app] = AppPauseInfo(
+            paused = o.optBoolean("paused", false),
+            pausedAt = o.optLong("paused_at", 0L),
+            autoThreshold = o.optInt("auto_threshold", 0)
+        )
+    }
+    return EnginePauseStatus(
+        apps = apps,
+        usagePercentToday = j.optDouble("usage_percent_today", 0.0),
+        note = j.optString("note")
+    )
+}
+
+/** سحب المحفوظ عند استئناف المنظومة: الغرف وآخر رسائلها إلى الكاش
+ *  المحلي، فيظهر ما وصل أثناء الإيقاف بلا انتظار دورة فحص. */
+internal fun pullHeldHosted(ctx: Context, url: String, token: String): Int {
+    var fresh = 0
+    val rooms = HostedClient.listRooms(url, token)
+    for (room in rooms) {
+        val page = HostedClient.messagesPage(url, token, room.id, limit = 50)
+        if (page.messages.isEmpty()) continue
+        val cached = HostedCache.load(ctx, room.id)
+        val known = cached.messages.map { it.id }.toSet()
+        fresh += page.messages.count { it.id !in known }
+        val merged = (cached.messages + page.messages)
+            .associateBy { it.id }.values
+            .sortedWith(compareBy<HostedMsg> { it.created }.thenBy { it.id })
+        HostedCache.save(ctx, room.id, merged,
+            maxOf(page.total, merged.size), cached.pinnedId)
+    }
+    return fresh
+}
+
+/** استئناف المنظومة من الشريط أو اللوحة: الخادم أولًا، بعدين المحلي،
+ *  بعدين سحب المحفوظ — حتى ما يرجع polling على محرك لسا موقوف. */
+internal fun resumeHubAsync(
+    ctx: Context, url: String, token: String, scope: CoroutineScope,
+    showNotice: (String) -> Unit, onDone: (Boolean) -> Unit = {}
+) {
+    if (url.isBlank() || token.isBlank()) {
+        showNotice("احفظ رابط المحرك وتوكن إدارته في «المحرك المستضاف» أولًا للاستئناف.")
+        onDone(false)
+        return
+    }
+    scope.launch(Dispatchers.IO) {
+        try {
+            HostedClient.setAppPause(url, token, "hub", paused = false)
+            val fresh = try { pullHeldHosted(ctx, url, token) } catch (e: Exception) { 0 }
+            withContext(Dispatchers.Main) {
+                EnginePauseStore.setHubPaused(ctx, false)
+                showNotice(
+                    "▶️ استُؤنف محرك عبد على المنظومة — رجع الفحص والجسر." +
+                        if (fresh > 0) " سُحبت $fresh رسالة محفوظة من فترة الإيقاف."
+                        else " ما في رسائل جديدة محفوظة."
+                )
+                onDone(true)
+            }
+        } catch (e: Exception) {
+            withContext(Dispatchers.Main) {
+                showNotice("تعذر الاستئناف: ${hostedErrorAr(e)}")
+                onDone(false)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun EnginePauseBanner(
+    url: String, token: () -> String,
+    showNotice: (String) -> Unit, goHosted: () -> Unit
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    Card(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.secondaryContainer)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "⏸️ المحرك موقوف مؤقتاً عن المنظومة — المحلي شغال",
+                fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f)
+            )
+            HGap(8)
+            Button(
+                enabled = !busy,
+                onClick = {
+                    if (url.isBlank() || token().isBlank()) {
+                        goHosted()
+                    } else {
+                        busy = true
+                        resumeHubAsync(ctx, url, token(), scope, showNotice) {
+                            busy = false
+                        }
+                    }
+                },
+                modifier = Modifier.heightIn(min = 48.dp)
+                    .semantics { contentDescription = "استئناف محرك عبد على المنظومة" }
+            ) { Text(if (busy) "جارٍ الاستئناف…" else "▶️ استئناف") }
+        }
+    }
+}
+
+@Composable
+internal fun EnginePauseCard(
+    url: String, token: () -> String, showNotice: (String) -> Unit
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var status by remember(url) { mutableStateOf<EnginePauseStatus?>(null) }
+    var error by remember(url) { mutableStateOf("") }
+    var busyApp by remember { mutableStateOf("") }
+    var confirmPause by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    fun applyStatus(j: JSONObject) {
+        val parsed = parseEnginePause(j)
+        status = parsed
+        error = ""
+        // حقيقة الخادم تزامن المحلي: إيقاف تلقائي أو من مكان آخر يوقف
+        // polling الهاتف كمان، واستئناف خارجي يعيده.
+        val serverHub = parsed.apps["hub"]?.paused ?: false
+        if (serverHub != EnginePauseStore.hubPaused) {
+            EnginePauseStore.setHubPaused(ctx, serverHub)
+        }
+    }
+
+    fun failText(e: Exception): String =
+        if (e is HostedHttpException && e.code == 404) {
+            "محركك الحالي أقدم من v3.45 ولا يعرف إيقاف التطبيقات بعد. حدّث المحرك وستظهر اللوحة بنفس توكن الإدارة."
+        } else {
+            "تعذر الاتصال بلوحة الإيقاف: ${hostedErrorAr(e)}"
+        }
+
+    fun refresh() {
+        if (url.isBlank() || token().isBlank()) {
+            error = "احفظ رابط المحرك وتوكن إدارته أولًا لتظهر لوحة الإيقاف."
+            return
+        }
+        busyApp = "refresh"
+        scope.launch(Dispatchers.IO) {
+            try {
+                val j = HostedClient.appPause(url, token())
+                withContext(Dispatchers.Main) { applyStatus(j); busyApp = "" }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) { error = failText(e); busyApp = "" }
+            }
+        }
+    }
+
+    fun setPaused(app: String, name: String, paused: Boolean) {
+        // إيقاف المنظومة يوقف polling الهاتف فورًا قبل رد الخادم؛
+        // إن فشل الطلب نرجع كما كنا ونصرّح بالخطأ.
+        if (app == "hub" && paused) EnginePauseStore.setHubPaused(ctx, true)
+        busyApp = app
+        scope.launch(Dispatchers.IO) {
+            try {
+                val j = HostedClient.setAppPause(url, token(), app, paused = paused)
+                val fresh = if (app == "hub" && !paused) {
+                    try { pullHeldHosted(ctx, url, token()) } catch (e: Exception) { 0 }
+                } else 0
+                withContext(Dispatchers.Main) {
+                    applyStatus(j)
+                    busyApp = ""
+                    showNotice(
+                        if (paused) {
+                            "⏸️ أُوقف محرك عبد مؤقتاً عن $name — الرسائل تُحفظ وتصل عند الاستئناف." +
+                                if (app == "hub") " توقف فحص الهاتف والخلفية فورًا، والمحلي شغال."
+                                else ""
+                        } else {
+                            "▶️ استُؤنف محرك عبد على $name." +
+                                if (fresh > 0) " سُحبت $fresh رسالة محفوظة." else ""
+                        }
+                    )
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    if (app == "hub" && paused) {
+                        EnginePauseStore.setHubPaused(ctx, false)
+                    }
+                    error = failText(e)
+                    busyApp = ""
+                }
+            }
+        }
+    }
+
+    fun setThreshold(app: String, name: String, threshold: Int) {
+        busyApp = app
+        scope.launch(Dispatchers.IO) {
+            try {
+                val j = HostedClient.setAppPause(
+                    url, token(), app, autoThreshold = threshold)
+                withContext(Dispatchers.Main) {
+                    applyStatus(j)
+                    busyApp = ""
+                    val nowPaused = status?.apps?.get(app)?.paused ?: false
+                    showNotice(
+                        if (threshold == 0) "إيقاف $name التلقائي مطفأ."
+                        else "سيُوقف $name تلقائيًا عند $threshold٪ من التقدير الداخلي اليومي." +
+                            if (nowPaused) " وهو موقوف الآن لأن النسبة بلغتها." else ""
+                    )
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) { error = failText(e); busyApp = "" }
+            }
+        }
+    }
+
+    LaunchedEffect(url) { refresh() }
+
+    Card(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Text("⏸️ إيقاف محرك عبد", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            Text(
+                "إيقاف مؤقت لكل تطبيق مربوط بالمحرك لتخفيف الاستهلاك، مع حفظ " +
+                    "الرسائل: ما بيضيع شي، والمحفوظ يوصل عند الاستئناف. " +
+                    "إيقاف المنظومة بيوقف فحص الهاتف وخدمة الخلفية فورًا والمحلي بيبقى شغالًا.",
+                fontSize = 12.sp
+            )
+            Text(
+                "الحد الصريح: رسالة تيليجرام الواصلة طلب Worker واحد حتى مع " +
+                    "الرد الفوري؛ التوفير في polling وقاعدة البيانات والذكاء.",
+                fontSize = 12.sp, fontWeight = FontWeight.Bold
+            )
+            Gap(6)
+            OutlinedButton(
+                enabled = busyApp.isEmpty(),
+                onClick = { refresh() },
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    .semantics { contentDescription = "تحديث حالة إيقاف محرك عبد" }
+            ) {
+                Text(if (busyApp == "refresh") "جارٍ جلب الحالة…"
+                     else "🔄 تحديث حالة الإيقاف")
+            }
+            if (error.isNotBlank()) {
+                Text(error, fontSize = 13.sp, color = MaterialTheme.colorScheme.error)
+            }
+            status?.let { st ->
+                Gap(6)
+                Text(
+                    "استهلاك اليوم التقديري داخل المحرك: " +
+                        "${"%.2f".format(st.usagePercentToday)}٪ " +
+                        "(طلبات Bot API/100000 — تقدير داخلي، لا عدّاد Cloudflare الرسمي)",
+                    fontSize = 13.sp, fontWeight = FontWeight.Bold
+                )
+                val rows = listOf(
+                    Triple("diwan", "ديوان", "ضيوف ديوان وحقن Katy تُحفظ held"),
+                    Triple("majlis", "المجلس", "صندوق تيليجرام يُحفظ ولا يُقرأ"),
+                    Triple("hub", "المنظومة", "Bot API وMCP والجسر وفحص الهاتف يقفون")
+                )
+                for ((app, name, desc) in rows) {
+                    val info = st.apps[app] ?: AppPauseInfo(false, 0L, 0)
+                    Gap(8)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                (if (info.paused) "⏸️ " else "▶️ ") + name +
+                                    if (info.paused) " — موقوف مؤقتاً" else " — شغال",
+                                fontSize = 15.sp, fontWeight = FontWeight.Bold
+                            )
+                            Text(desc, fontSize = 12.sp)
+                            if (info.paused && info.pausedAt > 0) {
+                                Text("منذ ${fmtDate(info.pausedAt)}", fontSize = 12.sp)
+                            }
+                        }
+                        Switch(
+                            checked = info.paused,
+                            enabled = busyApp.isEmpty(),
+                            onCheckedChange = { want ->
+                                if (want) confirmPause = app to name
+                                else setPaused(app, name, false)
+                            },
+                            modifier = Modifier.semantics {
+                                contentDescription = "إيقاف محرك عبد عن $name"
+                            }
+                        )
+                    }
+                    Text("إيقاف تلقائي عند بلوغ النسبة اليومية:", fontSize = 12.sp)
+                    ChipRow(
+                        options = listOf("مطفأ", "80٪", "90٪"),
+                        selected = when (info.autoThreshold) {
+                            80 -> "80٪"; 90 -> "90٪"; else -> "مطفأ"
+                        }
+                    ) { picked ->
+                        val threshold = when (picked) {
+                            "80٪" -> 80; "90٪" -> 90; else -> 0
+                        }
+                        if (threshold != info.autoThreshold && busyApp.isEmpty()) {
+                            setThreshold(app, name, threshold)
+                        }
+                    }
+                }
+                Text(
+                    "الاستئناف اليدوي ممكن دائمًا ولو فوق العتبة؛ الفحص الجديد " +
+                        "(تفريغ العدّاد أو قراءة الحالة) بيعيد الإيقاف إن بقيت فوقها.",
+                    fontSize = 12.sp
+                )
+            }
+        }
+    }
+
+    confirmPause?.let { (app, name) ->
+        ConfirmDialog(
+            title = "إيقاف محرك عبد عن $name؟",
+            text = "بيتوقف مؤقتًا مع حفظ الرسائل — ما بيضيع شي، والمحفوظ " +
+                "يوصل عند الاستئناف." +
+                if (app == "hub") {
+                    " فحص الهاتف وخدمة الخلفية بيوقفوا فورًا، والمحلي بيبقى شغالًا،" +
+                        " وبيظهر شريط استئناف أعلى التطبيق."
+                } else "",
+            confirmLabel = "⏸️ إيقاف مع حفظ الرسائل",
+            onConfirm = {
+                confirmPause = null
+                setPaused(app, name, true)
+            },
+            onDismiss = { confirmPause = null }
+        )
+    }
+}

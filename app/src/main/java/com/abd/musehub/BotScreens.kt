@@ -2045,6 +2045,13 @@ internal fun HostedRoomsPanel(
 
     fun refreshRooms() {
         if (url.isBlank()) return
+        // v3.32: المنظومة موقوفة — ما في جلب من المحرك؛ الكاش المحلي يبقى
+        if (EnginePauseStore.hubPaused) {
+            loading = false
+            loadError = "⏸️ المحرك موقوف مؤقتاً عن المنظومة — المحلي شغال، " +
+                "والغرف المستضافة تُسحب عند الاستئناف من الشريط أعلى التطبيق."
+            return
+        }
         loading = true
         scope.launch(Dispatchers.IO) {
             try {
@@ -2091,6 +2098,13 @@ internal fun HostedRoomsPanel(
     fun refreshMessages() {
         val room = selectedRoom ?: return
         if (messagesLoading) return
+        // v3.32: موقوف — أعرض المحلي المحفوظ بلا فحص محرك
+        if (EnginePauseStore.hubPaused) {
+            messagesLoading = false
+            messagesError = "⏸️ المحرك موقوف مؤقتاً عن المنظومة — أعرض النسخة " +
+                "المحلية المحفوظة، والمحفوظ على المحرك يوصل عند الاستئناف."
+            return
+        }
         messagesLoading = true
         scope.launch(Dispatchers.IO) {
             try {
@@ -2221,9 +2235,14 @@ internal fun HostedRoomsPanel(
     }
     // v3.22: اتصال حي WebSocket أثناء فتح الغرفة فقط، إعادة اتصال بتراجع
     // تدريجي، واستطلاع احتياطي قصير عند تعذره — الرسائل تصل وحدها بلا زر.
-    LaunchedEffect(selectedRoom?.id, url) {
+    // v3.32: الإيقاف يقطع الاتصال الحي والاستطلاع فورًا، والاستئناف يعيدهما
+    LaunchedEffect(selectedRoom?.id, url, EnginePauseStore.hubPaused) {
         val room = selectedRoom ?: return@LaunchedEffect
         if (url.isBlank()) return@LaunchedEffect
+        if (EnginePauseStore.hubPaused) {
+            liveState = LiveState.PAUSED
+            return@LaunchedEffect
+        }
         var backoffMs = if (dataState.value.settings.lowDataMode) 15000L else 5000L
         while (true) {
             val conn = LiveRoomConnection(url, token(), room.id,
@@ -2407,6 +2426,7 @@ internal fun HostedRoomsPanel(
                                 LiveState.LIVE -> " • 🟢 متصل مباشرة"
                                 LiveState.CONNECTING -> " • 🟡 جارٍ الاتصال…"
                                 LiveState.POLLING -> " • ⚪ تحديث دوري"
+                                LiveState.PAUSED -> " • ⏸️ المحرك موقوف مؤقتاً"
                             } +
                             if (BridgeEngine.busy != null) " • 🤖 $BridgeEngine.busy يكتب الآن…" else "",
                         fontSize = 11.sp,
@@ -3359,6 +3379,12 @@ internal fun HostedScreen(
             // v3.24: عدّاد استهلاك محسوب داخل محرك عبد (لا عدّاد Cloudflare الرسمي)
             if (url.isNotBlank()) {
                 EngineUsageCard(url = url.trim(), token = { token() })
+                Gap(10)
+                // v3.32: لوحة إيقاف محرك عبد حدّ العدّاد، بنفس توكن الإدارة
+                EnginePauseCard(
+                    url = url.trim(), token = { token() },
+                    showNotice = showNotice
+                )
                 Gap(10)
             }
             if (url.isBlank()) {

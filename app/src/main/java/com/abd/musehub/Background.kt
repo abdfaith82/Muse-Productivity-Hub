@@ -125,6 +125,17 @@ internal object BridgeEngine {
     private suspend fun loop(ctx: Context) {
         while (running) {
             val lowData = try { Store.load(ctx).settings.lowDataMode } catch (e: Exception) { false }
+            // v3.32: المنظومة موقوفة عن المحرك — ما في فحص محرك ولا جسر
+            // ولا مزامنة دعم؛ المحلي (مجدول/نسخ/ملخص) بيبقى شغالًا.
+            if (EnginePauseStore.hubPausedPersisted(ctx)) {
+                try { Scheduler.tick(ctx) } catch (e: Exception) { }
+                if (System.currentTimeMillis() - lastWatchAt >= 60000L) {
+                    lastWatchAt = System.currentTimeMillis()
+                    try { dailyJobs(ctx) } catch (e: Exception) { }
+                }
+                delay(15000)
+                continue
+            }
             if (System.currentTimeMillis() < quotaBackoffUntil) {
                 // حصة مستنفدة: لا محاولات عدوانية، فحص بعد التراجع فقط
                 delay(60000)
@@ -428,23 +439,9 @@ class HubBackgroundService : Service() {
             return START_NOT_STICKY
         }
         ensureChannels(this)
-        val stopPi = PendingIntent.getService(
-            this, 72,
-            Intent(this, HubBackgroundService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val openPi = PendingIntent.getActivity(
-            this, 73, Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val notification = Notification.Builder(this, BG_CHANNEL)
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setContentTitle("منظومة الإنتاجية تعمل في الخلفية")
-            .setContentText("جسر النماذج وإشعارات الغرف يعملان. حسابات Muse على الويب تبقى بيدك.")
-            .setContentIntent(openPi)
-            .addAction(Notification.Action.Builder(null, "إيقاف", stopPi).build())
-            .setOngoing(true)
-            .build()
+        EnginePauseStore.init(this)
+        serviceRunning = true
+        val notification = buildNotification(this)
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(74, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
@@ -455,12 +452,51 @@ class HubBackgroundService : Service() {
     }
 
     override fun onDestroy() {
+        serviceRunning = false
         BridgeEngine.stop()
         super.onDestroy()
     }
 
     companion object {
         const val ACTION_STOP = "com.abd.musehub.STOP_BACKGROUND"
+        @Volatile private var serviceRunning = false
+
+        /** إشعار الخلفية يصرّح بحالة إيقاف المحرك (v3.32). */
+        fun buildNotification(ctx: Context): Notification {
+            val paused = EnginePauseStore.hubPausedPersisted(ctx)
+            val stopPi = PendingIntent.getService(
+                ctx, 72,
+                Intent(ctx, HubBackgroundService::class.java).setAction(ACTION_STOP),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val openPi = PendingIntent.getActivity(
+                ctx, 73, Intent(ctx, MainActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            return Notification.Builder(ctx, BG_CHANNEL)
+                .setSmallIcon(android.R.drawable.stat_notify_sync)
+                .setContentTitle(
+                    if (paused) "⏸️ المحرك موقوف مؤقتاً عن المنظومة"
+                    else "منظومة الإنتاجية تعمل في الخلفية")
+                .setContentText(
+                    if (paused) "المحلي شغال، وما في فحص للمحرك ولا جسر حتى الاستئناف من التطبيق."
+                    else "جسر النماذج وإشعارات الغرف يعملان. حسابات Muse على الويب تبقى بيدك.")
+                .setContentIntent(openPi)
+                .addAction(Notification.Action.Builder(null, "إيقاف", stopPi).build())
+                .setOngoing(true)
+                .build()
+        }
+
+        /** تحديث الإشعار فور تبدّل حالة الإيقاف إن كانت الخدمة حية. */
+        fun refreshNotification(ctx: Context) {
+            if (!serviceRunning) return
+            try {
+                ensureChannels(ctx)
+                val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE)
+                    as NotificationManager
+                nm.notify(74, buildNotification(ctx))
+            } catch (e: Exception) { /* الإشعار لا يعطل الإيقاف */ }
+        }
 
         fun start(ctx: Context) {
             val intent = Intent(ctx, HubBackgroundService::class.java)

@@ -159,6 +159,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
     val ctx = LocalContext.current
+    // v3.32: حالة إيقاف المنظومة المحفوظة محليًا تبقى بعد إعادة الفتح
+    remember { EnginePauseStore.init(ctx); 0 }
     var data by remember { mutableStateOf(Store.load(ctx).syncQueueToMessages()) }
     var screen by remember { mutableStateOf(Screen.DASHBOARD) }
     var browserAccountId by remember { mutableStateOf<String?>(null) }
@@ -441,7 +443,17 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                             }
                         }
                     ) { padding ->
-                        Box(modifier = Modifier.padding(padding).fillMaxSize()) {
+                        Column(modifier = Modifier.padding(padding).fillMaxSize()) {
+                        // v3.32: شريط إيقاف المنظومة مع زر استئناف، والمحلي شغال
+                        if (EnginePauseStore.hubPaused) {
+                            EnginePauseBanner(
+                                url = data.settings.hostedUrl,
+                                token = { SecureStore.secret(ctx, "hosted-admin") },
+                                showNotice = { notice = it },
+                                goHosted = { navigate(Screen.HOSTED) }
+                            )
+                        }
+                        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                             when (screen) {
                                 Screen.DASHBOARD -> DashboardScreen(
                                     data = data,
@@ -636,6 +648,7 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                 )
                                 Screen.BROWSER -> {}
                             }
+                        }
                         }
                     }
                     }
