@@ -1,4 +1,4 @@
-// Engine v3.46: per-app pause with held messages.
+// Engine v3.47: per-app pause with held messages.
 // Run: node server/tests/app-pause.test.mjs
 import { readFileSync } from "node:fs";
 import assert from "node:assert";
@@ -8,7 +8,7 @@ const ok = (cond, msg) => { assert(cond, msg); checks++; };
 
 // --- source markers: contract surface ---
 for (const marker of [
-  'const VERSION = "3.46"',
+  'const VERSION = "3.47"',
   "app_pauses", "tg_held_updates", "appPauseCache",
   '"/api/app-pause + /app-pause/status|set"',
   "app_pause: true",
@@ -19,6 +19,11 @@ for (const marker of [
   "محرك عبد موقوف مؤقتاً عن ديوان — رسالتك محفوظة وستصل عند الاستئناف",
   "رسالة تيليجرام الواصلة طلب Worker واحد",
   "app_auto_paused", "app_paused", "app_resumed",
+  // v3.47 pause keys + auth hardening
+  "app_pause_keys", "appPauseKeyAdmin", '"/internal/app-pause/key"',
+  '"/api/app-pause/key"', "app_pause_key: true", "abdpause_",
+  "app_pause_key_created", "app_pause_key_revoked",
+  "مفتاح إيقاف تطبيق تاني",
 ]) ok(src.includes(marker), "marker " + marker);
 
 // hub forbidden on public auth, fake token 401 Arabic
@@ -34,6 +39,12 @@ ok(pauseBody.length > 3000, "pause body found");
 ok(!pauseBody.includes("deleteWebhook"), "pause never deletes webhook");
 ok(!pauseBody.includes("setWebhook"), "pause never sets webhook");
 ok(!/console\.log\(.*token/i.test(pauseBody), "tokens never logged");
+// v3.47: guest-owner token is self-minted at invite create -> never pause auth
+ok(!pauseBody.includes("guestRowByOwnerHash"), "owner token not pause auth");
+// registered bot registries + per-app key are the only public auth
+for (const m of ["majlisTgRowByHash(hash)", "FROM tg_bots WHERE token_hash=?",
+  "FROM bots WHERE token_hash=?", "FROM app_pause_keys WHERE key_hash=?"])
+  ok(pauseBody.includes(m), "auth registry " + m);
 // enforcement points
 for (const marker of [
   "next_offset: since0",           // inbox paused keeps cursor

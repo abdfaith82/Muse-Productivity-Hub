@@ -20,7 +20,8 @@
 // الأسرار: ADMIN_TOKEN يُضبط كسر في Cloudflare، ولا يوجد أي سر في هذا الملف أو في السجلات.
 // v3.45: إيقاف مؤقت لكل تطبيق (diwan|majlis|hub) مع حفظ الرسائل —
 // جدول app_pauses + كاش ذاكرة، /api/app-pause للإدارة،
-// /app-pause/status|set ببصمة توكن بوت/مالك ضيف (hub ممنوع هناك)،
+// /app-pause/status|set ببصمة توكن بوت مسجل أو مفتاح إيقاف محدود
+// لكل تطبيق (v3.47؛ توكن مالك الضيف أُلغي لأنه يُولَّد ذاتياً)، hub ممنوع هناك،
 // وإيقاف تلقائي اختياري 80/90٪ من تقدير داخلي. لا مساس بـwebhook تيليجرام.
 // جسر تيليجرام (v3.3): /telegram/webhook/<botRef> يستقبل تحديثات بوت عبد الرسمي
 // بسر Webhook، ويرحّل بين مجموعة تيليجرام وغرفة مستضافة باتجاهين. توكن بوت
@@ -36,7 +37,7 @@ export interface Env {
   FILES_R2?: R2Bucket;
 }
 
-const VERSION = "3.46";
+const VERSION = "3.47";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -816,6 +817,13 @@ export class Registry {
         "INSERT OR IGNORE INTO app_pauses(app,paused,paused_at,auto_threshold,updated) VALUES(?,0,0,0,0)",
         app);
     }
+    // v3.47: مفتاح إيقاف محدود الصلاحية لكل تطبيق (diwan|majlis):
+    // يُصدر من لوحة المنظومة بتوكن الإدارة ويُلصق مرة واحدة بالتطبيق،
+    // بصمته SHA-256 فقط هنا، لا يصلح إلا لضبط/قراءة علم إيقاف تطبيقه،
+    // وقابل للإلغاء والتدوير من اللوحة. المفتاح نفسه يظهر مرة واحدة.
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS app_pause_keys(
+      app TEXT PRIMARY KEY, key_hash TEXT, created INTEGER DEFAULT 0,
+      last_used INTEGER DEFAULT 0)`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS tg_held_updates(
       id INTEGER PRIMARY KEY AUTOINCREMENT, bot_ref TEXT,
       update_json TEXT, created INTEGER)`);
@@ -1066,15 +1074,62 @@ export class Registry {
     } catch { /* الإيقاف التلقائي لا يعطل العملية */ }
     finally { this.autoPauseChecking = false; }
   }
+  private appPauseKeysInfo(): Record<string, any> {
+    const keys: Record<string, any> = {
+      diwan: { exists: false, created: 0, last_used: 0 },
+      majlis: { exists: false, created: 0, last_used: 0 },
+    };
+    try {
+      const rows = this.sql.exec(
+        "SELECT app,created,last_used FROM app_pause_keys").toArray() as any[];
+      for (const r of rows) {
+        if (keys[r.app]) keys[r.app] = {
+          exists: true,
+          created: Number(r.created || 0),
+          last_used: Number(r.last_used || 0),
+        };
+      }
+    } catch { /* جدول جديد */ }
+    return keys;
+  }
   private appPausePayload(): any {
     const state = this.appPauseState();
     const apps: Record<string, any> = {};
     for (const app of APP_PAUSE_APPS) apps[app] = { ...state[app] };
     return {
       ok: true, version: VERSION, apps,
+      keys: this.appPauseKeysInfo(),
       usage_percent_today: this.usagePercentToday(),
       note: APP_PAUSE_NOTE,
     };
+  }
+  // v3.47: إصدار/إلغاء مفتاح إيقاف تطبيق — إدارة فقط (ADMIN برا).
+  // المفتاح يظهر مرة واحدة بالرد ولا يُحفظ إلا بصمته؛ إصدار جديد
+  // يدوّر القديم فوراً (يبطل)، والإلغاء يحذف البصمة.
+  private async appPauseKeyAdmin(body: any): Promise<Response> {
+    const app = String(body.app || "");
+    if (!["diwan", "majlis"].includes(app)) {
+      return err("مفتاح الإيقاف لديوان أو المجلس بس — المنظومة بلوحتها بتوكن الإدارة", 400);
+    }
+    const action = String(body.action || "");
+    if (action === "revoke") {
+      this.sql.exec("DELETE FROM app_pause_keys WHERE app=?", app);
+      this.audit("app_pause_key_revoked", app, APP_PAUSE_NAMES[app as AppPauseApp]);
+      return json({ ...this.appPausePayload(), key_revoked: app });
+    }
+    if (action !== "create") {
+      return err("action لازم يكون create أو revoke", 400);
+    }
+    const key = `abdpause_${app}_${randomHex(24)}`;
+    this.sql.exec(
+      `INSERT INTO app_pause_keys(app,key_hash,created,last_used)
+       VALUES(?,?,?,0)
+       ON CONFLICT(app) DO UPDATE SET key_hash=excluded.key_hash,
+         created=excluded.created, last_used=0`,
+      app, await sha256Hex(key), Date.now());
+    this.audit("app_pause_key_created", app, APP_PAUSE_NAMES[app as AppPauseApp]);
+    return json({ ...this.appPausePayload(), pause_key: key, pause_key_app: app,
+      note_key: "انسخ المفتاح الآن والصقه مرة واحدة بالتطبيق — ما رح يظهر مرة تانية، وإصدار جديد بيبطل القديم فوراً." });
   }
   private releaseHeldGuestMessages(): number {
     const groups = this.sql.exec(
@@ -1162,30 +1217,61 @@ export class Registry {
     }
     const token = String(body.token || "").trim();
     if (!token || token.length > 512) {
-      return err("توكن غير صالح — الإيقاف بتوكن بوت تيليجرام المربوط أو توكن مالك ضيف ديوان", 401);
-    }
-    const hash = await sha256Hex(token);
-    const botRow = this.majlisTgRowByHash(hash);
-    const ownerRow = botRow ? null : this.guestRowByOwnerHash(hash);
-    if (!botRow && !ownerRow) {
-      return err("توكن غير معروف عند محرك عبد — اربط البوت أولاً أو استعمل توكن مالك ضيف ديوان", 401);
+      return err("توكن غير صالح — الإيقاف بمفتاح إيقاف التطبيق أو توكن بوت مسجل على المحرك", 401);
     }
     if (app === "hub") {
       return err("إيقاف المنظومة من لوحة المنظومة نفسها بتوكن الإدارة — مش بهالمصادقة", 403);
     }
     const target = app as AppPauseApp;
+    const hash = await sha256Hex(token);
+    // v3.47 مصادقة الإيقاف من التطبيق، بترتيب الصلاحية الأضيق أولاً:
+    // 1) مفتاح إيقاف هذا التطبيق وحده (مفتاح المجلس لا يضبط ديوان).
+    // 2) توكن بوت تيليجرام مسجل فعلاً (سجل المجلس/ديوان أو جسر
+    //    المنظومة — التسجيل تحقق getMe من ملكية البوت).
+    // 3) توكن بوت مستضاف (BotFather عبد) مسجل بجدول bots.
+    // توكن مالك ضيف ديوان لم يعد مقبولاً: إنشاء الدعوة مفتوح
+    // والمالك يولّد توكنه بنفسه، فكان أي شخص يقدر يوقف التطبيقين.
+    let via = "";
+    try {
+      const krows = this.sql.exec(
+        "SELECT app FROM app_pause_keys WHERE key_hash=?", hash
+      ).toArray() as any[];
+      if (krows.length) {
+        if (String(krows[0].app) !== target) {
+          return err("هيدا مفتاح إيقاف تطبيق تاني — كل تطبيق مفتاحه لحالو، ما بيضبط غير علمه", 403);
+        }
+        via = "pause_key";
+        this.sql.exec(
+          "UPDATE app_pause_keys SET last_used=? WHERE app=?",
+          Date.now(), target);
+      }
+    } catch { /* جدول جديد */ }
+    if (!via && this.majlisTgRowByHash(hash)) via = "telegram_bot";
+    if (!via) {
+      const tg = this.sql.exec(
+        "SELECT id FROM tg_bots WHERE token_hash=?", hash).toArray() as any[];
+      if (tg.length) via = "telegram_bot";
+    }
+    if (!via) {
+      const own = this.sql.exec(
+        "SELECT id FROM bots WHERE token_hash=?", hash).toArray() as any[];
+      if (own.length) via = "own_bot";
+    }
+    if (!via) {
+      return err("توكن غير معروف عند محرك عبد — الصق مفتاح إيقاف التطبيق من لوحة المنظومة، أو اربط بوتك المسجل أولاً", 401);
+    }
     if (body.action === "set") {
       if (typeof body.paused !== "boolean") {
         return err("paused لازم يكون true أو false", 400);
       }
-      await this.setAppPause({ app: target, paused: body.paused }, "app");
+      await this.setAppPause({ app: target, paused: body.paused }, "app:" + via);
     } else {
       this.checkAutoPause();
     }
     const st = this.appPauseState()[target];
     return json({
       ok: true, app: target, paused: st.paused, paused_at: st.paused_at,
-      message_ar: appPauseMessage(target, st.paused),
+      via, message_ar: appPauseMessage(target, st.paused),
     });
   }
   private usageReport(): Response {
@@ -4477,6 +4563,9 @@ export class Registry {
       if (path === "/internal/app-pause/public" && req.method === "POST") {
         return await this.appPausePublic(await readBody(req));
       }
+      if (path === "/internal/app-pause/key" && req.method === "POST") {
+        return await this.appPauseKeyAdmin(await readBody(req));
+      }
       if (path === "/internal/message-fanout" && req.method === "POST") {
         return await this.messageFanout(await readBody(req));
       }
@@ -6088,6 +6177,11 @@ async function handleAdminApi(req: Request, env: Env, url: URL): Promise<Respons
   if (path === "/api/app-pause" && req.method === "POST") {
     return proxy("/internal/app-pause", postJson(await readBody(req)));
   }
+  // v3.47: مفاتيح إيقاف ديوان/المجلس من لوحة المنظومة (إدارة فقط،
+  // وشغالة حتى والمنظومة موقوفة حتى يقدر عبد يصلح مصادقة تطبيق).
+  if (path === "/api/app-pause/key" && req.method === "POST") {
+    return proxy("/internal/app-pause/key", postJson(await readBody(req)));
+  }
   // v3.45: المنظومة موقوفة — كتابات /api/* (غرف/تيليجرام/بوتات/توكنات
   // MCP وغيرها) 423 عربي، وGET usage/audit/diagnostics/app-pause
   // وPOST app-pause فوق بيبقوا شغالين حتى يقدر عبد يستأنف ويراقب.
@@ -6625,6 +6719,7 @@ export default {
           diwan_guest_manage: true,
           app_pause: true,
           app_pause_path: "/api/app-pause + /app-pause/status|set",
+          app_pause_key: true,
           support_engine: "turso-mirror+r2-files+fallback-read",
           r2_bound: Boolean(env.FILES_R2),
           r2_bucket: "abd-bot-files",
