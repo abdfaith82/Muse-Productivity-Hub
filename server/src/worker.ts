@@ -36,7 +36,7 @@ export interface Env {
   FILES_R2?: R2Bucket;
 }
 
-const VERSION = "3.45";
+const VERSION = "3.46";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -788,6 +788,13 @@ export class Registry {
     // v3.44 (Diwan v3.12): temporary pause by Abd — not a revoke.
     addColumnIfMissing(this.sql, "guest_invites", "paused_from", "TEXT DEFAULT ''");
     addColumnIfMissing(this.sql, "guest_invites", "paused_at", "INTEGER DEFAULT 0");
+    // v3.46 (Diwan v3.15, Abd: renew/never/restore/cancel a guest stay):
+    // stay_never=1 means the stay has NO time expiry (only Abd cancels);
+    // ended_at/ended_reason keep WHY a stay ended so Diwan's guest card
+    // shows expired/cancelled guests with reason + time instead of hiding.
+    addColumnIfMissing(this.sql, "guest_invites", "stay_never", "INTEGER DEFAULT 0");
+    addColumnIfMissing(this.sql, "guest_invites", "ended_at", "INTEGER DEFAULT 0");
+    addColumnIfMissing(this.sql, "guest_invites", "ended_reason", "TEXT DEFAULT ''");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS guest_messages(
       id INTEGER PRIMARY KEY AUTOINCREMENT, invite_id TEXT, dir TEXT,
       who TEXT DEFAULT '', text TEXT, ref TEXT DEFAULT '', created INTEGER)`);
@@ -3120,16 +3127,23 @@ export class Registry {
     const now = Date.now();
     if ((row.status === "invited" || row.status === "pending") &&
         Number(row.expires_at || 0) > 0 && now > Number(row.expires_at)) {
-      this.sql.exec("UPDATE guest_invites SET status='expired' WHERE id=?", row.id);
-      this.guestSys(row.id, "🎟️ انتهت صلاحية دعوة الضيف قبل الموافقة — الدعوة أُلغيت تلقائياً.");
+      this.sql.exec(
+        "UPDATE guest_invites SET status='expired',ended_at=?,ended_reason='invite_expired' WHERE id=?",
+        Number(row.expires_at), row.id);
+      this.guestSys(row.id, "🎟️ انتهت صلاحية دعوة الضيف قبل الموافقة — الدعوة أُلغيت تلقائياً. عبد بيقدر يجددها من بطاقة ضيوف المجلس.");
       this.audit("guest_expired", row.id, row.council_name || "");
-      row = { ...row, status: "expired" };
+      row = { ...row, status: "expired", ended_at: Number(row.expires_at),
+        ended_reason: "invite_expired" };
     } else if ((row.status === "active" || row.status === "capped") &&
+        !Number(row.stay_never || 0) &&
         Number(row.stay_until || 0) > 0 && now > Number(row.stay_until)) {
-      this.sql.exec("UPDATE guest_invites SET status='expired' WHERE id=?", row.id);
-      this.guestSys(row.id, "🎟️ انتهت مدة بقاء الضيف بهالمجلس — توقّف وصوله. شكراً لمشاركته.");
+      this.sql.exec(
+        "UPDATE guest_invites SET status='expired',ended_at=?,ended_reason='stay_ended' WHERE id=?",
+        Number(row.stay_until), row.id);
+      this.guestSys(row.id, "🎟️ انتهت مدة بقاء الضيف بهالمجلس — توقّف وصوله. عبد بيقدر يجدّد المدة أو يحوّلها لضيافة لا تنتهي من بطاقة ضيوف المجلس.");
       this.audit("guest_stay_ended", row.id, row.guest_name || "");
-      row = { ...row, status: "expired" };
+      row = { ...row, status: "expired", ended_at: Number(row.stay_until),
+        ended_reason: "stay_ended" };
     }
     return row;
   }
@@ -3145,6 +3159,10 @@ export class Registry {
       created: Number(row.created || 0),
       expires_at: Number(row.expires_at || 0),
       stay_until: Number(row.stay_until || 0),
+      stay_never: Number(row.stay_never || 0) === 1,
+      ended_at: Number(row.ended_at || 0),
+      ended_reason: row.ended_reason || "",
+      decided_at: Number(row.decided_at || 0),
       paused_at: Number(row.paused_at || 0),
     };
   }
@@ -3267,7 +3285,7 @@ export class Registry {
     }
     if (row.status === "expired") {
       return json({ ok: true, status: "expired", invite: pub, messages: [],
-        note: "انتهت مدة الدعوة/البقاء — الوصول توقّف." });
+        note: "انتهت مدة الدعوة/البقاء — الوصول توقّف. عبد بيقدر يجدّد الضيافة من بطاقة ضيوف المجلس." });
     }
     if (row.status === "paused") {
       return json({ ok: true, status: "paused", invite: pub, messages: [],
@@ -3433,7 +3451,7 @@ export class Registry {
     }
     if (row.status === "rejected") return err("عبد ما وافق على هالانضمام", 403);
     if (row.status === "revoked") return err("عبد أخرج الضيف وألغى الدعوة — الوصول مقطوع", 403);
-    if (row.status === "expired") return err("انتهت مدة بقاء الضيف — الوصول توقّف", 410);
+    if (row.status === "expired") return err("انتهت مدة بقاء الضيف — الوصول توقّف حتى يجدّد عبد الضيافة", 410);
     if (row.status === "paused") {
       return err("⏸️ موقوف مؤقتاً من عبد — النشر والمرفقات واقفة حتى يعيد تشغيلك بزر ▶️ إعادة. دعوتك وحدودك وعدّاد رسائلك محفوظة، هيدا مش إلغاء.", 403);
     }
@@ -3548,14 +3566,14 @@ export class Registry {
         ...(body.limits && typeof body.limits === "object" ? body.limits : {}) });
       const stayUntil = Date.now() + limits.stayHours * 3600000;
       this.sql.exec(
-        "UPDATE guest_invites SET status='active',limits=?,stay_until=?,decided_at=? WHERE id=?",
+        "UPDATE guest_invites SET status='active',limits=?,stay_until=?,stay_never=0,ended_at=0,ended_reason='',decided_at=? WHERE id=?",
         JSON.stringify(limits), stayUntil, Date.now(), row.id);
       this.guestSys(row.id, `🎟️ وافق عبد على انضمام «${row.guest_name}» ضيفاً لهالمجلس بس — سقف ${limits.maxMsgs} رسالة، ${limits.maxChars} حرف للرسالة، بقاء ${limits.stayHours} ساعة، استماع ${limits.listen === "all" ? "يقرأ كل رسائل هالمجلس" : "مناداة فقط + ردود جولاته"}، رسائل سابقة: ${limits.historyAll ? "📚 جميع الرسائل السابقة بهالمجلس" : limits.history}.`);
       this.audit("guest_approved", row.id, row.guest_name || "");
     } else {
       this.sql.exec(
-        "UPDATE guest_invites SET status='rejected',decided_at=? WHERE id=?",
-        Date.now(), row.id);
+        "UPDATE guest_invites SET status='rejected',decided_at=?,ended_at=?,ended_reason='rejected' WHERE id=?",
+        Date.now(), Date.now(), row.id);
       this.guestSys(row.id, `🎟️ عبد ما وافق على انضمام «${row.guest_name}» — الدعوة انتهت.`);
       this.audit("guest_rejected", row.id, row.guest_name || "");
     }
@@ -3635,8 +3653,9 @@ export class Registry {
       const back = (row.paused_from === "capped" ||
         Number(row.msg_count || 0) >= limits.maxMsgs) ? "capped" : "active";
       const pausedSpan = Math.max(0, now - Number(row.paused_at || now));
-      const stayUntil = Number(row.stay_until || 0) > 0
-        ? Number(row.stay_until) + pausedSpan : 0;
+      const stayUntil = Number(row.stay_never || 0) ? 0
+        : Number(row.stay_until || 0) > 0
+          ? Number(row.stay_until) + pausedSpan : 0;
       this.sql.exec(
         "UPDATE guest_invites SET status=?,paused_from='',paused_at=0,stay_until=? WHERE id=?",
         back, stayUntil, row.id);
@@ -3646,11 +3665,154 @@ export class Registry {
     const fresh = this.guestRowByOwnerHash(row.owner_hash);
     return json({ ok: true, invite: this.guestPublic(fresh) });
   }
+
+  // v3.46 (Diwan v3.15): Abd manages a guest STAY after it ends or
+  // while it runs — renew by hours/days, convert to never-ending,
+  // restore the same guest with the same limits (counter kept or
+  // reset only on Abd's explicit choice), extend/shorten an active
+  // stay, or cancel finally (read/post stop immediately). Enforced
+  // here on the engine, never UI-only. Every action: guestSys notice
+  // in the council + audit row. Owner token only.
+  private guestStayMs(body: any): number | null {
+    // duration_minutes (1..525600) | duration_hours (1..8760) |
+    // duration_days (1..365). Exactly one, integer, bounded.
+    const given = ["duration_minutes", "duration_hours", "duration_days"]
+      .filter((k) => body[k] !== undefined && body[k] !== null && body[k] !== "");
+    if (given.length !== 1) return null;
+    const k = given[0];
+    const v = Number(body[k]);
+    const mult = k === "duration_minutes" ? 60000
+      : k === "duration_hours" ? 3600000 : 86400000;
+    const hi = k === "duration_minutes" ? 525600
+      : k === "duration_hours" ? 8760 : 365;
+    if (!Number.isInteger(v) || v < 1 || v > hi) return null;
+    return v * mult;
+  }
+  private guestStayLabel(ms: number): string {
+    if (ms % 86400000 === 0) return `${ms / 86400000} يوم`;
+    if (ms % 3600000 === 0) return `${ms / 3600000} ساعة`;
+    return `${Math.round(ms / 60000)} دقيقة`;
+  }
+  private async guestManage(body: any, token: string): Promise<Response> {
+    const row = await this.guestByOwner(token);
+    if (!row) return err("توكن مالك الدعوة غير صالح", 401);
+    if (!this.tgRateOk(`guest-manage:${row.id}`, 30)) {
+      return err("إدارة ضيافة كتير بسرعة — انتظر دقيقة", 429);
+    }
+    const action = String(body.action || "").trim();
+    const now = Date.now();
+    const limits = this.guestLimits(JSON.parse(String(row.limits || "{}")));
+    const resetCounter = body.reset_counter === true;
+    const name = row.guest_name || "الضيف";
+    const statusFor = (count: number) =>
+      count >= limits.maxMsgs ? "capped" : "active";
+    const applyStay = (status: string, stayUntil: number, never: boolean,
+        count: number, sysText: string, auditEvent: string) => {
+      this.sql.exec(
+        `UPDATE guest_invites SET status=?,stay_until=?,stay_never=?,
+           msg_count=?,ended_at=0,ended_reason='',
+           paused_from=CASE WHEN ?='paused' THEN paused_from ELSE '' END,
+           paused_at=CASE WHEN ?='paused' THEN paused_at ELSE 0 END
+         WHERE id=?`,
+        status, never ? 0 : stayUntil, never ? 1 : 0, count,
+        status, status, row.id);
+      this.guestSys(row.id, sysText);
+      this.audit(auditEvent, row.id, name);
+      const fresh = this.guestRowByOwnerHash(row.owner_hash);
+      return json({ ok: true, action, invite: this.guestPublic(fresh) });
+    };
+    if (action === "cancel") {
+      if (row.status === "revoked") {
+        return json({ ok: true, action, invite: this.guestPublic(row),
+          note: "🗑️ الضيافة ملغاة نهائياً أصلاً — الوصول مقطوع." });
+      }
+      this.sql.exec(
+        "UPDATE guest_invites SET status='revoked',stay_never=0,ended_at=?,ended_reason='cancelled_final',paused_from='',paused_at=0 WHERE id=?",
+        now, row.id);
+      this.guestSys(row.id,
+        `🗑️ عبد ألغى ضيافة «${name}» نهائياً — القراءة والنشر وقفوا فوراً. حدوده وعدّاده وتاريخه محفوظة بسجل التدقيق، وبيقدر عبد يعيد الضيافة صراحةً من بطاقة الضيوف إذا بدو.`);
+      this.audit("guest_cancelled_final", row.id, name);
+      const fresh = this.guestRowByOwnerHash(row.owner_hash);
+      return json({ ok: true, action, invite: this.guestPublic(fresh) });
+    }
+    if (action === "never") {
+      if (!["expired", "active", "capped", "paused"].includes(row.status)) {
+        return err("تحويل الضيافة إلى لا تنتهي لضيف منتهي أو نشط أو موقوف بس — حالته " +
+          row.status + ". الملغي بينعاد بزر إعادة الضيافة.", 409);
+      }
+      if (!row.guest_name) {
+        return err("هالدعوة لسا ما انضم صاحبها — ما في ضيافة تتحول للا تنتهي", 409);
+      }
+      const count = resetCounter ? 0 : Number(row.msg_count || 0);
+      const status = row.status === "paused" ? "paused" : statusFor(count);
+      return applyStay(status, 0, true, count,
+        `♾️ عبد حوّل ضيافة «${name}» إلى لا تنتهي — ما بتنتهي بالوقت أبداً، وبتتلغى يدوياً بس من عبد. نفس الحدود والاستماع${resetCounter ? "، وعدّاد الرسائل تصفّر باختيار عبد" : `، والعدّاد محفوظ (${count}/${limits.maxMsgs})`}.`,
+        "guest_stay_never");
+    }
+    if (action === "renew" || action === "restore" ||
+        action === "extend" || action === "shorten" || action === "timed") {
+      const ms = this.guestStayMs(body);
+      if (ms === null) {
+        return err("المدة لازم تكون وحدة وحدة بس: ساعات صحيحة ١–٨٧٦٠ أو أيام صحيحة ١–٣٦٥", 400);
+      }
+      const label = this.guestStayLabel(ms);
+      const count = resetCounter ? 0 : Number(row.msg_count || 0);
+      if (action === "renew") {
+        if (!["expired", "capped"].includes(row.status) || !row.guest_name) {
+          return err("التجديد لضيافة منتهية بس — حالته " + row.status +
+            ". النشط بيتمدد بزر تمديد.", 409);
+        }
+        return applyStay(statusFor(count), now + ms, false, count,
+          `🔁 عبد جدّد ضيافة «${name}» لمدة ${label} من الآن — رجعت ضيافته ضمن حدوده نفسها${resetCounter ? "، وعدّاد الرسائل تصفّر باختيار عبد" : `، والعدّاد محفوظ (${count}/${limits.maxMsgs})`}.`,
+          "guest_stay_renewed");
+      }
+      if (action === "restore") {
+        if (!["revoked", "expired", "rejected"].includes(row.status) ||
+            !row.guest_name) {
+          return err("إعادة الضيافة لضيف ملغي أو منتهي أو مرفوض بس — حالته " +
+            row.status, 409);
+        }
+        return applyStay(statusFor(count), now + ms, false, count,
+          `↩️ عبد أعاد ضيافة «${name}» لمدة ${label} من الآن — نفس الضيف ونفس حدوده واستماعه وتاريخه${resetCounter ? "، وعدّاد الرسائل تصفّر باختيار عبد" : `، والعدّاد محفوظ (${count}/${limits.maxMsgs})`}.`,
+          "guest_stay_restored");
+      }
+      if (action === "extend") {
+        if (!["active", "capped", "paused"].includes(row.status)) {
+          return err("التمديد لضيف نشط أو موقوف بس — حالته " + row.status, 409);
+        }
+        if (Number(row.stay_never || 0)) {
+          return err("ضيافته لا تنتهي أصلاً — ما في مدة تتمدد. رجّعها لانتهاء محدد أولاً إذا بدك.", 409);
+        }
+        const base = Math.max(now, Number(row.stay_until || 0));
+        const status = row.status === "paused" ? "paused" : statusFor(count);
+        return applyStay(status, base + ms, false, count,
+          `🔁 عبد مدّد ضيافة «${name}» ${label} إضافية — بتنتهي ${new Date(base + ms).toISOString()}، ونفس الحدود والعدّاد (${count}/${limits.maxMsgs}).`,
+          "guest_stay_extended");
+      }
+      // shorten | timed: remaining time becomes exactly this duration
+      if (!["active", "capped", "paused"].includes(row.status)) {
+        return err("تحديد مدة متبقية لضيف نشط أو موقوف بس — حالته " + row.status, 409);
+      }
+      const status = row.status === "paused" ? "paused" : statusFor(count);
+      // paused clock is frozen: anchor at paused_at so resume (which
+      // adds the paused span) lands exactly ms after resuming.
+      const anchor = row.status === "paused"
+        ? Number(row.paused_at || now) : now;
+      return applyStay(status, anchor + ms, false, count,
+        action === "timed"
+          ? `⏳ عبد رجّع ضيافة «${name}» لانتهاء محدد: ${label} من الآن — بعدها بتوقف حتى يجدّدها. نفس الحدود والعدّاد (${count}/${limits.maxMsgs}).`
+          : `⏳ عبد حدّد المتبقي من ضيافة «${name}» بـ${label} من الآن. نفس الحدود والعدّاد (${count}/${limits.maxMsgs}).`,
+        action === "timed" ? "guest_stay_timed" : "guest_stay_shortened");
+    }
+    return err("action غير معروف — المسموح: renew|never|restore|extend|shorten|timed|cancel", 400);
+  }
   private async guestRevoke(body: any, token: string): Promise<Response> {
     const row = await this.guestByOwner(token);
     if (!row) return err("توكن مالك الدعوة غير صالح", 401);
     if (row.status !== "revoked") {
-      this.sql.exec("UPDATE guest_invites SET status='revoked' WHERE id=?", row.id);
+      this.sql.exec(
+        "UPDATE guest_invites SET status='revoked',ended_at=?,ended_reason='cancelled' WHERE id=?",
+        Date.now(), row.id);
       this.guestSys(row.id, "🎟️ عبد أخرج الضيف وألغى الدعوة — الوصول انقطع فوراً.");
       this.audit("guest_revoked", row.id, row.guest_name || row.council_name || "");
     }
@@ -4058,12 +4220,20 @@ export class Registry {
       this.sql.exec("DELETE FROM audit WHERE created<?", now - 30 * 86400000);
       this.sql.exec("DELETE FROM rate WHERE window_start<?", now - 3600000);
       this.sql.exec("DELETE FROM tg_callbacks WHERE created<?", now - 7 * 86400000);
+      // v3.46: an ended guest stays renew-able/restorable for 90 days
+      // after it ended (capped guests are still readable — never
+      // auto-deleted); only then are row + messages cleaned.
       this.sql.exec(
-        "DELETE FROM guest_messages WHERE invite_id IN (SELECT id FROM guest_invites WHERE created<? AND status IN ('expired','revoked','rejected','capped'))",
-        now - 30 * 86400000);
+        `DELETE FROM guest_messages WHERE invite_id IN
+           (SELECT id FROM guest_invites
+            WHERE status IN ('expired','revoked','rejected')
+              AND COALESCE(NULLIF(ended_at,0),created)<?)`,
+        now - 90 * 86400000);
       this.sql.exec(
-        "DELETE FROM guest_invites WHERE created<? AND status IN ('expired','revoked','rejected','capped')",
-        now - 30 * 86400000);
+        `DELETE FROM guest_invites
+         WHERE status IN ('expired','revoked','rejected')
+           AND COALESCE(NULLIF(ended_at,0),created)<?`,
+        now - 90 * 86400000);
       this.sql.exec(
         "DELETE FROM mcp_approvals WHERE status<>'pending' AND decided_at IS NOT NULL AND decided_at<?",
         now - 30 * 86400000
@@ -4470,7 +4640,7 @@ export class Registry {
         return await this.majlisTelegramTyping(await readBody(req));
       }
       const guestInternal = path.match(
-        /^\/internal\/diwan\/guest\/(create|join|post|read|owner|decide|push|pause|revoke)$/);
+        /^\/internal\/diwan\/guest\/(create|join|post|read|owner|decide|push|pause|manage|revoke)$/);
       if (guestInternal && req.method === "POST") {
         const body = await readBody(req);
         const token = String(body._token || "");
@@ -4484,6 +4654,7 @@ export class Registry {
         if (act === "decide") return await this.guestDecide(body, token);
         if (act === "push") return await this.guestPush(body, token);
         if (act === "pause") return await this.guestPause(body, token);
+        if (act === "manage") return await this.guestManage(body, token);
         return await this.guestRevoke(body, token);
       }
       if (path === "/internal/majlis/telegram/unlink" && req.method === "POST") {
@@ -6447,8 +6618,9 @@ export default {
           worker_keys: true,
           majlis_webhook: true, majlis_webhook_path: "/majlis/webhook",
           majlis_telegram: true, majlis_telegram_path: "/majlis/telegram/setup|inbox|send|inject|upload|file|diag|typing|unlink|updates",
-          diwan_guest: true, diwan_guest_path: "/diwan/guest/create|join|post|read|owner|decide|push|pause|revoke|page",
+          diwan_guest: true, diwan_guest_path: "/diwan/guest/create|join|post|read|owner|decide|push|pause|manage|revoke|page",
           diwan_human_guest: true, diwan_guest_attachments: true, diwan_guest_pause: true,
+          diwan_guest_manage: true,
           app_pause: true,
           app_pause_path: "/api/app-pause + /app-pause/status|set",
           support_engine: "turso-mirror+r2-files+fallback-read",
@@ -6727,7 +6899,7 @@ export default {
         return guestHumanPage();
       }
       const guestAction = path.match(
-        /^\/diwan\/guest\/(create|join|post|read|owner|decide|push|pause|revoke)$/);
+        /^\/diwan\/guest\/(create|join|post|read|owner|decide|push|pause|manage|revoke)$/);
       if (guestAction) {
         if (req.method === "OPTIONS") {
           return new Response(null, { status: 204, headers: BOT_CORS_HEADERS });

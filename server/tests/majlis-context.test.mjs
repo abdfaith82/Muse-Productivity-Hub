@@ -1,7 +1,7 @@
 // v3.37 context/request binding: private ask reply never defaults council.
 import { readFileSync } from "node:fs"; import assert from "node:assert";
 const src=readFileSync(new URL("../src/worker.ts",import.meta.url),"utf8");
-assert(src.includes('const VERSION = "3.45"'));
+assert(src.includes('const VERSION = "3.46"'));
 assert(src.includes('"context", "TEXT DEFAULT \'\'"')||src.includes('"context"'));
 assert(src.includes('"request_id"'));
 assert(src.includes("context,request_id FROM majlis_tg_messages"),"inbox+updates expose");

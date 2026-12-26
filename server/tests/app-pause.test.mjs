@@ -1,4 +1,4 @@
-// Engine v3.45: per-app pause with held messages.
+// Engine v3.46: per-app pause with held messages.
 // Run: node server/tests/app-pause.test.mjs
 import { readFileSync } from "node:fs";
 import assert from "node:assert";
@@ -8,7 +8,7 @@ const ok = (cond, msg) => { assert(cond, msg); checks++; };
 
 // --- source markers: contract surface ---
 for (const marker of [
-  'const VERSION = "3.45"',
+  'const VERSION = "3.46"',
   "app_pauses", "tg_held_updates", "appPauseCache",
   '"/api/app-pause + /app-pause/status|set"',
   "app_pause: true",
