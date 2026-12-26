@@ -6,6 +6,13 @@ package com.abd.musehub
 // والمحلي يبقى شغالًا. الحالة محفوظة محليًا وتبقى بعد إعادة الفتح،
 // وعند الاستئناف تُسحب الرسائل المحفوظة. الحد الصريح: رسالة تيليجرام
 // الواصلة طلب Worker واحد حتى مع الرد الفوري؛ التوفير polling+قاعدة+ذكاء.
+//
+// v3.33: قسم «🔑 مفاتيح إيقاف التطبيقات» (محرك v3.47): إنشاء/تدوير/
+// إلغاء مفتاح إيقاف ديوان والمجلس بتوكن الإدارة. المفتاح يظهر مرة
+// واحدة بعد الإنشاء بحالة واجهة عابرة فقط — لا يُحفظ على الهاتف أبدًا
+// (لا SharedPreferences ولا سجل)؛ يُلصق مرة واحدة بالتطبيق نفسه.
+// ومزامنة علم المنظومة مع المحرك مرة واحدة عند فتح التطبيق/اللوحة
+// حتى لا يعلق علم ولا يبقى إيقاف محلي كاذب.
 
 import android.content.Context
 import androidx.compose.foundation.layout.Column
@@ -13,6 +20,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -75,10 +83,18 @@ internal data class AppPauseInfo(
     val autoThreshold: Int
 )
 
+/** حالة مفتاح إيقاف تطبيق كما يرجعها المحرك — بلا المفتاح ولا بصمته. */
+internal data class PauseKeyInfo(
+    val exists: Boolean,
+    val created: Long,
+    val lastUsed: Long
+)
+
 internal data class EnginePauseStatus(
     val apps: Map<String, AppPauseInfo>,
     val usagePercentToday: Double,
-    val note: String
+    val note: String,
+    val keys: Map<String, PauseKeyInfo> = emptyMap()
 )
 
 internal fun parseEnginePause(j: JSONObject): EnginePauseStatus {
@@ -92,10 +108,21 @@ internal fun parseEnginePause(j: JSONObject): EnginePauseStatus {
             autoThreshold = o.optInt("auto_threshold", 0)
         )
     }
+    val keysObj = j.optJSONObject("keys") ?: JSONObject()
+    val keys = mutableMapOf<String, PauseKeyInfo>()
+    for (app in listOf("diwan", "majlis")) {
+        val o = keysObj.optJSONObject(app) ?: JSONObject()
+        keys[app] = PauseKeyInfo(
+            exists = o.optBoolean("exists", false),
+            created = o.optLong("created", 0L),
+            lastUsed = o.optLong("last_used", 0L)
+        )
+    }
     return EnginePauseStatus(
         apps = apps,
         usagePercentToday = j.optDouble("usage_percent_today", 0.0),
-        note = j.optString("note")
+        note = j.optString("note"),
+        keys = keys
     )
 }
 
@@ -152,6 +179,50 @@ internal fun resumeHubAsync(
     }
 }
 
+/** مزامنة علم إيقاف المنظومة مع المحرك مرة واحدة عند فتح التطبيق:
+ *  موقوف على المحرك لا محليًا (أُوقف من مكان آخر) ← فعّل المحلي
+ *  والشريط؛ موقوف محليًا والمحرك شغال ← استأنف محليًا واسحب
+ *  المحفوظ. بلا شبكة يبقى المحلي كما هو — لا إيقاف كاذب ولا علم
+ *  عالق. فحص واحد عند الفتح، لا polling جديد. */
+internal fun syncHubPauseOnOpen(
+    ctx: Context, url: String, token: String, scope: CoroutineScope,
+    showNotice: (String) -> Unit
+) {
+    if (url.isBlank() || token.isBlank()) return
+    scope.launch(Dispatchers.IO) {
+        try {
+            val serverHub = parseEnginePause(HostedClient.appPause(url, token))
+                .apps["hub"]?.paused ?: false
+            val local = EnginePauseStore.hubPausedPersisted(ctx)
+            if (serverHub == local) return@launch
+            if (serverHub) {
+                withContext(Dispatchers.Main) {
+                    EnginePauseStore.setHubPaused(ctx, true)
+                    showNotice(
+                        "⏸️ محرك عبد موقوف عن المنظومة من مكان آخر — فعّلت " +
+                            "الإيقاف على هاتفك كمان، والمحلي شغال. " +
+                            "الاستئناف من الشريط فوق متى بدك."
+                    )
+                }
+            } else {
+                val fresh = try { pullHeldHosted(ctx, url, token) }
+                    catch (e: Exception) { 0 }
+                withContext(Dispatchers.Main) {
+                    EnginePauseStore.setHubPaused(ctx, false)
+                    showNotice(
+                        "▶️ محرك عبد شغال على المنظومة (استُؤنف من مكان آخر) — " +
+                            "رجع فحص الهاتف." +
+                            if (fresh > 0) " سُحبت $fresh رسالة محفوظة من فترة الإيقاف."
+                            else ""
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            // بلا شبكة أو محرك قديم: المحلي يبقى كما هو بصمت
+        }
+    }
+}
+
 @Composable
 internal fun EnginePauseBanner(
     url: String, token: () -> String,
@@ -204,6 +275,10 @@ internal fun EnginePauseCard(
     var error by remember(url) { mutableStateOf("") }
     var busyApp by remember { mutableStateOf("") }
     var confirmPause by remember { mutableStateOf<Pair<String, String>?>(null) }
+    // v3.33: المفتاح المنشأ حديثًا — حالة واجهة عابرة فقط، لا حفظ أبدًا
+    var shownKey by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var confirmRotate by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var confirmRevoke by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     fun applyStatus(j: JSONObject) {
         val parsed = parseEnginePause(j)
@@ -212,8 +287,16 @@ internal fun EnginePauseCard(
         // حقيقة الخادم تزامن المحلي: إيقاف تلقائي أو من مكان آخر يوقف
         // polling الهاتف كمان، واستئناف خارجي يعيده.
         val serverHub = parsed.apps["hub"]?.paused ?: false
-        if (serverHub != EnginePauseStore.hubPaused) {
+        val wasLocal = EnginePauseStore.hubPaused
+        if (serverHub != wasLocal) {
             EnginePauseStore.setHubPaused(ctx, serverHub)
+            // استئناف من مكان آخر ظهر هون: اسحب المحفوظ بلا انتظار
+            if (!serverHub && wasLocal) {
+                scope.launch(Dispatchers.IO) {
+                    try { pullHeldHosted(ctx, url, token()) }
+                    catch (e: Exception) { }
+                }
+            }
         }
     }
 
@@ -295,6 +378,45 @@ internal fun EnginePauseCard(
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) { error = failText(e); busyApp = "" }
+            }
+        }
+    }
+
+    fun keyAction(app: String, name: String, action: String) {
+        busyApp = "key-$app"
+        scope.launch(Dispatchers.IO) {
+            try {
+                val j = HostedClient.appPauseKey(url, token(), app, action)
+                val newKey = j.optString("pause_key")
+                withContext(Dispatchers.Main) {
+                    applyStatus(j)
+                    busyApp = ""
+                    if (action == "create" && newKey.isNotBlank()) {
+                        // يظهر مرة واحدة هون بس — لا حفظ على الهاتف
+                        shownKey = app to newKey
+                        showNotice(
+                            "🔑 أُنشئ مفتاح إيقاف $name — انسخه من اللوحة " +
+                                "الآن والصقه بالتطبيق، ما رح يظهر مرة تانية."
+                        )
+                    } else if (action == "revoke") {
+                        if (shownKey?.first == app) shownKey = null
+                        showNotice(
+                            "🗑️ أُلغي مفتاح إيقاف $name — التطبيق ما عاد يقدر " +
+                                "يضبط علم إيقافه على المحرك حتى تنشئ مفتاحًا " +
+                                "جديدًا وتلصقه فيه."
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    error = if (e is HostedHttpException && e.code == 404) {
+                        "محركك الحالي أقدم من v3.47 ولا يعرف مفاتيح الإيقاف " +
+                            "بعد. حدّث المحرك وستظهر بنفس توكن الإدارة."
+                    } else {
+                        "تعذر تنفيذ عملية المفتاح: ${hostedErrorAr(e)}"
+                    }
+                    busyApp = ""
+                }
             }
         }
     }
@@ -388,6 +510,114 @@ internal fun EnginePauseCard(
                         "(تفريغ العدّاد أو قراءة الحالة) بيعيد الإيقاف إن بقيت فوقها.",
                     fontSize = 12.sp
                 )
+                // v3.33: مفاتيح إيقاف ديوان/المجلس — محدودة بعلم تطبيقها بس
+                Gap(12)
+                Text("🔑 مفاتيح إيقاف التطبيقات",
+                    fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Text(
+                    "كل مفتاح محدود: بيضبط وبيقرأ علم إيقاف تطبيقه بس على " +
+                        "المحرك، وما بيوصل لشي تاني، وقابل للإلغاء أي وقت. " +
+                        "بينلصق مرة واحدة بالتطبيق وبيبقى عنده؛ هون بالمنظومة " +
+                        "ما بينحفظ أبدًا بعد عرضه.",
+                    fontSize = 12.sp
+                )
+                val keyRows = listOf(
+                    Triple("diwan", "ديوان",
+                        "اللصق: افتح ديوان ← الإعدادات ← قسم إيقاف المحرك، " +
+                            "الصق المفتاح مرة واحدة واضغط حفظ."),
+                    Triple("majlis", "المجلس",
+                        "اللصق: افتح المجلس ← الإعدادات ← قسم إيقاف المحرك، " +
+                            "الصق المفتاح مرة واحدة واضغط حفظ.")
+                )
+                for ((app, name, pasteHint) in keyRows) {
+                    val key = st.keys[app] ?: PauseKeyInfo(false, 0L, 0L)
+                    val keyBusy = busyApp == "key-$app"
+                    Gap(8)
+                    Text(
+                        if (key.exists) {
+                            "🔑 $name — مفتاح موجود، أُنشئ ${fmtDate(key.created)}" +
+                                if (key.lastUsed > 0) {
+                                    "، آخر استعمال ${fmtDate(key.lastUsed)}"
+                                } else "، لسا ما استُعمل"
+                        } else {
+                            "⚪ $name — ما في مفتاح بعد؛ زر الإيقاف بالتطبيق " +
+                                "ما بيضبط علم المحرك حتى تنشئه وتلصقه فيه."
+                        },
+                        fontSize = 14.sp, fontWeight = FontWeight.Bold
+                    )
+                    Text(pasteHint, fontSize = 12.sp)
+                    shownKey?.takeIf { it.first == app }?.let { (_, plainKey) ->
+                        Gap(4)
+                        Text(
+                            "⚠️ انسخه الآن والصقه مرة واحدة بالتطبيق — ما رح " +
+                                "يظهر مرة تانية، ولا تبعته لحدا.",
+                            fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                        SelectionContainer {
+                            Text(plainKey, fontSize = 13.sp)
+                        }
+                        Row {
+                            Button(
+                                onClick = {
+                                    copyText(ctx, "مفتاح إيقاف $name", plainKey)
+                                },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                                    .semantics {
+                                        contentDescription = "نسخ مفتاح إيقاف $name"
+                                    }
+                            ) { Text("📋 نسخ المفتاح") }
+                            HGap(8)
+                            OutlinedButton(
+                                onClick = { shownKey = null },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                                    .semantics {
+                                        contentDescription =
+                                            "إخفاء مفتاح إيقاف $name بعد لصقه"
+                                    }
+                            ) { Text("أخفيته — لصقته بالتطبيق") }
+                        }
+                    }
+                    Row {
+                        if (key.exists) {
+                            OutlinedButton(
+                                enabled = busyApp.isEmpty(),
+                                onClick = { confirmRotate = app to name },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                                    .semantics {
+                                        contentDescription =
+                                            "تدوير مفتاح إيقاف $name"
+                                    }
+                            ) {
+                                Text(if (keyBusy) "جارٍ التنفيذ…"
+                                     else "🔄 تدوير مفتاح إيقاف $name")
+                            }
+                            HGap(8)
+                            OutlinedButton(
+                                enabled = busyApp.isEmpty(),
+                                onClick = { confirmRevoke = app to name },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                                    .semantics {
+                                        contentDescription =
+                                            "إلغاء مفتاح إيقاف $name"
+                                    }
+                            ) { Text("🗑️ إلغاء المفتاح") }
+                        } else {
+                            Button(
+                                enabled = busyApp.isEmpty(),
+                                onClick = { keyAction(app, name, "create") },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                                    .semantics {
+                                        contentDescription =
+                                            "إنشاء مفتاح إيقاف $name"
+                                    }
+                            ) {
+                                Text(if (keyBusy) "جارٍ الإنشاء…"
+                                     else "🔑 إنشاء مفتاح إيقاف $name")
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -407,6 +637,36 @@ internal fun EnginePauseCard(
                 setPaused(app, name, true)
             },
             onDismiss = { confirmPause = null }
+        )
+    }
+
+    confirmRotate?.let { (app, name) ->
+        ConfirmDialog(
+            title = "تدوير مفتاح إيقاف $name؟",
+            text = "المفتاح القديم بيبطل فورًا، والتطبيق بيوقف يضبط علم " +
+                "إيقافه على المحرك حتى تلصق الجديد فيه. الجديد بيظهر " +
+                "مرة واحدة بس — انسخه والصقه مباشرة.",
+            confirmLabel = "🔄 تدوير وإبطال القديم",
+            onConfirm = {
+                confirmRotate = null
+                keyAction(app, name, "create")
+            },
+            onDismiss = { confirmRotate = null }
+        )
+    }
+
+    confirmRevoke?.let { (app, name) ->
+        ConfirmDialog(
+            title = "إلغاء مفتاح إيقاف $name؟",
+            text = "المفتاح بيبطل فورًا، والتطبيق ما عاد يقدر يضبط علم " +
+                "إيقافه على المحرك حتى تنشئ مفتاحًا جديدًا وتلصقه فيه. " +
+                "حالة الإيقاف الحالية ما بتتغير.",
+            confirmLabel = "🗑️ إلغاء المفتاح",
+            onConfirm = {
+                confirmRevoke = null
+                keyAction(app, name, "revoke")
+            },
+            onDismiss = { confirmRevoke = null }
         )
     }
 }

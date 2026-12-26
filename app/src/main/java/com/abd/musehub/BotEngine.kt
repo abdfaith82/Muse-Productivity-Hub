@@ -1213,6 +1213,24 @@ internal object HostedClient {
         if (autoThreshold != null) put("auto_threshold", autoThreshold)
     })
 
+    // v3.33: مفاتيح إيقاف ديوان/المجلس (محرك v3.47، توكن الإدارة):
+    // create يرجع pause_key مرة واحدة ويدوّر القديم، revoke يحذفه.
+    fun appPauseKey(
+        url: String, token: String, app: String, action: String
+    ): JSONObject = request(url, "/api/app-pause/key", token, JSONObject().apply {
+        put("app", app)
+        put("action", action)
+    })
+
+    // v3.33: مفاتيح إيقاف ديوان/المجلس (محرك v3.47، توكن الإدارة):
+    // create يرجع pause_key مرة واحدة ويدوّر القديم، revoke يحذفه.
+    fun appPauseKey(
+        url: String, token: String, app: String, action: String
+    ): JSONObject = request(url, "/api/app-pause/key", token, JSONObject().apply {
+        put("app", app)
+        put("action", action)
+    })
+
     /** نداء إدارة عام (v3.25 MCP): نفس توكن الإدارة الحالي، بلا أسرار جديدة. */
     fun adminJson(
         base: String, path: String, adminToken: String,
