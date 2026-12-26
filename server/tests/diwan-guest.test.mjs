@@ -190,7 +190,7 @@ assert(!pageBody.includes("telegramApi("), "human page never touches Telegram/Ka
 console.log("diwan human guest engine checks PASSED");
 
 // v3.42: open/custom-days expiry + historyAll
-assert(src.includes('const VERSION = "3.47"'), "engine v3.47 (was 3.46)");
+assert(src.includes('const VERSION = "3.48"'), "engine v3.48 (was 3.47)");
 assert(src.includes("historyAll"), "historyAll limit kept");
 assert(src.includes("expiresAt !== 0"), "open invite expires_at=0 accepted");
 assert(src.includes("3650 * 86400000"), "custom days cap");
@@ -200,7 +200,7 @@ console.log("✓ v3.42 open expiry + historyAll source checks");
 
 // v3.43 guest real attachments: image/video/audio/files, allowlist,
 // size caps, magic bytes, engine storage 30 days, owner/read return.
-assert(src.includes('const VERSION = "3.47"'), "engine v3.46");
+assert(src.includes('const VERSION = "3.48"'), "engine v3.46");
 for (const marker of [
   "guestAttachmentPlan", "guestStoreAttachment", "diwan_guest_attachments",
   'addColumnIfMissing(this.sql, "guest_messages", "attachments"',

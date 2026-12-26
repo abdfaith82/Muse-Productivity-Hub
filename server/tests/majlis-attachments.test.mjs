@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import assert from "node:assert";
 const src = readFileSync(new URL("../src/worker.ts", import.meta.url), "utf8");
-assert(src.includes('const VERSION = "3.47"'), "engine version 3.47");
+assert(src.includes('const VERSION = "3.48"'), "engine version 3.48");
 assert(src.includes('path === "/majlis/telegram/upload"'), "public upload route");
 assert(src.includes('path === "/internal/majlis/telegram/upload"'), "internal upload route");
 assert(src.includes("(setup|inbox|send|inject|file|diag|typing|unlink)"), "file action route");

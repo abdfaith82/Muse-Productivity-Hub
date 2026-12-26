@@ -23,6 +23,10 @@
 // /app-pause/status|set ببصمة توكن بوت مسجل أو مفتاح إيقاف محدود
 // لكل تطبيق (v3.47؛ توكن مالك الضيف أُلغي لأنه يُولَّد ذاتياً)، hub ممنوع هناك،
 // وإيقاف تلقائي اختياري 80/90٪ من تقدير داخلي. لا مساس بـwebhook تيليجرام.
+// v3.48: إيقاف مؤقت لكل بوت لحاله مع إرجاع (مستضاف BotFather عبد +
+// بوت جسر تيليجرام) فوق إيقاف التطبيق الكلي: الوارد يُحفظ بلا معالجة
+// ولا رد، getUpdates فارغ paused والإرسال 423 عربي، المؤشر لا يتقدم،
+// والإرجاع يوصل المحفوظ مرة واحدة. ليس حذفاً ولا تعطيل توكن.
 // جسر تيليجرام (v3.3): /telegram/webhook/<botRef> يستقبل تحديثات بوت عبد الرسمي
 // بسر Webhook، ويرحّل بين مجموعة تيليجرام وغرفة مستضافة باتجاهين. توكن بوت
 // تيليجرام يُدخل من التطبيق عبر Admin API ويُحفظ مشفرًا AES-GCM بمفتاح مشتق
@@ -37,7 +41,7 @@ export interface Env {
   FILES_R2?: R2Bucket;
 }
 
-const VERSION = "3.47";
+const VERSION = "3.48";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -473,6 +477,8 @@ function publicBot(row: any, roomIds?: string[]): any {
     listening: parseListening(row.listening),
     permissions: parsePermissions(row.permissions),
     disabled: Boolean(row.disabled),
+    paused: Boolean(row.paused),
+    paused_at: row.paused_at ?? null,
     expires_at: row.expires_at ?? null,
     last_used_at: row.last_used_at ?? null,
     webhook_url: row.webhook_url ?? null,
@@ -695,6 +701,11 @@ export class Registry {
     addColumnIfMissing(this.sql, "bots", "expires_at", "INTEGER");
     addColumnIfMissing(this.sql, "bots", "last_used_at", "INTEGER");
     addColumnIfMissing(this.sql, "bots", "webhook_url", "TEXT");
+    // v3.48: إيقاف مؤقت لكل بوت مستضاف/جسر لحاله مع إرجاع.
+    addColumnIfMissing(this.sql, "bots", "paused", "INTEGER DEFAULT 0");
+    addColumnIfMissing(this.sql, "bots", "paused_at", "INTEGER DEFAULT 0");
+    addColumnIfMissing(this.sql, "tg_bots", "paused", "INTEGER DEFAULT 0");
+    addColumnIfMissing(this.sql, "tg_bots", "paused_at", "INTEGER DEFAULT 0");
     addColumnIfMissing(this.sql, "bots", "webhook_secret_hash", "TEXT");
     // خيارات BotFather: تنبيه أن privacy_mode افتراضيه 1 حتى للبوتات القديمة،
     // فيتوقف وصول رسائل الغرفة غير المخاطبة لها حتى يُطفأ عبر PATCH.
@@ -1167,6 +1178,8 @@ export class Registry {
     ).toArray() as any[];
     for (const r of rows) {
       if (this.isAppPaused("hub")) break;
+      const tgRow = this.tgBotRow(String(r.bot_ref || ""));
+      if (tgRow && tgRow.paused) continue;
       this.sql.exec("DELETE FROM tg_held_updates WHERE id=?", r.id);
       try {
         await this.telegramWebhook(String(r.bot_ref || ""),
@@ -1471,6 +1484,16 @@ export class Registry {
     if (row.expires_at && Number(row.expires_at) <= now) {
       return err("انتهت صلاحية توكن هذا البوت؛ دوّره من الإدارة", 403);
     }
+    // v3.48: هالبوت موقوف مؤقتاً من عبد — مصادقة صحيحة بلا عدّ
+    // استعمال، والمنفذ برا بيرد فوراً. الوارد محفوظ بسجل التحديثات
+    // والمؤشر ما تقدّم، فالإرجاع يوصله مرة واحدة.
+    if (row.paused) {
+      return json({
+        ok: true, bot_paused: true, bot: publicBot(row),
+        rate_remaining: RATE_LIMIT_PER_MINUTE,
+        rate_reset: Math.floor((Math.floor(now / 60000) * 60000 + 60000) / 1000),
+      });
+    }
     // v3.45: المنظومة موقوفة — مصادقة صحيحة بلا عدّ استعمال ولا حد
     // معدل، والمنفذ برا بيرد فوراً (getUpdates فارغ، غيره 423).
     if (this.isAppPaused("hub")) {
@@ -1735,7 +1758,7 @@ export class Registry {
       delivered++;
       deliveredBotIds.push(memberId);
       const expired = bot.expires_at && Number(bot.expires_at) <= created;
-      if (bot.webhook_url && bot.webhook_secret_hash && !bot.disabled && !expired) {
+      if (bot.webhook_url && bot.webhook_secret_hash && !bot.disabled && !bot.paused && !expired) {
         const payload = formatUpdate({
           id: idRows.length ? idRows[0].id : 0,
           room_id: room.id, chat_id: room.chat_id, room_name: room.name,
@@ -1960,6 +1983,7 @@ export class Registry {
     const bots = (this.sql.exec("SELECT * FROM tg_bots ORDER BY created LIMIT 50").toArray() as any[])
       .map((b) => ({
         id: b.id, tg_bot_id: b.tg_bot_id, username: b.username, name: b.name,
+        paused: Boolean(b.paused), paused_at: b.paused_at ?? null,
         created: b.created,
       }));
     const botNames = new Map(bots.map((b) => [b.id, b.username]));
@@ -2235,7 +2259,7 @@ export class Registry {
     // ترحيل لغرفة ولا ذكاء؛ عند الاستئناف يُرحَّل بالمسار القائم نفسه.
     // الـwebhook نفسه ما بينلمس. رسالة تيليجرام الواصلة طلب Worker
     // واحد حتى مع الرد الفوري — التوفير polling+قاعدة+ذكاء.
-    if (!replay && this.isAppPaused("hub")) {
+    if (!replay && (this.isAppPaused("hub") || bot.paused)) {
       try {
         this.sql.exec(
           "INSERT INTO tg_held_updates(bot_ref,update_json,created) VALUES(?,?,?)",
@@ -2246,7 +2270,9 @@ export class Registry {
           Date.now() - 30 * 86400000);
       } catch { /* الحفظ لا يعطل الرد لتيليجرام */ }
       return json({ ok: true, paused: true, held: true,
-        message_ar: appPauseMessage("hub", true) });
+        message_ar: bot.paused && !this.isAppPaused("hub")
+          ? "بوت الجسر موقوف مؤقتاً من عبد — رسالتك محفوظة وستصل عند إرجاعه"
+          : appPauseMessage("hub", true) });
     }
     try {
       const cq = update.callback_query;
@@ -2378,6 +2404,9 @@ export class Registry {
         }
         const bot = this.tgBotRow(link.tg_bot_ref);
         if (!bot) continue;
+        // v3.48: بوت الجسر موقوف مؤقتاً — لا إرسال لتيليجرام باسمه؛
+        // الرسالة محفوظة بغرفتها أصلاً.
+        if (bot.paused) continue;
         const token = await decryptSecret(this.env, bot.token_enc);
         const payload: any = {
           chat_id: link.telegram_chat_id,
@@ -4358,7 +4387,32 @@ export class Registry {
         const body = await readBody(req);
         return await this.authBot(String(body.token || ""), String(body.method || ""));
       }
-      const botAction = path.match(/^\/internal\/bots\/([^/]+)\/(rotate|disable|webhook)$/);
+      if (path === "/internal/bots/pause-all" && req.method === "POST") {
+        const body = await readBody(req);
+        if (typeof body.paused !== "boolean") {
+          return err("paused يجب أن يكون boolean");
+        }
+        const now = Date.now();
+        const rows = this.sql.exec(
+          "SELECT id,username,paused FROM bots ORDER BY created LIMIT 200"
+        ).toArray() as any[];
+        let changed = 0;
+        for (const r of rows) {
+          if (Boolean(r.paused) === body.paused) continue;
+          this.sql.exec(
+            "UPDATE bots SET paused=?,paused_at=? WHERE id=?",
+            body.paused ? 1 : 0, body.paused ? now : 0, r.id);
+          this.audit(body.paused ? "bot_paused" : "bot_resumed",
+            r.id, `@${r.username} (الكل)`);
+          changed++;
+        }
+        this.invalidateBot();
+        return json({ ok: true, paused: body.paused, changed,
+          bots: (this.sql.exec("SELECT * FROM bots ORDER BY created LIMIT 200")
+            .toArray() as any[]).map((row) =>
+              publicBot(row, this.roomIdsForBot(row.id))) });
+      }
+      const botAction = path.match(/^\/internal\/bots\/([^/]+)\/(rotate|disable|webhook|pause)$/);
       if (botAction) {
         const id = decodeURIComponent(botAction[1]);
         const action = botAction[2];
@@ -4380,6 +4434,27 @@ export class Registry {
           return json({
             ok: true,
             bot: publicBot(this.botRow(id), this.roomIdsForBot(id)),
+          });
+        }
+        if (action === "pause" && req.method === "POST") {
+          const body = await readBody(req);
+          const row = this.botRow(id);
+          if (!row) return err("البوت غير موجود", 404);
+          if (typeof body.paused !== "boolean") {
+            return err("paused يجب أن يكون boolean");
+          }
+          this.sql.exec(
+            "UPDATE bots SET paused=?,paused_at=? WHERE id=?",
+            body.paused ? 1 : 0, body.paused ? Date.now() : 0, id);
+          this.invalidateBot(id);
+          this.audit(body.paused ? "bot_paused" : "bot_resumed",
+            id, `@${row.username}`);
+          return json({
+            ok: true,
+            bot: publicBot(this.botRow(id), this.roomIdsForBot(id)),
+            message_ar: body.paused
+              ? "البوت موقوف مؤقتاً من عبد — الوارد محفوظ وبيوصله عند الإرجاع"
+              : "رجع البوت يشتغل — المحفوظ بيوصله مرة واحدة",
           });
         }
         if (action === "webhook" && req.method === "POST") {
@@ -4675,6 +4750,52 @@ export class Registry {
       }
       if (path === "/internal/telegram/relay-out" && req.method === "POST") {
         return await this.relayOutTelegram(await readBody(req));
+      }
+      if (path === "/internal/telegram/bots/pause-all" && req.method === "POST") {
+        const body = await readBody(req);
+        if (typeof body.paused !== "boolean") {
+          return err("paused يجب أن يكون boolean");
+        }
+        const now = Date.now();
+        const rows = this.sql.exec(
+          "SELECT id,username,paused FROM tg_bots ORDER BY created LIMIT 50"
+        ).toArray() as any[];
+        let changed = 0;
+        for (const r of rows) {
+          if (Boolean(r.paused) === body.paused) continue;
+          this.sql.exec(
+            "UPDATE tg_bots SET paused=?,paused_at=? WHERE id=?",
+            body.paused ? 1 : 0, body.paused ? now : 0, r.id);
+          this.audit(body.paused ? "tg_bot_paused" : "tg_bot_resumed",
+            r.id, `@${r.username || ""} (الكل)`);
+          changed++;
+        }
+        let drained = 0;
+        if (!body.paused) drained = await this.drainHeldTelegram();
+        return json({ ...this.telegramPublic(), paused: body.paused,
+          changed, drained_held: drained });
+      }
+      const tgBotPause = path.match(
+        /^\/internal\/telegram\/bots\/([^/]+)\/pause$/);
+      if (tgBotPause && req.method === "POST") {
+        const id = decodeURIComponent(tgBotPause[1]);
+        const bot = this.tgBotRow(id);
+        if (!bot) return err("بوت الجسر غير موجود", 404);
+        const body = await readBody(req);
+        if (typeof body.paused !== "boolean") {
+          return err("paused يجب أن يكون boolean");
+        }
+        this.sql.exec(
+          "UPDATE tg_bots SET paused=?,paused_at=? WHERE id=?",
+          body.paused ? 1 : 0, body.paused ? Date.now() : 0, id);
+        this.audit(body.paused ? "tg_bot_paused" : "tg_bot_resumed",
+          id, `@${bot.username || ""}`);
+        let drained = 0;
+        if (!body.paused) drained = await this.drainHeldTelegram();
+        return json({ ...this.telegramPublic(), drained_held: drained,
+          message_ar: body.paused
+            ? "بوت الجسر موقوف مؤقتاً من عبد — الوارد محفوظ وبيوصل عند الإرجاع"
+            : "رجع بوت الجسر يشتغل — المحفوظ اترحّل" });
       }
       const tgWebhook = path.match(/^\/internal\/telegram\/webhook\/([^/]+)$/);
       if (tgWebhook && req.method === "POST") {
@@ -5431,6 +5552,22 @@ async function handleBotApi(
   // v3.45: المنظومة موقوفة — getUpdates نتيجة فارغة فورية paused بلا
   // انتظار، وsend*/غيرها 423 عربي بصيغة Bot API. التحديثات محفوظة
   // بالسجل وبتوصل عند الاستئناف.
+  if (auth.data.bot_paused) {
+    const desc = "البوت موقوف مؤقتاً من عبد — الوارد محفوظ وبيوصله عند الإرجاع، وما في إرسال باسمه هلّق";
+    if (method === "getUpdates") {
+      return json({ ok: true, paused: true, bot_paused: true, result: [],
+        description: desc, message_ar: desc }, 200, BOT_CORS_HEADERS);
+    }
+    if (method === "getMe") {
+      return botOk({
+        id: bot.id, is_bot: true, first_name: bot.name,
+        username: bot.username, paused: true, description: desc,
+      });
+    }
+    return json({ ok: false, paused: true, bot_paused: true,
+      error_code: 423, description: desc, error: desc, message_ar: desc },
+      423, BOT_CORS_HEADERS);
+  }
   if (auth.data.hub_paused) {
     const desc = appPauseMessage("hub", true);
     if (method === "getUpdates") {
@@ -6279,7 +6416,10 @@ async function handleAdminApi(req: Request, env: Env, url: URL): Promise<Respons
       return err(`اعتُمد الطلب لكن تعذر الإرسال: ${e.message}`, 502);
     }
   }
-  const botAction = path.match(/^\/api\/bots\/([^/]+)\/(rotate|disable|webhook)$/);
+  if (path === "/api/bots/pause-all" && req.method === "POST") {
+    return proxy("/internal/bots/pause-all", postJson(await readBody(req)));
+  }
+  const botAction = path.match(/^\/api\/bots\/([^/]+)\/(rotate|disable|webhook|pause)$/);
   if (botAction) {
     const id = encodeURIComponent(decodeURIComponent(botAction[1]));
     const action = botAction[2];
@@ -6288,6 +6428,9 @@ async function handleAdminApi(req: Request, env: Env, url: URL): Promise<Respons
     }
     if (action === "disable" && req.method === "POST") {
       return proxy(`/internal/bots/${id}/disable`, postJson(await readBody(req)));
+    }
+    if (action === "pause" && req.method === "POST") {
+      return proxy(`/internal/bots/${id}/pause`, postJson(await readBody(req)));
     }
     if (action === "webhook" && req.method === "POST") {
       return proxy(`/internal/bots/${id}/webhook`, postJson(await readBody(req)));
@@ -6326,6 +6469,17 @@ async function handleAdminApi(req: Request, env: Env, url: URL): Promise<Respons
   }
   if (path === "/api/telegram/link-existing" && req.method === "POST") {
     return proxy("/internal/telegram/link-existing", postJson(await readBody(req)));
+  }
+  if (path === "/api/telegram/bots/pause-all" && req.method === "POST") {
+    return proxy("/internal/telegram/bots/pause-all",
+      postJson(await readBody(req)));
+  }
+  const tgBotPauseAdmin = path.match(
+    /^\/api\/telegram\/bots\/([^/]+)\/pause$/);
+  if (tgBotPauseAdmin && req.method === "POST") {
+    const id = encodeURIComponent(decodeURIComponent(tgBotPauseAdmin[1]));
+    return proxy(`/internal/telegram/bots/${id}/pause`,
+      postJson(await readBody(req)));
   }
   const tgAdminAction = path.match(/^\/api\/telegram\/links\/([^/]+)\/(test|enable)$/);
   if (tgAdminAction && req.method === "POST") {
@@ -6719,7 +6873,7 @@ export default {
           diwan_guest_manage: true,
           app_pause: true,
           app_pause_path: "/api/app-pause + /app-pause/status|set",
-          app_pause_key: true,
+          app_pause_key: true, bot_pause: true,
           support_engine: "turso-mirror+r2-files+fallback-read",
           r2_bound: Boolean(env.FILES_R2),
           r2_bucket: "abd-bot-files",
