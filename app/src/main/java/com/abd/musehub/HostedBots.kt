@@ -545,19 +545,32 @@ internal fun HostedBotsPanel(
                 Column(modifier = Modifier.padding(12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            "${if (bot.disabled) "⛔" else bot.avatar} ${bot.name}  @${bot.username}",
+                            "${if (bot.paused) "⏸️" else if (bot.disabled) "⛔" else bot.avatar} ${bot.name}  @${bot.username}",
                             fontWeight = FontWeight.Bold,
                             fontSize = 16.sp,
                             modifier = Modifier.weight(1f)
                         )
                         ColorDot(bot.color, 16)
                     }
+                    if (bot.paused) {
+                        BotPausedBadge(bot.pausedAt)
+                        Text(
+                            "موقوف مؤقتاً على المحرك: الوارد محفوظ والمؤشر ما بيتقدم، والإرسال " +
+                                "بيرجع 423، وتسليم Webhook واقف. التوكن والغرف والعضوية والاستماع " +
+                                "محفوظة — الإرجاع كبسة واحدة وبيوصل المحفوظ مرة واحدة.",
+                            fontSize = 12.sp
+                        )
+                    }
                     if (bot.shortDescription.isNotBlank()) {
                         Text(bot.shortDescription, fontSize = 13.sp)
                     }
                     Text(
                         listOf(
-                            if (bot.disabled) "معطّل — توكنه مرفوض حتى تفعّله" else "مفعّل ✅",
+                            when {
+                                bot.paused -> "⏸️ موقوف مؤقتاً"
+                                bot.disabled -> "معطّل ⛔ — توكنه مرفوض حتى تفعّله"
+                                else -> "مفعّل ✅"
+                            },
                             bot.role.ifBlank { "بلا دور" },
                             if (bot.kind.isNotBlank()) botKindAr(bot.kind) else ""
                         ).filter { it.isNotBlank() }.joinToString(" • "),
@@ -621,6 +634,16 @@ internal fun HostedBotsPanel(
                         )
                     }
                     SmallButtons(
+                        (if (bot.paused) "▶️ إرجاع" else "⏸️ إيقاف مؤقت") to {
+                            runAction({
+                                val (_, msg) = HostedClient.setBotPaused(
+                                    url, token(), bot.id, !bot.paused)
+                                msg.ifBlank {
+                                    if (bot.paused) "▶️ رجع @${bot.username} يشتغل — المحفوظ بيوصله مرة واحدة."
+                                    else "⏸️ @${bot.username} موقوف مؤقتاً — الوارد محفوظ حتى الإرجاع."
+                                }
+                            })
+                        },
                         "✏️ تعديل" to { openEdit(bot) },
                         "🔁 تدوير التوكن" to { confirmRotate = bot },
                         (if (bot.disabled) "✅ تفعيل" else "⛔ تعطيل") to {

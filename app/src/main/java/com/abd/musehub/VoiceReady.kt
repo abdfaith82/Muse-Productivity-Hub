@@ -436,7 +436,7 @@ internal fun VoiceCommanderButton(
                                 onClick = { applyParse(heard) }
                             ) { Text("افهم الأمر") }
                             val fastBot = data.botById(data.settings.voiceFastBotId)
-                            if (fastBot != null && fastBot.kind == "api") {
+                            if (fastBot != null && fastBot.kind == "api" && !fastBot.paused) {
                                 OutlinedButton(
                                     enabled = heard.isNotBlank() && !busy,
                                     onClick = {

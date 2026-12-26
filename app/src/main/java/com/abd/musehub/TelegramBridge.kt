@@ -267,6 +267,51 @@ internal fun TelegramBridgeScreen(
             ) { Text("🌉 ربط المجموعة بالغرفة") }
             if (busy) Text("جارٍ الاتصال…", fontSize = 13.sp)
             Gap(14)
+            SectionTitle("بوتات جسر تيليجرام")
+            Text(
+                "إيقاف بوت الجسر مؤقتاً: الوارد يُحفظ عند المحرك ويُرحَّل عند الإرجاع، " +
+                    "والصادر ما بينرسل باسمه. التوكن والروابط محفوظة — الإرجاع كبسة واحدة " +
+                    "بلا إعادة إدخال التوكن. هيدا غير مفتاح تعطيل كل رابط لحاله تحت.",
+                fontSize = 13.sp
+            )
+            if (state.bots.isEmpty()) {
+                EmptyHint("لا بوتات جسر مربوطة بعد — اربط مجموعة أعلاه وسيظهر بوتها هون.")
+            }
+        }
+        items(state.bots) { tgBot ->
+            Card(modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Text(
+                        "🌉 ${tgBot.name.ifBlank { tgBot.username }}  @${tgBot.username}",
+                        fontWeight = FontWeight.Bold, fontSize = 16.sp
+                    )
+                    if (tgBot.paused) {
+                        BotPausedBadge(tgBot.pausedAt)
+                        Text(
+                            "موقوف مؤقتاً: الوارد محفوظ held وبيترحّل عند الإرجاع، والصادر واقف.",
+                            fontSize = 12.sp
+                        )
+                    } else {
+                        Text("شغال ✅ — يرحّل بين تيليجرام وغرفك.", fontSize = 13.sp)
+                    }
+                    SmallButtons(
+                        (if (tgBot.paused) "▶️ إرجاع" else "⏸️ إيقاف مؤقت") to {
+                            work {
+                                val (st, drained, msg) =
+                                    HostedClient.telegramSetBotPaused(
+                                        url, adminToken(), tgBot.id, !tgBot.paused)
+                                st to msg.ifBlank {
+                                    if (tgBot.paused) "▶️ رجع بوت الجسر @${tgBot.username} يشتغل."
+                                    else "⏸️ بوت الجسر @${tgBot.username} موقوف مؤقتاً — الوارد محفوظ."
+                                } + if (tgBot.paused && drained > 0)
+                                    " رُحّلت $drained رسالة محفوظة." else ""
+                            }
+                        }
+                    )
+                }
+            }
+        }
+        item {
             SectionTitle("الروابط الحالية")
             if (state.links.isEmpty()) {
                 EmptyHint("لا روابط بعد. أكمل الخطوات أعلاه لربط أول مجموعة.")
@@ -283,6 +328,9 @@ internal fun TelegramBridgeScreen(
                         "البوت @${link.botUsername} • المجموعة ${link.telegramChatId}",
                         fontSize = 13.sp
                     )
+                    state.bots.firstOrNull { it.id == link.botRef && it.paused }?.let { pb ->
+                        BotPausedBadge(pb.pausedAt)
+                    }
                     Text(
                         "رُحّلت ${link.relayCount} رسالة" +
                             if (link.lastRelayAt.isNotBlank()) " • آخر ترحيل ${link.lastRelayAt}" else "",
@@ -297,7 +345,7 @@ internal fun TelegramBridgeScreen(
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            if (link.enabled) "الجسر يعمل" else "الجسر موقوف",
+                            if (link.enabled) "رابط الجسر مفعّل" else "رابط الجسر معطّل ⛔",
                             fontSize = 14.sp,
                             modifier = Modifier.weight(1f)
                         )

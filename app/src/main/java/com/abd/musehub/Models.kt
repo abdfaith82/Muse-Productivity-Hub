@@ -331,7 +331,12 @@ internal data class BotDef(
     val modelTestedAt: Long = 0L, // آخر اختبار نموذج ناجح (v3.10)
     // v3.19: تفاعلات البوت التلقائية على الرسائل
     val reactionsEnabled: Boolean = true,
-    val reactionStyle: String = "auto" // auto/minimal/expressive
+    val reactionStyle: String = "auto", // auto/minimal/expressive
+    // v3.34: إيقاف مؤقت لكل بوت لحاله — مميز عن enabled (المعطّل):
+    // الموقوف لا يُنادى ولا يستهلك مفتاحه، وكل إعداداته محفوظة للإرجاع
+    // بكبسة واحدة بلا إعادة إدخال. محفوظ في hub-data فيبقى بعد إعادة الفتح.
+    val paused: Boolean = false,
+    val pausedAt: Long = 0L
 )
 
 internal data class ChatRoomDef(
@@ -865,6 +870,7 @@ internal object Store {
                     put("localReply", b.localReply); put("commands", b.commands)
                     if (includePin) put("tokenHash", b.tokenHash)
                     put("enabled", b.enabled); put("autoReply", b.autoReply)
+                    put("paused", b.paused); put("pausedAt", b.pausedAt)
                     put("reactionsEnabled", b.reactionsEnabled); put("reactionStyle", b.reactionStyle)
                     put("canTrigger", b.canTrigger); put("updateOffset", b.updateOffset)
                     put("createdAt", b.createdAt); put("msgCount", b.msgCount)
@@ -1320,6 +1326,7 @@ internal object Store {
                 webhookUrl = b.optString("webhookUrl"), localReply = b.optString("localReply"),
                 commands = b.optString("commands"), tokenHash = b.optString("tokenHash"),
                 enabled = b.optBoolean("enabled", true), autoReply = b.optBoolean("autoReply", true),
+                paused = b.optBoolean("paused", false), pausedAt = b.optLong("pausedAt", 0L),
                 reactionsEnabled = b.optBoolean("reactionsEnabled", true),
                 reactionStyle = b.optString("reactionStyle", "auto").ifBlank { "auto" },
                 canTrigger = b.optString("canTrigger"), updateOffset = b.optLong("updateOffset", 0L),

@@ -34,6 +34,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -267,10 +268,12 @@ internal fun EnginePauseBanner(
 
 @Composable
 internal fun EnginePauseCard(
+    data: AppData, update: (AppData) -> Unit,
     url: String, token: () -> String, showNotice: (String) -> Unit
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+    val dataState = rememberUpdatedState(data)
     var status by remember(url) { mutableStateOf<EnginePauseStatus?>(null) }
     var error by remember(url) { mutableStateOf("") }
     var busyApp by remember { mutableStateOf("") }
@@ -279,6 +282,10 @@ internal fun EnginePauseCard(
     var shownKey by remember { mutableStateOf<Pair<String, String>?>(null) }
     var confirmRotate by remember { mutableStateOf<Pair<String, String>?>(null) }
     var confirmRevoke by remember { mutableStateOf<Pair<String, String>?>(null) }
+    // v3.34: إيقاف/إرجاع كل البوتات (محلي + مستضاف + جسر تيليجرام)
+    var confirmAllBots by remember { mutableStateOf<Boolean?>(null) }
+    var allBotsBusy by remember { mutableStateOf(false) }
+    var allBotsResult by remember { mutableStateOf("") }
 
     fun applyStatus(j: JSONObject) {
         val parsed = parseEnginePause(j)
@@ -421,6 +428,70 @@ internal fun EnginePauseCard(
         }
     }
 
+    /** v3.34: إيقاف/إرجاع الكل بالأنواع الثلاثة. المحلي فورًا على
+     *  الهاتف، والمستضاف والجسر كلٌّ لحاله عند المحرك؛ فشل جزئي
+     *  يُسمى بصدق في الملخص ولا يُدّعى نجاح الكل. لا حذف ولا إلغاء
+     *  توكن ولا مساس بإيقاف التطبيقات ومفاتيحها أو webhook. */
+    fun setAllBotsPaused(paused: Boolean) {
+        val d = dataState.value
+        val localChanged = d.bots.count { it.paused != paused }
+        val localTotal = d.bots.size
+        update(d.withAllLocalBotsPaused(paused).logEngine(
+            if (paused) "⏸️ أُوقفت كل البوتات المحلية مؤقتاً ($localChanged تغيّرت من $localTotal)."
+            else "▶️ أُرجعت كل البوتات المحلية من الإيقاف المؤقت ($localChanged تغيّرت من $localTotal)."
+        ))
+        allBotsBusy = true
+        scope.launch(Dispatchers.IO) {
+            val lines = mutableListOf<String>()
+            lines += "🏠 محلي API على هاتفك: " +
+                if (paused) "أُوقف $localChanged من $localTotal مؤقتاً ✅ ما بينادوا ولا بيستهلكوا مفاتيحهم."
+                else "أُرجع $localChanged من $localTotal ✅ رجعوا يشتغلوا بلا إعادة إدخال."
+            var failures = 0
+            if (url.isBlank() || token().isBlank()) {
+                failures += 2
+                lines += "☁️ مستضاف BotFather عبد: ما تنفّذ — احفظ رابط المحرك وتوكن إدارته أولًا."
+                lines += "🌉 جسر تيليجرام: ما تنفّذ — احفظ رابط المحرك وتوكن إدارته أولًا."
+            } else {
+                try {
+                    val (changed, bots) =
+                        HostedClient.setAllBotsPaused(url, token(), paused)
+                    lines += "☁️ مستضاف BotFather عبد: " +
+                        if (paused) "أُوقف $changed من ${bots.size} مؤقتاً ✅ الوارد محفوظ والإرسال 423 وWebhook التسليم واقف."
+                        else "أُرجع $changed من ${bots.size} ✅ المحفوظ بيوصل كل بوت مرة واحدة."
+                } catch (e: Exception) {
+                    failures++
+                    lines += "☁️ مستضاف BotFather عبد: فشل ❌ ${hostedErrorAr(e)}"
+                }
+                try {
+                    val (st, changed, drained) =
+                        HostedClient.telegramSetAllBotsPaused(url, token(), paused)
+                    lines += "🌉 جسر تيليجرام: " +
+                        if (paused) "أُوقف $changed من ${st.bots.size} مؤقتاً ✅ الوارد محفوظ held والصادر واقف."
+                        else "أُرجع $changed من ${st.bots.size} ✅" +
+                            if (drained > 0) " رُحّلت $drained رسالة محفوظة." else ""
+                } catch (e: Exception) {
+                    failures++
+                    lines += "🌉 جسر تيليجرام: فشل ❌ ${hostedErrorAr(e)}"
+                }
+            }
+            val summary = (if (failures == 0) {
+                if (paused) "⏸️ أُوقفت كل البوتات مؤقتاً بالأنواع الثلاثة."
+                else "▶️ أُرجعت كل البوتات بالأنواع الثلاثة."
+            } else {
+                "⚠️ ما اكتمل الكل: $failures من 3 أنواع ما تنفّذت — " +
+                    "اللي نجح مذكور تحت، والباقي لسا على حاله."
+            }) + "\n\n" + lines.joinToString("\n") +
+                "\n\nالتوكنات والغرف والعضوية والاستماع والتعليمات والمفاتيح " +
+                "والحدود محفوظة كلها — الإيقاف مو حذف ولا إلغاء توكن، " +
+                "والإرجاع كبسة واحدة."
+            withContext(Dispatchers.Main) {
+                allBotsBusy = false
+                allBotsResult = summary
+                showNotice(summary.lineSequence().first())
+            }
+        }
+    }
+
     LaunchedEffect(url) { refresh() }
 
     Card(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
@@ -449,6 +520,44 @@ internal fun EnginePauseCard(
             }
             if (error.isNotBlank()) {
                 Text(error, fontSize = 13.sp, color = MaterialTheme.colorScheme.error)
+            }
+            // v3.34: كل البوتات دفعة واحدة — مستقل عن حالة إيقاف التطبيقات
+            Gap(12)
+            Text("🤖 إيقاف البوتات كلها مؤقتاً",
+                fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            Text(
+                "بيشمل الأنواع الثلاثة: محلي API على هاتفك (ما بينادى ولا بيستهلك " +
+                    "مفتاحه)، مستضاف BotFather عبد على المحرك (الوارد محفوظ والإرسال " +
+                    "423)، وجسر تيليجرام (الوارد held والصادر واقف). مو حذف ولا إلغاء " +
+                    "توكن: كل شي محفوظ والإرجاع كبسة واحدة. وكل بوت لحاله إله زر " +
+                    "«⏸️ إيقاف مؤقت / ▶️ إرجاع» على بطاقته بقائمته.",
+                fontSize = 12.sp
+            )
+            Text(
+                "محلي على هاتفك: ${data.bots.count { it.paused }} موقوف مؤقتاً " +
+                    "من ${data.bots.size}.",
+                fontSize = 13.sp, fontWeight = FontWeight.Bold
+            )
+            Row {
+                Button(
+                    enabled = !allBotsBusy && busyApp.isEmpty(),
+                    onClick = { confirmAllBots = true },
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                        .semantics {
+                            contentDescription = "إيقاف كل البوتات مؤقتاً"
+                        }
+                ) {
+                    Text(if (allBotsBusy) "جارٍ التنفيذ…" else "⏸️ إيقاف كل البوتات")
+                }
+                HGap(8)
+                OutlinedButton(
+                    enabled = !allBotsBusy && busyApp.isEmpty(),
+                    onClick = { confirmAllBots = false },
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                        .semantics {
+                            contentDescription = "إرجاع كل البوتات من الإيقاف المؤقت"
+                        }
+                ) { Text("▶️ إرجاع الكل") }
             }
             status?.let { st ->
                 Gap(6)
@@ -637,6 +746,41 @@ internal fun EnginePauseCard(
                 setPaused(app, name, true)
             },
             onDismiss = { confirmPause = null }
+        )
+    }
+
+    confirmAllBots?.let { paused ->
+        ConfirmDialog(
+            title = if (paused) "إيقاف كل البوتات مؤقتاً؟"
+                    else "إرجاع كل البوتات؟",
+            text = if (paused) {
+                "بيتوقف مؤقتاً كل بوت عندك بالأنواع الثلاثة: محلي API على " +
+                    "هاتفك، مستضاف BotFather عبد، وجسر تيليجرام. الوارد " +
+                    "بينحفظ وما بيضيع شي، والتوكنات والغرف والعضوية " +
+                    "والتعليمات والمفاتيح محفوظة — مو حذف ولا إلغاء توكن. " +
+                    "الإرجاع كبسة «▶️ إرجاع الكل» هون، أو كل بوت لحاله من بطاقته."
+            } else {
+                "بيرجع يشتغل كل بوت موقوف مؤقتاً بالأنواع الثلاثة: محلي API، " +
+                    "مستضاف BotFather عبد، وجسر تيليجرام — بلا إعادة إدخال " +
+                    "أي توكن أو مفتاح، والمحفوظ بيوصل مرة واحدة."
+            },
+            confirmLabel = if (paused) "⏸️ إيقاف كل البوتات" else "▶️ إرجاع الكل",
+            onConfirm = {
+                confirmAllBots = null
+                setAllBotsPaused(paused)
+            },
+            onDismiss = { confirmAllBots = null }
+        )
+    }
+
+    if (allBotsResult.isNotBlank()) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { allBotsResult = "" },
+            title = { Text("نتيجة البوتات كلها 🤖") },
+            text = { Text(allBotsResult) },
+            confirmButton = {
+                Button(onClick = { allBotsResult = "" }) { Text("تمام") }
+            }
         )
     }
 

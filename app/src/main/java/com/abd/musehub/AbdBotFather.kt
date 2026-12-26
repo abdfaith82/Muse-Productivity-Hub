@@ -134,6 +134,7 @@ internal fun AbdBotFatherScreen(
     var hostedBots by remember { mutableStateOf<List<HostedBot>>(emptyList()) }
     var hostedRooms by remember { mutableStateOf<List<HostedRoom>>(emptyList()) }
     var tgLinks by remember { mutableStateOf<List<TgLink>>(emptyList()) }
+    var tgBots by remember { mutableStateOf<List<TgBot>>(emptyList()) }
     var hostedNote by remember { mutableStateOf("") }
     var auditLines by remember { mutableStateOf<List<String>>(emptyList()) }
 
@@ -162,9 +163,10 @@ internal fun AbdBotFatherScreen(
             try {
                 val bots = HostedClient.listBots(hostedUrl, adminToken())
                 val rooms = try { HostedClient.listRooms(hostedUrl, adminToken()) } catch (e: Exception) { emptyList() }
-                val links = try { HostedClient.telegramState(hostedUrl, adminToken()).links } catch (e: Exception) { emptyList() }
+                val tgState = try { HostedClient.telegramState(hostedUrl, adminToken()) } catch (e: Exception) { TgBridgeState() }
+                val links = tgState.links
                 withContext(Dispatchers.Main) {
-                    hostedBots = bots; hostedRooms = rooms; tgLinks = links
+                    hostedBots = bots; hostedRooms = rooms; tgLinks = links; tgBots = tgState.bots
                     hostedNote = ""; busy = false
                     if (!quiet) say("حُدّثت القائمة: ${bots.size} بوت مستضاف، ${rooms.size} غرفة مستضافة.")
                 }
@@ -618,6 +620,73 @@ internal fun AbdBotFatherScreen(
         showNotice("نُسخ تعريف @${b.username} دون أي أسرار.")
     }
 
+    fun toggleLocalPaused(bot: BotDef) {
+        val d = dataState.value
+        update(d.withLocalBotPaused(bot.id, !bot.paused)
+            .logEngine(
+                if (bot.paused) "▶️ أُرجع البوت المحلي @${bot.username} من الإيقاف المؤقت."
+                else "⏸️ أُوقف البوت المحلي @${bot.username} مؤقتاً — إعداداته ومفتاحه محفوظة."
+            ))
+        say(
+            if (bot.paused) "▶️ رجع @${bot.username} يشتغل — بلا إعادة إدخال أي شي."
+            else "⏸️ @${bot.username} موقوف مؤقتاً — ما بينادى ولا بيستهلك مفتاحه، وكل شي محفوظ للإرجاع بكبسة واحدة."
+        )
+    }
+
+    fun toggleHostedPaused(bot: HostedBot) {
+        if (!hostedReady()) {
+            showNotice("اضبط المحرك المستضاف وتوكن إدارته أولًا.")
+            return
+        }
+        busy = true
+        scope.launch(Dispatchers.IO) {
+            try {
+                val (_, msg) = HostedClient.setBotPaused(
+                    hostedUrl, adminToken(), bot.id, !bot.paused)
+                withContext(Dispatchers.Main) {
+                    busy = false
+                    say(msg.ifBlank {
+                        if (bot.paused) "▶️ رجع @${bot.username} يشتغل — المحفوظ بيوصله مرة واحدة."
+                        else "⏸️ @${bot.username} موقوف مؤقتاً على المحرك — الوارد محفوظ حتى الإرجاع."
+                    })
+                    refreshHosted()
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    busy = false
+                    say("تعذر ${if (bot.paused) "إرجاع" else "إيقاف"} @${bot.username}: ${hostedErrorAr(e)}")
+                }
+            }
+        }
+    }
+
+    fun toggleTgPaused(bot: TgBot) {
+        if (!hostedReady()) {
+            showNotice("اضبط المحرك المستضاف وتوكن إدارته أولًا.")
+            return
+        }
+        busy = true
+        scope.launch(Dispatchers.IO) {
+            try {
+                val (_, drained, msg) = HostedClient.telegramSetBotPaused(
+                    hostedUrl, adminToken(), bot.id, !bot.paused)
+                withContext(Dispatchers.Main) {
+                    busy = false
+                    say(msg.ifBlank {
+                        if (bot.paused) "▶️ رجع بوت الجسر @${bot.username} يشتغل."
+                        else "⏸️ بوت الجسر @${bot.username} موقوف مؤقتاً — الوارد محفوظ held."
+                    } + if (bot.paused && drained > 0) " رُحّلت $drained رسالة محفوظة." else "")
+                    refreshHosted()
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    busy = false
+                    say("تعذر ${if (bot.paused) "إرجاع" else "إيقاف"} بوت الجسر @${bot.username}: ${hostedErrorAr(e)}")
+                }
+            }
+        }
+    }
+
     fun toggleLocalRoom(bot: BotDef, room: ChatRoomDef) {
         val join = bot.id !in room.memberBotIds
         if (join && !bot.allowJoinGroups) {
@@ -856,7 +925,7 @@ internal fun AbdBotFatherScreen(
                     modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
                 )
                 ChipRow(
-                    options = listOf("الكل", "محلية", "مستضافة", "الجسر الاختياري", "معطّلة"),
+                    options = listOf("الكل", "محلية", "مستضافة", "الجسر الاختياري", "موقوفة مؤقتاً", "معطّلة"),
                     selected = filter, onSelect = { filter = it }
                 )
                 val totalMsgs = data.bots.sumOf { it.msgCount }
@@ -865,6 +934,7 @@ internal fun AbdBotFatherScreen(
                 Text(
                     "إحصاءات: رسائل بوتات محلية $totalMsgs • أخطاء $totalErr • مرحّلة عبر الجسر $relayed • " +
                         "مفعّلة ${data.bots.count { it.enabled } + hostedBots.count { !it.disabled }} • " +
+                        "موقوفة مؤقتاً ⏸️ ${data.bots.count { it.paused } + hostedBots.count { it.paused } + tgBots.count { it.paused }} • " +
                         "معطّلة ${data.bots.count { !it.enabled } + hostedBots.count { it.disabled }}",
                     fontSize = 13.sp, fontWeight = FontWeight.Bold
                 )
@@ -872,15 +942,19 @@ internal fun AbdBotFatherScreen(
 
             val q = search.trim().lowercase()
             val localShown = data.bots.filter { b ->
-                (filter == "الكل" || filter == "محلية" || (filter == "معطّلة" && !b.enabled)) &&
+                (filter == "الكل" || filter == "محلية" || (filter == "معطّلة" && !b.enabled) ||
+                    (filter == "موقوفة مؤقتاً" && b.paused)) &&
                     (q.isBlank() || b.name.lowercase().contains(q) || b.username.lowercase().contains(q))
             }
             val hostedShown = hostedBots.filter { b ->
-                (filter == "الكل" || filter == "مستضافة" || (filter == "معطّلة" && b.disabled)) &&
+                (filter == "الكل" || filter == "مستضافة" || (filter == "معطّلة" && b.disabled) ||
+                    (filter == "موقوفة مؤقتاً" && b.paused)) &&
                     (q.isBlank() || b.name.lowercase().contains(q) || b.username.lowercase().contains(q))
             }
             val tgShown = tgLinks.filter { l ->
-                (filter == "الكل" || filter == "الجسر الاختياري") &&
+                (filter == "الكل" || filter == "الجسر الاختياري" ||
+                    (filter == "موقوفة مؤقتاً" &&
+                        tgBots.any { it.id == l.botRef && it.paused })) &&
                     (q.isBlank() || l.botUsername.lowercase().contains(q) || l.roomName.lowercase().contains(q))
             }
 
@@ -901,10 +975,13 @@ internal fun AbdBotFatherScreen(
                             Text("${b.icon} ${b.name}  @${b.username}", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                         }
                         Text(
-                            "${botKindAr(b.kind)} • محلي في هاتفك • ${if (b.enabled) "مفعّل ✅" else "معطّل ⛔"} • " +
+                            "${botKindAr(b.kind)} • محلي في هاتفك • " +
+                                "${when { b.paused -> "⏸️ موقوف مؤقتاً"; b.enabled -> "مفعّل ✅"; else -> "معطّل ⛔" }} • " +
                                 "خصوصية ${if (b.privacyMode) "مفعّلة" else "مطفأة: يقرأ الكل"} • انضمام ${if (b.allowJoinGroups) "مسموح" else "ممنوع"}",
                             fontSize = 13.sp
                         )
+                        if (b.paused) BotPausedBadge(
+                            if (b.pausedAt > 0) fmtDate(b.pausedAt) else "")
                         if (b.description.isNotBlank()) Text(b.description, fontSize = 13.sp)
                         Text(
                             "غرف: ${rooms.joinToString("، ") { it.name }.ifBlank { "—" }} • رسائل: ${b.msgCount} • " +
@@ -913,6 +990,9 @@ internal fun AbdBotFatherScreen(
                             fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         SmallButtons(
+                            (if (b.paused) "▶️ إرجاع" else "⏸️ إيقاف مؤقت") to {
+                                toggleLocalPaused(b)
+                            },
                             "تحديد للإدارة" to { selectLocal(b) },
                             "📋 نسخ تعريف دون أسرار" to { copyDefinitionLocal(b) },
                             if (b.enabled) "تعطيل" to {
@@ -956,11 +1036,13 @@ internal fun AbdBotFatherScreen(
                             Text("${b.avatar} ${b.name}  @${b.username} ☁️", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                         }
                         Text(
-                            "مستضاف على محرك عبد • ${if (b.disabled) "معطّل ⛔" else "مفعّل ✅"} • " +
+                            "مستضاف على محرك عبد • " +
+                                "${when { b.paused -> "⏸️ موقوف مؤقتاً"; b.disabled -> "معطّل ⛔"; else -> "مفعّل ✅" }} • " +
                                 "خصوصية ${if (b.privacyMode) "مفعّلة" else "مطفأة: يقرأ الكل"} • استماع: ${listenModeAr(b.listenMode)} • " +
                                 "انضمام ${if (b.allowJoinGroups) "مسموح" else "ممنوع"}",
                             fontSize = 13.sp
                         )
+                        if (b.paused) BotPausedBadge(b.pausedAt)
                         if (b.description.isNotBlank()) Text(b.description, fontSize = 13.sp)
                         Text(
                             "غرف: ${rooms.joinToString("، ") { it.name }.ifBlank { "—" }}" +
@@ -969,6 +1051,9 @@ internal fun AbdBotFatherScreen(
                             fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         SmallButtons(
+                            (if (b.paused) "▶️ إرجاع" else "⏸️ إيقاف مؤقت") to {
+                                toggleHostedPaused(b)
+                            },
                             "تحديد للإدارة" to { selectHosted(b) },
                             "📋 نسخ تعريف دون أسرار" to { copyDefinitionHosted(b) },
                             "🔗 نسخ رابط /connect" to {
@@ -1003,12 +1088,20 @@ internal fun AbdBotFatherScreen(
                     Column(modifier = Modifier.padding(14.dp)) {
                         Text("🌉 @${l.botUsername} ← غرفة «${l.roomName}»", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                         Text(
-                            "مرتبط عبر الجسر الاختياري • ${if (l.enabled) "مفعّل ✅" else "موقوف ⛔"} • مرحّلة: ${l.relayCount}" +
+                            "مرتبط عبر الجسر الاختياري • ${if (l.enabled) "رابط مفعّل ✅" else "رابط معطّل ⛔"} • مرحّلة: ${l.relayCount}" +
                                 (if (l.lastRelayAt.isNotBlank()) " • آخر ترحيل: ${l.lastRelayAt}" else "") +
                                 (if (l.lastError.isNotBlank()) " • آخر خطأ: ${l.lastError}" else ""),
                             fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        SmallButtons("إدارة الجسر الاختياري" to goBridge)
+                        tgBots.firstOrNull { it.id == l.botRef }?.let { tgBot ->
+                            if (tgBot.paused) BotPausedBadge(tgBot.pausedAt)
+                            SmallButtons(
+                                (if (tgBot.paused) "▶️ إرجاع" else "⏸️ إيقاف مؤقت") to {
+                                    toggleTgPaused(tgBot)
+                                },
+                                "إدارة الجسر الاختياري" to goBridge
+                            )
+                        } ?: SmallButtons("إدارة الجسر الاختياري" to goBridge)
                     }
                 }
             }

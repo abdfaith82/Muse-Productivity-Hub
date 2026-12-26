@@ -165,6 +165,25 @@ internal fun ConfirmDialog(
     )
 }
 
+/** شارة «⏸️ موقوف مؤقتاً» الموحدة (v3.34) — مميزة عن المعطّل/المحذوف. */
+@Composable
+internal fun BotPausedBadge(pausedAtText: String = "") {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.secondaryContainer)
+            .padding(horizontal = 10.dp, vertical = 5.dp)
+            .semantics { contentDescription = "موقوف مؤقتاً" }
+    ) {
+        Text(
+            "⏸️ موقوف مؤقتاً" +
+                if (pausedAtText.isNotBlank()) " — منذ $pausedAtText" else "",
+            fontSize = 13.sp, fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onSecondaryContainer
+        )
+    }
+}
+
 @Composable
 internal fun StatCard(label: String, value: String, modifier: Modifier = Modifier) {
     Card(modifier = modifier.padding(4.dp)) {

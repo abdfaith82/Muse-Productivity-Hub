@@ -182,7 +182,16 @@ class BotApiService : Service() {
         val apiMethod = match.groupValues[2]
         var data = Store.load(this)
         val bot = data.bots.firstOrNull { it.enabled && it.tokenHash.isNotBlank() && it.tokenHash == sha256Raw(token) }
-            ?: return respond(client, 401, errJson("توكن البوت غير صحيح أو البوت موقوف"))
+            ?: return respond(client, 401, errJson("توكن البوت غير صحيح أو البوت معطّل"))
+        // v3.34: موقوف مؤقتاً — getUpdates فارغ بلا تقدم مؤشر، والإرسال
+        // 423، وgetMe يصرّح بالحالة. التوكن والغرف محفوظة للإرجاع.
+        if (bot.paused && apiMethod != "getMe") {
+            return if (apiMethod == "getUpdates") {
+                respond(client, 200, okJson(JSONArray()))
+            } else {
+                respond(client, 423, errJson("البوت موقوف مؤقتاً من عبد"))
+            }
+        }
         val body = try {
             if (bodyText.isBlank()) JSONObject() else JSONObject(bodyText)
         } catch (e: Exception) {
@@ -193,6 +202,7 @@ class BotApiService : Service() {
                 put("id", bot.id); put("is_bot", true)
                 put("first_name", bot.name); put("username", bot.username)
                 put("role", bot.role); put("kind", bot.kind)
+                put("paused", bot.paused)
             }))
             "getUpdates" -> {
                 val offset = query["offset"]?.toLongOrNull()

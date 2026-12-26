@@ -255,7 +255,12 @@ internal object BridgeEngine {
                 if (!running || EngineControl.generation != generation) break
                 if (link.localBotId in brokenLinks) continue
                 val localBot = cur.botById(link.localBotId) ?: continue
-                if (!localBot.enabled || !localBot.autoReply) continue
+                // v3.34: موقوف مؤقتاً (محلي أو مستضاف) — ما في getUpdates
+                // أصلًا، فالمؤشر ما بيتقدم والوارد بيبقى محفوظًا عند المحرك
+                // حتى الإرجاع. كاش المستضاف قد يتأخر 5 دقائق، والمحرك
+                // نفسه يرجّع فارغًا للموقوف فلا ضياع بأي حال.
+                if (!localBot.enabled || localBot.paused || !localBot.autoReply) continue
+                if (hostedBots.firstOrNull { it.id == link.hostedBotId }?.paused == true) continue
                 val botToken = SecureStore.secret(ctx, "hostedbot:${link.localBotId}")
                 if (botToken.isBlank()) continue
                 try {
@@ -285,6 +290,9 @@ internal object BridgeEngine {
                             if (it.localBotId == link.localBotId) it.copy(offset = nextOffset) else it
                         }))
                         if (!shouldReply || u.fromName == localBot.name || u.fromName == link.username) continue
+                        // v3.34: أُوقف أثناء الانتظار؟ ما بينادى ولا بينرسل باسمه
+                        val freshBot = Store.load(ctx).botById(localBot.id)
+                        if (freshBot == null || freshBot.paused || !freshBot.enabled) continue
                         // حماية حلقات: رسائل بوتات متتالية منذ آخر رسالة من عبد
                         val roomMsgs = HostedClient.messages(
                             url, SecureStore.secret(ctx, "hosted-admin"), u.roomId,

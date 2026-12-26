@@ -462,7 +462,7 @@ internal fun StudioScreen(
     val items = if (data.studioItems.isEmpty()) builtinStudioItems() else data.studioItems
     val templates = items.filter { it.kind == "قالب" }
     val personas = items.filter { it.kind != "قالب" }
-    val apiBots = data.bots.filter { it.kind == "api" && it.enabled }
+    val apiBots = data.bots.filter { it.kind == "api" && it.enabled && !it.paused }
     val roomOptions = listOf("" to "بلا غرفة") +
         data.chatRooms.map { it.id to it.name } +
         data.hostedRoomPrefs.map { "hosted:${it.roomId}" to "${it.roomName} ☁️" }

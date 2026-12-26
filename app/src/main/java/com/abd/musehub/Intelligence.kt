@@ -83,8 +83,8 @@ internal fun summaryContext(data: AppData, roomKey: String): String {
 /** بوت سريع للتلخيص والاستخراج: بوت القائد الصوتي إن كان API، وإلا أول بوت API مفعّل. */
 internal fun fastBot(data: AppData): BotDef? {
     val chosen = data.bots.firstOrNull { it.id == data.settings.voiceFastBotId }
-    if (chosen != null && chosen.kind == "api" && chosen.enabled) return chosen
-    return data.bots.firstOrNull { it.kind == "api" && it.enabled && it.model.isNotBlank() }
+    if (chosen != null && chosen.kind == "api" && chosen.enabled && !chosen.paused) return chosen
+    return data.bots.firstOrNull { it.kind == "api" && it.enabled && !it.paused && it.model.isNotBlank() }
 }
 
 /** نداء نموذج سريع بمهمة واحدة. يرمي استثناءً برسالة عربية عند غياب نموذج. */

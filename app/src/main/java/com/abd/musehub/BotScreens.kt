@@ -209,7 +209,7 @@ internal fun BotsScreen(
                             Text(
                                 "${botKindAr(bot.kind)} • ${bot.role}" +
                                     (if (bot.kind == "api") " • ${bot.model.ifBlank { "بلا نموذج" }}" else "") +
-                                    (if (bot.enabled) "" else " • موقوف"),
+                                    (if (bot.enabled) "" else " • معطّل ⛔"),
                                 fontSize = 13.sp
                             )
                         }
@@ -220,6 +220,14 @@ internal fun BotsScreen(
                                     if (it.id == bot.id) it.copy(enabled = on) else it
                                 }))
                             }
+                        )
+                    }
+                    if (bot.paused) {
+                        BotPausedBadge(if (bot.pausedAt > 0) fmtDate(bot.pausedAt) else "")
+                        Text(
+                            "موقوف مؤقتاً: ما بينادى ولا بيستهلك مفتاحه بأي غرفة أو خلفية أو مهمة. " +
+                                "التوكن والغرف والتعليمات والمفتاح محفوظة — الإرجاع كبسة واحدة.",
+                            fontSize = 12.sp
                         )
                     }
                     if (bot.description.isNotBlank()) Text(bot.description, fontSize = 13.sp)
@@ -234,6 +242,17 @@ internal fun BotsScreen(
                     }
                     Gap(4)
                     SmallButtons(
+                        (if (bot.paused) "▶️ إرجاع" else "⏸️ إيقاف مؤقت") to {
+                            update(data.withLocalBotPaused(bot.id, !bot.paused)
+                                .logEngine(
+                                    if (bot.paused) "▶️ أُرجع البوت المحلي @${bot.username} من الإيقاف المؤقت."
+                                    else "⏸️ أُوقف البوت المحلي @${bot.username} مؤقتاً — إعداداته ومفتاحه محفوظة."
+                                ))
+                            showNotice(
+                                if (bot.paused) "▶️ رجع @${bot.username} يشتغل — بلا إعادة إدخال أي شي."
+                                else "⏸️ @${bot.username} موقوف مؤقتاً — ما بينادى ولا بيستهلك مفتاحه، وكل شي محفوظ للإرجاع."
+                            )
+                        },
                         "✏️ تحرير" to { editing = bot },
                         "🔑 توكن جديد" to {
                             val token = generateBotToken()
@@ -447,7 +466,12 @@ private fun BotFormDialog(
                                     "مفتاح API (اتركه فارغًا للإبقاء على المحفوظ)" else "مفتاح API — داخل التطبيق فقط",
                                 apiKey, { apiKey = it }
                             )
-                            FetchModelsButton(
+                            if (initial?.paused == true) {
+                                Text(
+                                    "⏸️ هالبوت موقوف مؤقتاً — جلب النماذج واختبار النموذج واقفين حتى ترجعه من بطاقته، حتى ما يُستهلك مفتاحه. التحرير والحفظ شغالين عادي.",
+                                    fontSize = 13.sp, fontWeight = FontWeight.Bold
+                                )
+                            } else FetchModelsButton(
                                 provider = provider, baseUrl = baseUrl,
                                 apiKey = {
                                     apiKey.ifBlank {
@@ -464,7 +488,7 @@ private fun BotFormDialog(
                                 Box(modifier = Modifier.weight(1f)) { Field("حد tokens للرد", maxTokens, { maxTokens = it }) }
                             }
                             OutlinedButton(
-                                enabled = !testing,
+                                enabled = !testing && initial?.paused != true,
                                 onClick = {
                                     val bot = buildBot()
                                     testing = true
@@ -1406,7 +1430,7 @@ private fun ChatRoomDetail(
                     })
                     add(Triple("📋", "نسخ") { copyText(ctx, "message", msg.text) })
                     add(Triple("🌐", "ترجمة") {
-                        val bot = data.bots.firstOrNull { it.kind == "api" && it.enabled }
+                        val bot = data.bots.firstOrNull { it.kind == "api" && it.enabled && !it.paused }
                         if (bot == null) {
                             showNotice("للترجمة تحتاج بوت API واحدًا على الأقل بمفتاحه.")
                         } else {
@@ -3099,7 +3123,7 @@ internal fun HostedRoomsPanel(
                     })
                     add(Triple("📋", "نسخ") { copyText(ctx, "message", msg.text) })
                     add(Triple("🌐", "ترجمة") {
-                        val bot = data.bots.firstOrNull { it.kind == "api" && it.enabled }
+                        val bot = data.bots.firstOrNull { it.kind == "api" && it.enabled && !it.paused }
                         if (bot == null) {
                             showNotice("للترجمة تحتاج بوت API واحدًا على الأقل بمفتاحه.")
                         } else {
@@ -3153,13 +3177,25 @@ internal fun HostedRoomsPanel(
             Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                 Column(modifier = Modifier.padding(12.dp)) {
                     Text("${bot.icon} ${bot.name}  @${bot.username}", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    if (bot.paused) BotPausedBadge(
+                        if (bot.pausedAt > 0) fmtDate(bot.pausedAt) else "")
                     Text(
                         when {
+                            bot.paused -> "⏸️ موقوف مؤقتاً على هاتفك — الجسر ما بيناديه ولا بيستهلك مفتاحه، والوارد المستضاف محفوظ حتى الإرجاع."
                             link == null -> "غير مرتبط بعد"
                             bot.id in BridgeEngine.brokenLinks -> "⚠️ ربطه المستضاف @${link.username} لم يعد موجودًا على المحرك"
                             else -> "مرتبط ببوت مستضاف @${link.username} ✅"
                         },
                         fontSize = 13.sp
+                    )
+                    SmallButtons(
+                        (if (bot.paused) "▶️ إرجاع" else "⏸️ إيقاف مؤقت") to {
+                            update(data.withLocalBotPaused(bot.id, !bot.paused))
+                            showNotice(
+                                if (bot.paused) "▶️ رجع @${bot.username} يشتغل عبر الجسر."
+                                else "⏸️ @${bot.username} موقوف مؤقتاً — الجسر ما بيناديه، وكل شي محفوظ."
+                            )
+                        }
                     )
                     if (link != null && bot.id in BridgeEngine.brokenLinks) {
                         OutlinedButton(
@@ -3382,6 +3418,7 @@ internal fun HostedScreen(
                 Gap(10)
                 // v3.32: لوحة إيقاف محرك عبد حدّ العدّاد، بنفس توكن الإدارة
                 EnginePauseCard(
+                    data = data, update = update,
                     url = url.trim(), token = { token() },
                     showNotice = showNotice
                 )

@@ -316,7 +316,8 @@ internal fun employeeLinkBadge(e: Employee, data: AppData): String = when (e.lin
     "api" -> {
         val bot = data.bots.firstOrNull { it.id == e.botId && it.kind == "api" }
         if (bot != null) "🔗 مربوط بـ: @${bot.username}" +
-            (if (e.botType.isNotBlank()) " (${e.botType})" else "")
+            (if (e.botType.isNotBlank()) " (${e.botType})" else "") +
+            (if (bot.paused) " • ⏸️ موقوف مؤقتاً — مهامه بالانتظار حتى الإرجاع" else "")
         else "⚠️ غير مربوط — البوت السابق غير موجود، اضغط «🔗 ربط بالبوت»"
     }
     "manual" -> "✋ يدوي — حساب Muse: " +
@@ -432,6 +433,14 @@ internal fun TeamEmployeesScreen(
             patchTask(taskId) { it.copy(status = "manual") }
             return
         }
+        if (bot.paused) {
+            // v3.34: ما بينادى ولا بيستهلك مفتاحه؛ المهمة تبقى بالانتظار
+            patchTask(taskId) {
+                it.copy(status = "queued",
+                    error = "⏸️ البوت @${bot.username} موقوف مؤقتاً — المهمة بالانتظار حتى إرجاعه.")
+            }
+            return
+        }
         patchTask(taskId) {
             it.copy(status = "running", startedAt = System.currentTimeMillis(),
                 attempts = it.attempts + 1, error = "")
@@ -479,6 +488,11 @@ internal fun TeamEmployeesScreen(
                         .filter { t ->
                             t.dependsOnId.isBlank() ||
                                 cur.tasks.firstOrNull { it.id == t.dependsOnId }?.status == "done"
+                        }
+                        .filter { t ->
+                            // v3.34: مهام بوت موقوف ما بتوقف الطابور ولا بتنادى
+                            val emp = cur.employees.firstOrNull { it.id == t.employeeId }
+                            data.bots.firstOrNull { it.id == emp?.botId }?.paused != true
                         }
                         .sortedWith(compareBy({ prio[it.priority] ?: 1 }, { it.createdAt }))
                         .firstOrNull() ?: break
@@ -1364,7 +1378,11 @@ internal fun LinkBotDialog(
             "المفتاح: موجود 🔒" else "المفتاح: ناقص ⚠️"
         val modelState = if (bot.model.isBlank())
             "النموذج: فارغ — سيُستخدم افتراضي المزود" else "النموذج: ${bot.model}"
-        val enabledState = if (bot.enabled) "مفعّل" else "معطّل ⚠️"
+        val enabledState = when {
+            bot.paused -> "⏸️ موقوف مؤقتاً"
+            bot.enabled -> "مفعّل"
+            else -> "معطّل ⚠️"
+        }
         return "${bot.provider} • $modelState • $keyState • $enabledState"
     }
 

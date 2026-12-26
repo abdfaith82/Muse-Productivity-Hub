@@ -603,7 +603,7 @@ internal fun LinkWizardDialog(
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    val candidates = data.bots.filter { it.enabled && it.kind in listOf("api", "webhook", "local") }
+    val candidates = data.bots.filter { it.enabled && !it.paused && it.kind in listOf("api", "webhook", "local") }
     var selectedId by remember { mutableStateOf(candidates.firstOrNull()?.id ?: "") }
     var busy by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<String?>(null) }

@@ -38,12 +38,46 @@ internal fun generateBotToken(): String {
 }
 
 internal fun AppData.botById(id: String): BotDef? = bots.firstOrNull { it.id == id }
+
+/** v3.34: إيقاف/إرجاع بوت محلي لحاله — التوكن والغرف والعضوية
+ *  والتعليمات والمفتاح والحدود كلها محفوظة؛ يتغير علم paused فقط. */
+internal fun AppData.withLocalBotPaused(botId: String, paused: Boolean): AppData =
+    copy(bots = bots.map {
+        if (it.id == botId) it.copy(
+            paused = paused,
+            pausedAt = if (paused) System.currentTimeMillis() else 0L
+        ) else it
+    })
+
+internal fun AppData.withAllLocalBotsPaused(paused: Boolean): AppData =
+    copy(bots = bots.map {
+        if (it.paused == paused) it else it.copy(
+            paused = paused,
+            pausedAt = if (paused) System.currentTimeMillis() else 0L
+        )
+    })
+
+/** حارس الإيقاف المركزي (v3.34): يُفحص قبل أي نداء يستهلك مفتاح
+ *  البوت المحلي أو سرّه، ويعيد قراءة الحالة المحفوظة حتى لو كانت
+ *  نسخة البوت عند المستدعي أقدم من لحظة الإيقاف. بوت جديد لم يُحفظ
+ *  بعد (اختبار نموذج قبل الحفظ) لا حالة محفوظة له فيمرّ. */
+internal fun requireLocalBotNotPaused(ctx: Context, bot: BotDef) {
+    val fresh = try {
+        Store.load(ctx).botById(bot.id)
+    } catch (e: Exception) { null }
+    if (bot.paused || fresh?.paused == true) {
+        throw IllegalStateException(
+            "⏸️ البوت @${bot.username} موقوف مؤقتاً من عبد — ما اننادى " +
+                "ولا استُهلك مفتاحه. ارجعه بكبسة «▶️ إرجاع» من بطاقته."
+        )
+    }
+}
 internal fun AppData.chatRoomById(id: String): ChatRoomDef? = chatRooms.firstOrNull { it.id == id }
 
 internal fun AppData.mentionedBots(room: ChatRoomDef, text: String): List<BotDef> {
     val lower = text.lowercase()
     return room.memberBotIds.mapNotNull { botById(it) }
-        .filter { it.enabled && lower.contains("@" + it.username.lowercase()) }
+        .filter { it.enabled && !it.paused && lower.contains("@" + it.username.lowercase()) }
 }
 
 internal fun AppData.logEngine(text: String, isError: Boolean = false): AppData =
@@ -251,6 +285,7 @@ internal object ProviderClient {
         val allMedia = media.ifEmpty {
             if (image != null) listOf(MediaPart(image.first, image.second)) else emptyList()
         }
+        requireLocalBotNotPaused(ctx, bot) // v3.34: قبل قراءة المفتاح أصلًا
         val key = cleanApiKey(keyOverride.ifBlank { SecureStore.secret(ctx, "botkey:${bot.id}") })
         apiKeyShapeProblem(key).ifBlank { null }?.let { throw IllegalStateException(it) }
         // v3.13: نموذج فارغ أو قديم يُستبدل بالافتراضي الصحيح لمزوده بدل الخطأ
@@ -626,6 +661,7 @@ internal object ProviderClient {
 
 internal object WebhookClient {
     fun call(ctx: Context, bot: BotDef, room: ChatRoomDef, trigger: ChatMsg, transcript: String): ProviderReply {
+        requireLocalBotNotPaused(ctx, bot) // v3.34: قبل قراءة السر أصلًا
         if (!bot.webhookUrl.startsWith("https://")) {
             throw IllegalStateException("رابط Webhook يجب أن يبدأ بـ https:// لحماية الرسائل.")
         }
@@ -709,7 +745,8 @@ internal object EngineRunner {
     }
 
     private fun isAuto(bot: BotDef): Boolean =
-        bot.enabled && bot.autoReply && bot.kind in listOf("api", "webhook", "local")
+        bot.enabled && !bot.paused && bot.autoReply &&
+            bot.kind in listOf("api", "webhook", "local")
 
     private fun canTrigger(sender: BotDef?, target: BotDef): Boolean {
         if (sender == null) return true
@@ -769,7 +806,7 @@ internal object EngineRunner {
         }
 
         // بوتات Muse المناداة: تنبيه وانتظار يدوي، لا إرسال تلقائي داخل جلستها
-        val museMentioned = data.mentionedBots(room, trigger.text).filter { it.kind == "muse" && it.enabled }
+        val museMentioned = data.mentionedBots(room, trigger.text).filter { it.kind == "muse" && it.enabled && !it.paused }
         museMentioned.forEach { muse ->
             val (d2, _) = data.postChatMessage(
                 room, null,
@@ -906,7 +943,7 @@ internal object EngineRunner {
                     .filter { isAuto(it) && it.id != bot.id && canTrigger(freshBot, it) }
                     .forEach { queue.add(it to posted) }
                 data.mentionedBots(curRoom, reply.text)
-                    .filter { it.kind == "muse" && it.enabled }
+                    .filter { it.kind == "muse" && it.enabled && !it.paused }
                     .forEach { muse ->
                         val (d3, _) = data.postChatMessage(
                             curRoom, null,
@@ -1052,6 +1089,10 @@ internal data class HostedBot(
     val canSend: Boolean = true,
     val canMentions: Boolean = true,
     val disabled: Boolean = false,
+    // v3.34 (محرك v3.48): إيقاف مؤقت — الوارد محفوظ والمؤشر لا يتقدم،
+    // والإرسال 423، والإرجاع يوصل المحفوظ مرة واحدة. غير التعطيل.
+    val paused: Boolean = false,
+    val pausedAt: String = "",
     val expiresAt: String = "",
     val lastUsedAt: String = "",
     val webhookUrl: String = "",
@@ -1417,6 +1458,8 @@ internal object HostedClient {
             canSend = perms.optBoolean("send", true),
             canMentions = perms.optBoolean("mentions", true),
             disabled = b.optBoolean("disabled", false),
+            paused = b.optBoolean("paused", false),
+            pausedAt = hostedTimeAr(b.opt("paused_at")),
             expiresAt = hostedTimeAr(b.opt("expires_at")),
             lastUsedAt = hostedTimeAr(b.opt("last_used_at")),
             webhookUrl = b.optString("webhook_url").takeIf { it != "null" } ?: "",
@@ -1527,6 +1570,31 @@ internal object HostedClient {
         })
     }
 
+    /** v3.34: إيقاف/إرجاع بوت مستضاف لحاله (محرك v3.48). يعيد
+     *  (البوت بحالته الجديدة، رسالة المحرك العربية). التوكن والغرف
+     *  والعضوية والاستماع محفوظة؛ الإرجاع كبسة واحدة بلا إعادة إدخال. */
+    fun setBotPaused(
+        base: String, adminToken: String, botId: String, paused: Boolean
+    ): Pair<HostedBot, String> {
+        val j = request(base, "/api/bots/${enc(botId)}/pause", adminToken,
+            JSONObject().apply { put("paused", paused) })
+        val botJson = j.optJSONObject("bot")
+            ?: throw IllegalStateException("رد إيقاف البوت غير مفهوم من المحرك.")
+        return parseBot(botJson) to j.optString("message_ar")
+    }
+
+    /** v3.34: إيقاف/إرجاع كل البوتات المستضافة دفعة واحدة.
+     *  يعيد (عدد المتغيرة فعلًا، القائمة بحالتها الجديدة). */
+    fun setAllBotsPaused(
+        base: String, adminToken: String, paused: Boolean
+    ): Pair<Int, List<HostedBot>> {
+        val j = request(base, "/api/bots/pause-all", adminToken,
+            JSONObject().apply { put("paused", paused) })
+        val arr = j.optJSONArray("bots") ?: JSONArray()
+        return j.optInt("changed", 0) to
+            (0 until arr.length()).map { parseBot(arr.getJSONObject(it)) }
+    }
+
     fun deleteBot(base: String, adminToken: String, botId: String) {
         request(base, "/api/bots/${enc(botId)}", adminToken, method = "DELETE")
     }
@@ -1564,13 +1632,25 @@ internal object HostedClient {
     // ---------- جسر تيليجرام ↔ الغرف المستضافة ----------
 
     private fun parseTgState(j: JSONObject): TgBridgeState {
+        val bots = j.optJSONArray("bots") ?: JSONArray()
         val links = j.optJSONArray("links") ?: JSONArray()
         val seen = j.optJSONArray("seen_chats") ?: JSONArray()
         return TgBridgeState(
+            bots = (0 until bots.length()).map {
+                val b = bots.getJSONObject(it)
+                TgBot(
+                    id = b.optString("id"),
+                    username = b.optString("username"),
+                    name = b.optString("name"),
+                    paused = b.optBoolean("paused", false),
+                    pausedAt = hostedTimeAr(b.opt("paused_at"))
+                )
+            },
             links = (0 until links.length()).map {
                 val l = links.getJSONObject(it)
                 TgLink(
                     id = l.optString("id"),
+                    botRef = l.optString("tg_bot_ref"),
                     botUsername = l.optString("bot_username"),
                     telegramChatId = l.optString("telegram_chat_id"),
                     telegramTitle = l.optString("telegram_title"),
@@ -1667,11 +1747,34 @@ internal object HostedClient {
         parseTgState(
             request(base, "/api/telegram/links/${enc(linkId)}", adminToken, method = "DELETE")
         )
+
+    /** v3.34: إيقاف/إرجاع بوت جسر تيليجرام لحاله (محرك v3.48):
+     *  الوارد يُحفظ held ويُرحَّل عند الإرجاع، والصادر لا يُرسل باسمه.
+     *  يعيد (حالة تيليجرام كاملة، عدد المرحّل من المحفوظ، رسالة عربية). */
+    fun telegramSetBotPaused(
+        base: String, adminToken: String, botId: String, paused: Boolean
+    ): Triple<TgBridgeState, Int, String> {
+        val j = request(base, "/api/telegram/bots/${enc(botId)}/pause",
+            adminToken, JSONObject().apply { put("paused", paused) })
+        return Triple(parseTgState(j), j.optInt("drained_held", 0),
+            j.optString("message_ar"))
+    }
+
+    /** v3.34: إيقاف/إرجاع كل بوتات جسر تيليجرام دفعة واحدة. */
+    fun telegramSetAllBotsPaused(
+        base: String, adminToken: String, paused: Boolean
+    ): Triple<TgBridgeState, Int, Int> {
+        val j = request(base, "/api/telegram/bots/pause-all",
+            adminToken, JSONObject().apply { put("paused", paused) })
+        return Triple(parseTgState(j), j.optInt("changed", 0),
+            j.optInt("drained_held", 0))
+    }
 }
 
 /** رابط جسر تيليجرام كما يعيده الخادم — بلا توكن بوت تيليجرام أبدًا. */
 internal data class TgLink(
     val id: String,
+    val botRef: String = "",
     val botUsername: String,
     val telegramChatId: String,
     val telegramTitle: String,
@@ -1693,6 +1796,16 @@ internal data class TgSeenChat(
 )
 
 internal data class TgBridgeState(
+    val bots: List<TgBot> = emptyList(),
     val links: List<TgLink> = emptyList(),
     val seenChats: List<TgSeenChat> = emptyList()
+)
+
+/** بوت جسر تيليجرام كما يعيده المحرك (v3.34) — بلا توكن أبدًا. */
+internal data class TgBot(
+    val id: String,
+    val username: String,
+    val name: String = "",
+    val paused: Boolean = false,
+    val pausedAt: String = ""
 )
