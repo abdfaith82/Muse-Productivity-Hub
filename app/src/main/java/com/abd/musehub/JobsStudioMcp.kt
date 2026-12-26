@@ -252,7 +252,7 @@ internal fun JobsBoardScreen(
                     notifyUser(
                         ctx,
                         if (failed) "⚠️ فشل عمل: ${rec.title}" else "✅ اكتمل عمل: ${rec.title}",
-                        result
+                        result, dest = NotifDest.screen("JOBS")
                     )
                 }
             }
@@ -364,9 +364,10 @@ internal fun recordDownloadJob(
         }
         Store.save(ctx, data.copy(jobRecords = records.takeLast(500)))
         if (status == "download_ready") {
-            notifyUser(ctx, "⬇ التنزيل جاهز: $name", detail.ifBlank { "في مجلد التنزيلات" })
+            notifyUser(ctx, "⬇ التنزيل جاهز: $name", detail.ifBlank { "في مجلد التنزيلات" },
+                dest = NotifDest.screen("JOBS"))
         } else if (status == "failed") {
-            notifyUser(ctx, "⚠️ فشل تنزيل: $name", detail)
+            notifyUser(ctx, "⚠️ فشل تنزيل: $name", detail, dest = NotifDest.screen("JOBS"))
         }
     } catch (e: Exception) { }
 }
@@ -513,7 +514,8 @@ internal fun StudioScreen(
                         updatedAt = System.currentTimeMillis()
                     ) else it
                 }))
-                notifyUser(ctx, "⚠️ فشل توليد مسودة الاستوديو", topic.take(120))
+                notifyUser(ctx, "⚠️ فشل توليد مسودة الاستوديو", topic.take(120),
+                        dest = NotifDest.screen("STUDIO"))
             } else {
                 val draft = ContentDraft(
                     id = draftId, title = topic.trim().take(80), topic = topic.trim(),
@@ -532,7 +534,8 @@ internal fun StudioScreen(
                         }
                     )
                 )
-                notifyUser(ctx, "🎬 مسودة استوديو جاهزة للمراجعة", draft.title)
+                notifyUser(ctx, "🎬 مسودة استوديو جاهزة للمراجعة", draft.title,
+                        dest = NotifDest.screen("STUDIO"))
             }
             withContext(Dispatchers.Main) { generating = false }
         }
@@ -633,7 +636,8 @@ internal fun StudioScreen(
                                     } catch (e: Exception) {
                                         "تعذر: ${e.message ?: "خطأ"}"
                                     }
-                                    notifyUser(ctx, "🎬 مسودة معتمدة إلى الغرفة", result)
+                                    notifyUser(ctx, "🎬 مسودة معتمدة إلى الغرفة", result,
+                                            dest = NotifDest.fromRoomKey(draft.roomKey, draft.roomName, "STUDIO"))
                                 }
                                 showNotice("تُرسل المسودة المعتمدة إلى غرفتها فقط، لا نشر خارجي.")
                             },

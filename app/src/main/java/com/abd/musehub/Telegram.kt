@@ -289,6 +289,13 @@ internal fun processTelegramUpdates(ctx: Context, updates: List<TgUpdate>): Int 
                 if (knownChat == 0L && u.chatId != 0L) SecureStore.saveChatId(ctx, u.chatId)
                 val cmd = if (u.text.trim().startsWith("/start")) "/help" else u.text
                 val (newData, reply) = data.botCommand(cmd)
+                // v3.35: إشعار جسر تيليجرام يحمل محادثته، فالكبسة تفتح شاشة الجسر
+                if (data.settings.localAlerts) {
+                    notifyMessage(
+                        ctx, NotifDest.telegram(u.chatId.toString(), "جسر تيليجرام"),
+                        "✈️ جسر تيليجرام", reply.take(160)
+                    )
+                }
                 Store.save(ctx, newData.botSay("تيليجرام: ${u.text}", reply))
                 if (u.chatId != 0L) TelegramApi.sendMessage(token, u.chatId, reply)
                 processed++
@@ -299,7 +306,12 @@ internal fun processTelegramUpdates(ctx: Context, updates: List<TgUpdate>): Int 
     return processed
 }
 
-internal fun notifyLocal(ctx: Context, id: Int, title: String, text: String) {
+/** تنبيه محلي بوجهة (v3.35): الكبسة تفتح المحادثة/الشاشة ذات الصلة،
+ *  لا واجهة التطبيق. بلا وجهة صريحة يفتح صندوق الوارد. */
+internal fun notifyLocal(
+    ctx: Context, id: Int, title: String, text: String,
+    dest: NotifDest = NotifDest.inbox()
+) {
     try {
         val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channelId = "musehub-alerts"
@@ -308,13 +320,7 @@ internal fun notifyLocal(ctx: Context, id: Int, title: String, text: String) {
                 NotificationChannel(channelId, "تنبيهات المنظومة", NotificationManager.IMPORTANCE_DEFAULT)
             )
         }
-        val intent = Intent(ctx, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-        }
-        val pi = PendingIntent.getActivity(
-            ctx, id, intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        val pi = notifPendingIntent(ctx, dest)
         val n = Notification.Builder(ctx, channelId)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle(title)
@@ -353,11 +359,7 @@ class TelegramService : Service() {
             this, 7, stopIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val openIntent = Intent(this, MainActivity::class.java)
-        val openPi = PendingIntent.getActivity(
-            this, 8, openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        val openPi = notifPendingIntent(this, NotifDest.telegram())
         val notification = Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setContentTitle("جسر تيليجرام يعمل")

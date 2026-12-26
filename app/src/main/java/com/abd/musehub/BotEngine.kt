@@ -815,7 +815,9 @@ internal object EngineRunner {
             )
             data = d2
             if (data.settings.localAlerts) {
-                notifyLocal(ctx, 2001, "رسالة تنتظر ${muse.name}", "غرفة «${room.name}»: افتح جلسة Muse والْتقط الرد.")
+                notifyLocal(ctx, 2001, "رسالة تنتظر ${muse.name}",
+                    "غرفة «${room.name}»: افتح جلسة Muse والْتقط الرد.",
+                    dest = NotifDest.local(room.id, trigger.id, room.name))
             }
         }
         if (museMentioned.isNotEmpty()) data = save(ctx, data)
@@ -935,6 +937,15 @@ internal object EngineRunner {
                 success = true, createdAt = System.currentTimeMillis()
             ))
             data = save(ctx, d2q.withBotReaction(trig.id, freshBot, "✅"))
+            // v3.35: إشعار رد الغرفة المحلية يحمل الغرفة والرسالة؛
+            // لا إشعار إن كانت مفتوحة أمام عبد أو مكتومة/مؤرشفة
+            if (data.settings.localAlerts) {
+                notifyMessage(
+                    ctx, NotifDest.local(curRoom.id, posted.id, curRoom.name),
+                    "💬 ${curRoom.name} — ${freshBot.name}", reply.text.trim().take(160),
+                    muted = curRoom.muted, archived = curRoom.archived
+                )
+            }
             turns++
             usedTokens += reply.tokens
             // سلسلة المنشن: رد البوت قد ينادي بوتًا آخر

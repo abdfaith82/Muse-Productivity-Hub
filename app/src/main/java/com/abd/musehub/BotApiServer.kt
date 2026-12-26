@@ -56,10 +56,7 @@ class BotApiService : Service() {
             Intent(this, BotApiService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val openPi = PendingIntent.getActivity(
-            this, 12, Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        val openPi = notifPendingIntent(this, NotifDest.screen("BOTS"))
         val data = Store.load(this)
         val port = data.settings.localApiPort
         val lan = data.settings.localApiLan
@@ -278,6 +275,14 @@ class BotApiService : Service() {
                 }
                 val (d2, msg) = data.postChatMessage(room, bot, text.take(8000), buttons = buttons)
                 Store.save(this, d2)
+                // v3.35: رسالة بوت خارجي في غرفة محلية — الإشعار يفتحها بعينها
+                if (d2.settings.localAlerts) {
+                    notifyMessage(
+                        this, NotifDest.local(room.id, msg.id, room.name),
+                        "💬 ${room.name} — ${bot.name}", text.trim().take(160),
+                        muted = room.muted, archived = room.archived
+                    )
+                }
                 respond(client, 200, okJson(JSONObject().apply {
                     put("message_id", msg.id)
                     put("chat", JSONObject().apply { put("id", room.chatId); put("title", room.name) })
@@ -308,6 +313,13 @@ class BotApiService : Service() {
                 val text = (if (caption.isNotBlank()) caption + "\n" else "") + link
                 val (d2, msg) = data.postChatMessage(room, bot, text.take(8000))
                 Store.save(this, d2)
+                if (d2.settings.localAlerts) {
+                    notifyMessage(
+                        this, NotifDest.local(room.id, msg.id, room.name),
+                        "💬 ${room.name} — ${bot.name}", text.trim().take(160),
+                        muted = room.muted, archived = room.archived
+                    )
+                }
                 respond(client, 200, okJson(JSONObject().apply {
                     put("message_id", msg.id)
                     put("chat", JSONObject().apply { put("id", room.chatId); put("title", room.name) })
@@ -320,7 +332,7 @@ class BotApiService : Service() {
                 val id = body.optString("callback_query_id")
                 val text = body.optString("text")
                 if (text.isNotBlank() && data.settings.localAlerts) {
-                    notifyLocal(this, 2002, bot.name, text)
+                    notifyLocal(this, 2002, bot.name, text, dest = NotifDest.bot(bot.id, bot.name))
                 }
                 respond(client, 200, okJson(true))
             }

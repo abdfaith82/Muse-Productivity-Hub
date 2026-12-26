@@ -11,8 +11,8 @@ android {
         applicationId = "com.abd.musehub"
         minSdk = 26
         targetSdk = 34
-        versionCode = 37
-        versionName = "3.34"
+        versionCode = 38
+        versionName = "3.35"
     }
 
     signingConfigs {
@@ -64,4 +64,5 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.4.1") // v3.23: مشغل فيديو حديث
     implementation("androidx.media3:media3-ui:1.4.1")
     implementation("androidx.media3:media3-datasource-okhttp:1.4.1")
+    testImplementation("junit:junit:4.13.2") // v3.35: اختبارات وجهات الإشعارات
 }

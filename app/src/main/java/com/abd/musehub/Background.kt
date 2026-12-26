@@ -51,25 +51,15 @@ internal fun ensureChannels(ctx: Context) {
     )
 }
 
-/** إشعار للمستخدم يحترم عدم الإزعاج (إلا إن كان عاجلًا). */
-internal fun notifyUser(ctx: Context, title: String, text: String, urgent: Boolean = false) {
-    val settings = try { Store.load(ctx).settings } catch (e: Exception) { Settings() }
-    if (!urgent && inDnd(settings)) return
-    ensureChannels(ctx)
-    val openPi = PendingIntent.getActivity(
-        ctx, 71, Intent(ctx, MainActivity::class.java),
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-    )
-    val n = Notification.Builder(ctx, MSG_CHANNEL)
-        .setSmallIcon(android.R.drawable.stat_notify_chat)
-        .setContentTitle(title)
-        .setContentText(text.take(180))
-        .setStyle(Notification.BigTextStyle().bigText(text.take(500)))
-        .setContentIntent(openPi)
-        .setAutoCancel(true)
-        .build()
-    val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    nm.notify((System.currentTimeMillis() % 100000).toInt() + 1000, n)
+/** إشعار حالة يحترم عدم الإزعاج، وكبسته تفتح وجهته ذات الصلة
+ *  (v3.35: قبلها كان يفتح واجهة التطبيق دائمًا بلا أي وجهة).
+ *  إشعارات رسائل المحادثات تمرّ بـ notifyMessage في NotifNav.kt. */
+internal fun notifyUser(
+    ctx: Context, title: String, text: String,
+    urgent: Boolean = false, dest: NotifDest = NotifDest.inbox()
+) {
+    if (dest.isConversation) notifyMessage(ctx, dest, title, text, urgent = urgent)
+    else notifyStatus(ctx, dest, title, text, urgent)
 }
 
 /** ملخص يومي من بيانات الهاتف المحلية فقط. */
@@ -168,7 +158,8 @@ internal object BridgeEngine {
         val day = todayStr()
         if (quotaNotifiedDay != day) {
             quotaNotifiedDay = day
-            notifyUser(ctx, "محرك عبد: حصة اليوم مستنفدة", QUOTA_MSG_AR)
+            notifyUser(ctx, "محرك عبد: حصة اليوم مستنفدة", QUOTA_MSG_AR,
+                dest = NotifDest.screen("HOSTED"))
         }
     }
 
@@ -206,7 +197,12 @@ internal object BridgeEngine {
             val pref = named.hostedPref(room.id)
             if (seeded && prev.isNotBlank() && prev != last.id && last.fromBotId.isNotBlank() &&
                 !pref.muted && !pref.archived) {
-                notifyUser(ctx, "☁️ ${room.name} — ${last.fromName}", last.text.trim().take(160))
+                // v3.35: الإشعار يحمل الغرفة والرسالة، فالكبسة تفتحها بعينها
+                notifyMessage(
+                    ctx, NotifDest.hosted(room.id, last.id, room.name),
+                    "☁️ ${room.name} — ${last.fromName}", last.text.trim().take(160),
+                    muted = pref.muted, archived = pref.archived
+                )
             }
             editor.putString(key, last.id)
         }
@@ -228,7 +224,7 @@ internal object BridgeEngine {
         val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
         if (data.settings.dailySummaryEnabled && hour >= 8 &&
             prefs.getString("summaryDay", "") != today) {
-            notifyUser(ctx, "🌅 ملخص يومك في المنظومة", dailySummaryText(data))
+            notifyUser(ctx, "🌅 ملخص يومك في المنظومة", dailySummaryText(data), dest = NotifDest.inbox())
             prefs.edit().putString("summaryDay", today).apply()
         }
     }
@@ -301,7 +297,8 @@ internal object BridgeEngine {
                             .takeWhile { !it.startsWith("عبد:") }.size
                         if (trailingBots >= cur.settings.engineMaxTurns) {
                             notifyUser(ctx, "توقف جسر «${localBot.name}»",
-                                "بلغ حد الأدوار (${cur.settings.engineMaxTurns}). اذكر بوتًا من جديد لبدء سلسلة جديدة.")
+                                "بلغ حد الأدوار (${cur.settings.engineMaxTurns}). اذكر بوتًا من جديد لبدء سلسلة جديدة.",
+                                dest = NotifDest.hosted(u.roomId, u.messageId, cur.hostedPref(u.roomId).roomName))
                             continue
                         }
                         // v3.19: تفاعل البوت على رسالة عبد عند بدء العمل
@@ -421,10 +418,11 @@ internal object BridgeEngine {
                             if (localBot.id !in brokenLinks) {
                                 brokenLinks = brokenLinks + localBot.id
                                 notifyUser(ctx, "ربط «${localBot.name}» يحتاج إصلاحًا",
-                                    "لم يعد موجودًا على المحرك. افتح التطبيق ← جسر النماذج ← إصلاح الربط.")
+                                    "لم يعد موجودًا على المحرك. افتح التطبيق ← جسر النماذج ← إصلاح الربط.",
+                                    dest = NotifDest.screen("TGBRIDGE"))
                             }
                         } else {
-                            notifyUser(ctx, "جسر «${localBot.name}»", hostedErrorAr(e))
+                            notifyUser(ctx, "جسر «${localBot.name}»", hostedErrorAr(e), dest = NotifDest.screen("TGBRIDGE"))
                         }
                     }
                 }
@@ -477,9 +475,10 @@ class HubBackgroundService : Service() {
                 Intent(ctx, HubBackgroundService::class.java).setAction(ACTION_STOP),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            val openPi = PendingIntent.getActivity(
-                ctx, 73, Intent(ctx, MainActivity::class.java),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            // v3.35: كبسة إشعار الخلفية تفتح لوحة الإيقاف إن كان موقوفًا،
+            // وإلا صندوق الوارد — لا اللوحة الرئيسية
+            val openPi = notifPendingIntent(
+                ctx, if (paused) NotifDest.screen("HOSTED") else NotifDest.inbox()
             )
             return Notification.Builder(ctx, BG_CHANNEL)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)

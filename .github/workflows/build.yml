@@ -34,14 +34,17 @@ jobs:
         with:
           gradle-version: "8.7"
 
+      - name: Unit tests (notification destinations)
+        run: gradle testDebugUnitTest --no-daemon
+
       - name: Build Debug APK
         run: gradle assembleDebug --no-daemon
 
       - name: Name the APK after the app
-        run: cp app/build/outputs/apk/debug/app-debug.apk Muse-Productivity-Hub-v3.32.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk Muse-Productivity-Hub-v3.35.apk
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: Muse-Productivity-Hub-v3.32
-          path: Muse-Productivity-Hub-v3.32.apk
+          name: Muse-Productivity-Hub-v3.35
+          path: Muse-Productivity-Hub-v3.35.apk
           if-no-files-found: error

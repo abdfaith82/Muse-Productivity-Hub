@@ -98,11 +98,16 @@ internal fun multiProfileSupported(): Boolean = try {
 
 class MainActivity : ComponentActivity() {
     private var pendingShare by mutableStateOf("")
+    // v3.35: وجهة كبسة الإشعار — باردًا من onCreate ودافئًا من onNewIntent
+    private var pendingNotif by mutableStateOf<NotifDest?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         pendingShare = extractShare(intent)
-        setContent { HubApp(pendingShare) { pendingShare = "" } }
+        pendingNotif = notifDestFromIntent(intent)
+        setContent {
+            HubApp(pendingShare, { pendingShare = "" }, pendingNotif) { pendingNotif = null }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -110,6 +115,17 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         val shared = extractShare(intent)
         if (shared.isNotBlank()) pendingShare = shared
+        notifDestFromIntent(intent)?.let { pendingNotif = it }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        OpenConversation.foreground = true
+    }
+
+    override fun onPause() {
+        OpenConversation.foreground = false
+        super.onPause()
     }
 
     private fun extractShare(intent: Intent?): String {
@@ -157,7 +173,10 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
+private fun HubApp(
+    pendingShare: String, consumeShare: () -> Unit,
+    pendingNotif: NotifDest? = null, consumeNotif: () -> Unit = {}
+) {
     val ctx = LocalContext.current
     // v3.32: حالة إيقاف المنظومة المحفوظة محليًا تبقى بعد إعادة الفتح
     remember { EnginePauseStore.init(ctx); 0 }
@@ -180,6 +199,8 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
     // v3.29: داخل محادثة غرفة تختفي أشرطة التطبيق (كتيليجرام)
     var inConversation by remember { mutableStateOf(false) }
     var pendingHostedRoomId by remember { mutableStateOf<String?>(null) }
+    // v3.35: رسالة الإشعار للتمرير إليها داخل المحادثة
+    var pendingMsgId by remember { mutableStateOf("") }
     var pendingRoomSearch by remember { mutableStateOf("") }
     // v3.17: إعادة تشغيل خدمة الخلفية إن كانت مفعلة
     androidx.compose.runtime.LaunchedEffect(Unit) {
@@ -263,6 +284,24 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
     androidx.compose.runtime.LaunchedEffect(pendingShare) {
         if (pendingShare.isNotBlank()) navigate(if (pendingShare.contains("📎")) Screen.CHATROOMS else Screen.RELAY)
     }
+    // v3.35: كبسة الإشعار تفتح محادثتها/شاشتها بعينها — باردًا أو دافئًا
+    // أو مفتوحًا على شاشة أخرى. الرجوع بعدها: قائمة الغرف ثم اللوحة ثم
+    // خروج مزدوج، مهما كانت الشاشة التي كنا عليها.
+    androidx.compose.runtime.LaunchedEffect(pendingNotif) {
+        val dest = pendingNotif ?: return@LaunchedEffect
+        val plan = notifNavPlan(dest, data.chatRooms.map { it.id }.toSet())
+        if (plan.clearAllMessageNotifs) clearAllMessageNotifs(ctx)
+        if (dest.isConversation) clearConversationNotif(ctx, dest.kind, dest.id)
+        pendingChatRoomId = plan.localRoomId
+        pendingHostedRoomId = plan.hostedRoomId
+        pendingMsgId = plan.msgId
+        backStack = plan.backStack.mapNotNull {
+            try { Screen.valueOf(it) } catch (e: Exception) { null }
+        }
+        screen = try { Screen.valueOf(plan.screen) } catch (e: Exception) { Screen.INBOX }
+        plan.notice?.let { notice = it }
+        consumeNotif()
+    }
     androidx.compose.runtime.LaunchedEffect(Unit) {
         if (data.settings.localAlerts) {
             val stuck = data.stuckMessages()
@@ -270,7 +309,8 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
             if (stuck.isNotEmpty() || overdue.isNotEmpty()) {
                 notifyLocal(
                     ctx, 1003, "منظومة الإنتاجية تحتاج انتباهك",
-                    "رسائل متعثرة: ${stuck.size} • مهام متأخرة: ${overdue.size}. افتح شاشة التراسل للخطوة التالية."
+                    "رسائل متعثرة: ${stuck.size} • مهام متأخرة: ${overdue.size}. اضغط لفتح صندوق الوارد.",
+                    dest = NotifDest.inbox()
                 )
             }
         }
@@ -485,6 +525,8 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
                                     consumeInitialHostedRoom = { pendingHostedRoomId = null },
                                     initialSearch = pendingRoomSearch,
                                     consumeInitialSearch = { pendingRoomSearch = "" },
+                                    initialMsgId = pendingMsgId,
+                                    consumeInitialMsg = { pendingMsgId = "" },
                                     onConversationOpenChange = { inConversation = it }
                                 )
                                 Screen.TEAM -> TeamEmployeesScreen(

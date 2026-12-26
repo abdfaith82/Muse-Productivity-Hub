@@ -278,7 +278,8 @@ internal object Scheduler {
                 dueReminders.forEach {
                     notifyUser(ctx, "⏰ تذكير: ${it.title}",
                         listOf(it.sourceKind, it.sourceRoomName, it.due)
-                            .filter { s -> s.isNotBlank() }.joinToString(" • "))
+                            .filter { s -> s.isNotBlank() }.joinToString(" • "),
+                        dest = NotifDest.screen("TASKS"))
                 }
                 val ids = dueReminders.map { it.id }.toSet()
                 data = data.copy(tasks = data.tasks.map {
@@ -317,7 +318,8 @@ internal object Scheduler {
                     )
                     changed = true
                     notifyUser(ctx, "⏳ موافقة مطلوبة: ${job.title}",
-                        "المجدول جاهز للإرسال إلى ${job.roomName}. افتح «الجدولة والموافقات» للاعتماد أو الرفض.")
+                        "المجدول جاهز للإرسال إلى ${job.roomName}. افتح «الجدولة والموافقات» للاعتماد أو الرفض.",
+                        dest = NotifDest.screen("SCHEDULE"))
                 } else {
                     val result = try {
                         if (text.isBlank()) "نص فارغ — لم يُرسل شيء"
@@ -334,7 +336,8 @@ internal object Scheduler {
                         })
                     }
                     changed = true
-                    notifyUser(ctx, "🕐 مجدول: ${job.title}", result)
+                    notifyUser(ctx, "🕐 مجدول: ${job.title}", result,
+                        dest = NotifDest.fromRoomKey(job.roomKey, job.roomName, "SCHEDULE"))
                 }
             }
             if (changed) Store.save(ctx, data)

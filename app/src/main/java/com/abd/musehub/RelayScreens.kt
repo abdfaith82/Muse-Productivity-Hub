@@ -386,7 +386,8 @@ internal fun RelayScreen(
                 if (pendingShare.isNotBlank()) consumeShare()
                 showNotice(note)
                 if (newData.settings.localAlerts) {
-                    notifyLocal(ctx, 1001, "نتيجة جديدة في المنظومة", note.lines().firstOrNull() ?: "")
+                    notifyLocal(ctx, 1001, "نتيجة جديدة في المنظومة", note.lines().firstOrNull() ?: "",
+                        dest = NotifDest.screen("RELAY"))
                 }
                 // تنبيه تيليجرام إن كان الجسر مهيأً
                 val token = SecureStore.token(ctx)
@@ -722,7 +723,7 @@ internal fun TelegramScreen(data: AppData, update: (AppData) -> Unit, showNotice
                         overdue.forEach { appendLine("  - ${it.title} (موعدها ${it.due})") }
                     }.trim()
                     if (data.settings.localAlerts && (stuck.isNotEmpty() || overdue.isNotEmpty())) {
-                        notifyLocal(ctx, 1002, "تعثر في المنظومة", msg)
+                        notifyLocal(ctx, 1002, "تعثر في المنظومة", msg, dest = NotifDest.inbox())
                     }
                     showNotice(msg)
                 },

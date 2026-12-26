@@ -564,6 +564,8 @@ internal fun ChatRoomsScreen(
     consumeInitialHostedRoom: () -> Unit = {},
     initialSearch: String = "",
     consumeInitialSearch: () -> Unit = {},
+    initialMsgId: String = "",
+    consumeInitialMsg: () -> Unit = {},
     onConversationOpenChange: (Boolean) -> Unit = {}
 ) {
     var selectedRoomId by remember { mutableStateOf<String?>(initialRoomId) }
@@ -595,8 +597,22 @@ internal fun ChatRoomsScreen(
     }
     val room = data.chatRoomById(selectedRoomId ?: "")
     // v3.29: إخبار الأب أن محادثة مفتوحة ليخفي شريطي التطبيق (كتيليجرام)
+    // v3.35: وتسجيل المحادثة المفتوحة حتى لا يصلها إشعار وهي أمام عبد،
+    // وفتحها يلغي إشعارها ويحدّث المجمّع
+    val roomsCtx = LocalContext.current
     LaunchedEffect(room?.id, hostedRoomId) {
         onConversationOpenChange(room != null || hostedRoomId != null)
+        when {
+            room != null -> {
+                OpenConversation.set(NotifKind.LOCAL, room.id)
+                clearConversationNotif(roomsCtx, NotifKind.LOCAL, room.id)
+            }
+            hostedRoomId != null -> {
+                OpenConversation.set(NotifKind.HOSTED, hostedRoomId)
+                clearConversationNotif(roomsCtx, NotifKind.HOSTED, hostedRoomId!!)
+            }
+            else -> OpenConversation.set(null, null)
+        }
     }
     androidx.compose.runtime.DisposableEffect(Unit) {
         onDispose { onConversationOpenChange(false) }
@@ -615,7 +631,14 @@ internal fun ChatRoomsScreen(
                 selectedRoomId = hostedRoomId,
                 onSelectedRoomIdChange = { hostedRoomId = it },
                 conversationOnly = true,
-                initialSearch = pendingSearch
+                initialSearch = pendingSearch,
+                initialMsgId = initialMsgId,
+                consumeInitialMsg = consumeInitialMsg,
+                onRoomMissing = { name ->
+                    // v3.35: غرفة الإشعار محذوفة — قائمة + تنبيه صادق
+                    hostedRoomId = null
+                    showNotice(missingRoomNotice(name))
+                }
             )
         }
         return
@@ -626,6 +649,8 @@ internal fun ChatRoomsScreen(
             openAccount = openAccount, showNotice = showNotice,
             go = go,
             initialSearch = pendingSearch,
+            initialMsgId = initialMsgId,
+            consumeInitialMsg = consumeInitialMsg,
             onBack = { selectedRoomId = null; pendingSearch = "" }
         )
         return
@@ -902,6 +927,8 @@ private fun ChatRoomDetail(
     showNotice: (String) -> Unit,
     go: (Screen) -> Unit = {},
     initialSearch: String = "",
+    initialMsgId: String = "",
+    consumeInitialMsg: () -> Unit = {},
     onBack: () -> Unit
 ) {
     val ctx = LocalContext.current
@@ -950,8 +977,31 @@ private fun ChatRoomDetail(
         .mapNotNull { data.botById(it.substringBefore('|'))?.username }
     val pinned = data.chatMsgs.firstOrNull { it.id == room.pinnedMessageId }
 
+    // v3.35: فتح من إشعار يمرّر لرسالته، وإلا لأول غير مقروء، وإلا لآخر رسالة.
+    // lastReadAt يُلتقط قبل تعليم الغرفة مقروءة أدناه.
+    val openLastReadAt = remember(room.id) { room.lastReadAt }
+    var initialScrollDone by remember(room.id) { mutableStateOf(false) }
     LaunchedEffect(msgs.size) {
-        if (msgs.isNotEmpty()) listState.animateScrollToItem(msgs.lastIndex)
+        if (msgs.isEmpty()) return@LaunchedEffect
+        if (!initialScrollDone) {
+            initialScrollDone = true
+            val msgPos = msgs.indexOfFirst { it.id == initialMsgId }
+            val effVisible = if (msgPos >= 0) maxOf(visibleCount, msgs.size - msgPos)
+                else visibleCount
+            if (effVisible > visibleCount) visibleCount = effVisible
+            val shown = msgs.takeLast(effVisible)
+            val firstUnread = shown.indexOfFirst {
+                it.fromBotId.isNotBlank() && it.createdAt > openLastReadAt
+            }
+            val target = scrollTargetIndex(
+                shown.map { it.id }, initialMsgId, firstUnread,
+                headerOffset = if (msgs.size > effVisible) 1 else 0
+            )
+            if (target >= 0) listState.scrollToItem(target)
+            if (initialMsgId.isNotBlank()) consumeInitialMsg()
+        } else {
+            listState.animateScrollToItem(msgs.lastIndex)
+        }
     }
     // v3.16: فتح الغرفة يصفّر غير المقروء، والمسودة تُحفظ أثناء الكتابة
     LaunchedEffect(room.id) {
@@ -1992,7 +2042,10 @@ internal fun HostedRoomsPanel(
     selectedRoomId: String? = null,
     onSelectedRoomIdChange: (String?) -> Unit = {},
     conversationOnly: Boolean = false,
-    initialSearch: String = ""
+    initialSearch: String = "",
+    initialMsgId: String = "",
+    consumeInitialMsg: () -> Unit = {},
+    onRoomMissing: (String) -> Unit = {}
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -2065,6 +2118,33 @@ internal fun HostedRoomsPanel(
     BackHandler(enabled = selectedRoom != null) {
         // v3.20: لا نمسح الرسائل عند الرجوع؛ الكاش المحلي يبقيها للعودة
         selectRoom(null)
+    }
+
+    // v3.35: الغرفة المستضافة المفتوحة لا يصلها إشعار وهي أمام عبد،
+    // وفتحها يلغي إشعارها. (قائمة الغرف المدمجة selectedRoomId فيها فارغ.)
+    LaunchedEffect(selectedRoomId) {
+        val rid = selectedRoomId
+        if (!rid.isNullOrBlank()) {
+            OpenConversation.set(NotifKind.HOSTED, rid)
+            clearConversationNotif(ctx, NotifKind.HOSTED, rid)
+        }
+    }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose {
+            if (OpenConversation.kind == NotifKind.HOSTED.name &&
+                OpenConversation.id == selectedRoomId
+            ) OpenConversation.set(null, null)
+        }
+    }
+    // v3.35: غرفة إشعار ثبت غيابها بعد جلب ناجح للقائمة = محذوفة؛
+    // لا نحكم عند فشل الجلب أو الإيقاف حتى لا نطرد عبد من غرفة حية.
+    LaunchedEffect(loadedOnce, rooms, selectedRoomId, loadError) {
+        val rid = selectedRoomId
+        if (conversationOnly && loadedOnce && loadError == null &&
+            !rid.isNullOrBlank() && rooms.none { it.id == rid }
+        ) {
+            onRoomMissing(dataState.value.hostedPref(rid).roomName)
+        }
     }
 
     fun refreshRooms() {
@@ -2312,8 +2392,31 @@ internal fun HostedRoomsPanel(
             onDispose { activity.lifecycle.removeObserver(observer) }
         }
     }
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) hostedListState.animateScrollToItem(messages.lastIndex)
+    // v3.35: فتح من إشعار يمرّر لرسالته متى وصلت (كاشًا أو جلبًا)،
+    // وإلا لأول غير مقروء، وإلا لآخر رسالة؛ وبعدها الرسائل الجديدة لآخرها.
+    val openHostedLastReadAt = remember(selectedRoomId) {
+        selectedRoomId?.let { dataState.value.hostedPref(it).lastReadAt } ?: 0L
+    }
+    var hostedInitialScrollDone by remember(selectedRoomId) { mutableStateOf(false) }
+    LaunchedEffect(messages.size, messagesLoaded) {
+        if (messages.isEmpty()) return@LaunchedEffect
+        if (!hostedInitialScrollDone) {
+            val found = initialMsgId.isBlank() || messages.any { it.id == initialMsgId }
+            if (!found && !messagesLoaded) return@LaunchedEffect // ننتظر الجلب
+            hostedInitialScrollDone = true
+            val firstUnread = messages.indexOfFirst {
+                it.fromBotId.isNotBlank() && !it.deleted && it.created > openHostedLastReadAt
+            }
+            val headerOffset = (if (messagesHasMore && hostedSearch.isBlank()) 1 else 0) +
+                (if (messagesError != null) 1 else 0)
+            val target = scrollTargetIndex(
+                messages.map { it.id }, initialMsgId, firstUnread, headerOffset
+            )
+            if (target >= 0) hostedListState.scrollToItem(target)
+            if (initialMsgId.isNotBlank()) consumeInitialMsg()
+        } else {
+            hostedListState.animateScrollToItem(messages.lastIndex)
+        }
     }
     // v3.16: مسودة كل غرفة مستضافة محفوظة محليًا
     LaunchedEffect(selectedRoom?.id) {
