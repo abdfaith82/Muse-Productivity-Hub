@@ -3751,18 +3751,20 @@ export class Registry {
     }
     if (action === "renew" || action === "restore" ||
         action === "extend" || action === "shorten" || action === "timed") {
-      const ms = this.guestStayMs(body);
+      const wantNever = body.never === true &&
+        (action === "renew" || action === "restore");
+      const ms = wantNever ? 0 : this.guestStayMs(body);
       if (ms === null) {
         return err("المدة لازم تكون وحدة وحدة بس: ساعات صحيحة ١–٨٧٦٠ أو أيام صحيحة ١–٣٦٥", 400);
       }
-      const label = this.guestStayLabel(ms);
+      const label = wantNever ? "♾️ بلا انتهاء" : this.guestStayLabel(ms);
       const count = resetCounter ? 0 : Number(row.msg_count || 0);
       if (action === "renew") {
         if (!["expired", "capped"].includes(row.status) || !row.guest_name) {
           return err("التجديد لضيافة منتهية بس — حالته " + row.status +
             ". النشط بيتمدد بزر تمديد.", 409);
         }
-        return applyStay(statusFor(count), now + ms, false, count,
+        return applyStay(statusFor(count), now + ms, wantNever, count,
           `🔁 عبد جدّد ضيافة «${name}» لمدة ${label} من الآن — رجعت ضيافته ضمن حدوده نفسها${resetCounter ? "، وعدّاد الرسائل تصفّر باختيار عبد" : `، والعدّاد محفوظ (${count}/${limits.maxMsgs})`}.`,
           "guest_stay_renewed");
       }
@@ -3772,7 +3774,7 @@ export class Registry {
           return err("إعادة الضيافة لضيف ملغي أو منتهي أو مرفوض بس — حالته " +
             row.status, 409);
         }
-        return applyStay(statusFor(count), now + ms, false, count,
+        return applyStay(statusFor(count), now + ms, wantNever, count,
           `↩️ عبد أعاد ضيافة «${name}» لمدة ${label} من الآن — نفس الضيف ونفس حدوده واستماعه وتاريخه${resetCounter ? "، وعدّاد الرسائل تصفّر باختيار عبد" : `، والعدّاد محفوظ (${count}/${limits.maxMsgs})`}.`,
           "guest_stay_restored");
       }
