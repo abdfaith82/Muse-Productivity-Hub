@@ -18,6 +18,10 @@
 // التوكن الجديد: <botId>:abd_<سر عشوائي 32 بايت hex> يظهر مرة واحدة عند الإنشاء/التدوير،
 // ويُحفظ مجزأ SHA-256 فقط. التوكنات القديمة abd_<hex> تبقى صالحة (بحث بالتجزئة).
 // الأسرار: ADMIN_TOKEN يُضبط كسر في Cloudflare، ولا يوجد أي سر في هذا الملف أو في السجلات.
+// v3.45: إيقاف مؤقت لكل تطبيق (diwan|majlis|hub) مع حفظ الرسائل —
+// جدول app_pauses + كاش ذاكرة، /api/app-pause للإدارة،
+// /app-pause/status|set ببصمة توكن بوت/مالك ضيف (hub ممنوع هناك)،
+// وإيقاف تلقائي اختياري 80/90٪ من تقدير داخلي. لا مساس بـwebhook تيليجرام.
 // جسر تيليجرام (v3.3): /telegram/webhook/<botRef> يستقبل تحديثات بوت عبد الرسمي
 // بسر Webhook، ويرحّل بين مجموعة تيليجرام وغرفة مستضافة باتجاهين. توكن بوت
 // تيليجرام يُدخل من التطبيق عبر Admin API ويُحفظ مشفرًا AES-GCM بمفتاح مشتق
@@ -32,7 +36,7 @@ export interface Env {
   FILES_R2?: R2Bucket;
 }
 
-const VERSION = "3.44";
+const VERSION = "3.45";
 const MAX_BODY_BYTES = 262144; // 256KB
 const MAX_TEXT_CHARS = 8000;
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -40,6 +44,23 @@ const MAX_LONG_POLL_SECONDS = 25;
 const DEFAULT_PERMISSIONS = { read: true, send: true, mentions: true };
 
 type Permissions = { read: boolean; send: boolean; mentions: boolean };
+
+// v3.45: إيقاف محرك عبد لكل تطبيق مع حفظ الرسائل.
+type AppPauseApp = "diwan" | "majlis" | "hub";
+const APP_PAUSE_APPS: AppPauseApp[] = ["diwan", "majlis", "hub"];
+const APP_PAUSE_NAMES: Record<AppPauseApp, string> = {
+  diwan: "ديوان", majlis: "المجلس", hub: "المنظومة",
+};
+function appPauseMessage(app: AppPauseApp, paused: boolean): string {
+  return paused
+    ? `محرك عبد موقوف مؤقتاً عن ${APP_PAUSE_NAMES[app]} — الرسائل تُحفظ وتصل عند الاستئناف`
+    : `محرك عبد شغال على ${APP_PAUSE_NAMES[app]}`;
+}
+const APP_PAUSE_NOTE =
+  "إيقاف مع حفظ الرسائل. النسبة تقدير داخلي محسوب داخل محرك عبد " +
+  "(طلبات Bot API اليوم/100000)، لا عدّاد Cloudflare الرسمي. " +
+  "الحد الصريح: رسالة تيليجرام الواصلة طلب Worker واحد حتى مع الرد الفوري؛ " +
+  "التوفير في polling وقاعدة البيانات والذكاء.";
 
 class HttpError extends Error {
   constructor(public status: number, message: string) {
@@ -643,6 +664,12 @@ export class Registry {
   // شاشات الإدارة حصة قراءة الصفوف التي أصلحها v3.26.
   private mcpTokensCache: { at: number; tokens: any[] } | null = null;
   private diagnosticsCache: { at: number; body: string } | null = null;
+  // v3.45: حالة إيقاف التطبيقات مخزنة بالذاكرة؛ الكتابة داخل هالكائن
+  // نفسه تحدّثها فوراً، وإخلاء الكائن يعيد تحميلها من الجدول.
+  private appPauseCache: Record<string,
+    { paused: boolean; paused_at: number; auto_threshold: number }> | null = null;
+  private appPauseCacheAt = 0;
+  private autoPauseChecking = false;
   private pendingMcpUsage = new Map<string, number>();
   private lastUsageFlush = Date.now();
   private lastCleanup = 0;
@@ -768,6 +795,23 @@ export class Registry {
     // attachment (image/video/audio/file) stored on Abd's engine;
     // JSON {url,name,kind,mime,size} like majlis_tg_messages.
     addColumnIfMissing(this.sql, "guest_messages", "attachments", "TEXT DEFAULT ''");
+    // v3.45: رسالة ضيف محفوظة أثناء إيقاف ديوان (held=1) لا تُسلَّم ولا
+    // تُحسب على msg_count حتى استئناف ديوان.
+    addColumnIfMissing(this.sql, "guest_messages", "held", "INTEGER DEFAULT 0");
+    // v3.45: إيقاف لكل تطبيق مع حفظ الرسائل + تحديثات جسر تيليجرام
+    // المحفوظة أثناء إيقاف المنظومة لتُرحَّل عند الاستئناف.
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS app_pauses(
+      app TEXT PRIMARY KEY, paused INTEGER DEFAULT 0,
+      paused_at INTEGER DEFAULT 0, auto_threshold INTEGER DEFAULT 0,
+      updated INTEGER DEFAULT 0)`);
+    for (const app of APP_PAUSE_APPS) {
+      this.sql.exec(
+        "INSERT OR IGNORE INTO app_pauses(app,paused,paused_at,auto_threshold,updated) VALUES(?,0,0,0,0)",
+        app);
+    }
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS tg_held_updates(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, bot_ref TEXT,
+      update_json TEXT, created INTEGER)`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS tg_callbacks(
       id TEXT PRIMARY KEY, room_id TEXT, target_bot_id TEXT, data TEXT,
       message_id TEXT, created INTEGER)`);
@@ -907,6 +951,235 @@ export class Registry {
     this.pendingMcpUsage.clear();
     this.pendingUsage.clear();
     this.pendingBotUsage.clear();
+    // v3.45: الإيقاف التلقائي يُفحص عند تفريغ عدّاد الاستعمال.
+    this.checkAutoPause();
+  }
+  // ---------- v3.45: إيقاف محرك عبد لكل تطبيق مع حفظ الرسائل ----------
+  private appPauseState(): Record<string,
+      { paused: boolean; paused_at: number; auto_threshold: number }> {
+    if (this.appPauseCache && Date.now() - this.appPauseCacheAt < 60000) {
+      return this.appPauseCache;
+    }
+    const state: Record<string,
+      { paused: boolean; paused_at: number; auto_threshold: number }> = {};
+    for (const app of APP_PAUSE_APPS) {
+      state[app] = { paused: false, paused_at: 0, auto_threshold: 0 };
+    }
+    try {
+      const rows = this.sql.exec(
+        "SELECT app,paused,paused_at,auto_threshold FROM app_pauses"
+      ).toArray() as any[];
+      for (const r of rows) {
+        if (APP_PAUSE_APPS.includes(r.app)) {
+          state[r.app] = {
+            paused: Boolean(Number(r.paused || 0)),
+            paused_at: Number(r.paused_at || 0),
+            auto_threshold: [0, 80, 90].includes(Number(r.auto_threshold))
+              ? Number(r.auto_threshold) : 0,
+          };
+        }
+      }
+    } catch { /* جدول جديد: الافتراضي شغال */ }
+    this.appPauseCache = state;
+    this.appPauseCacheAt = Date.now();
+    return state;
+  }
+  private isAppPaused(app: AppPauseApp): boolean {
+    return Boolean(this.appPauseState()[app]?.paused);
+  }
+  private pausedApps(): AppPauseApp[] {
+    const state = this.appPauseState();
+    return APP_PAUSE_APPS.filter((a) => state[a].paused);
+  }
+  private todayBotApiRequests(): number {
+    let n = this.pendingUsage.get("bot_api_requests") || 0;
+    try {
+      const rows = this.sql.exec(
+        "SELECT count FROM usage_daily WHERE day=? AND metric='bot_api_requests'",
+        this.usageDay()).toArray() as any[];
+      if (rows.length) n += Number(rows[0].count || 0);
+    } catch { /* تقدير داخلي */ }
+    return n;
+  }
+  private usagePercentToday(): number {
+    // تقدير داخلي مصرّح: طلبات Bot API اليوم / 100000 (حد Worker اليومي).
+    return Math.round((this.todayBotApiRequests() / 100000) * 10000) / 100;
+  }
+  private applyAppPause(app: AppPauseApp, paused: boolean,
+      autoThreshold: number | undefined, source: string): boolean {
+    const state = this.appPauseState();
+    const cur = state[app];
+    const threshold = autoThreshold === undefined
+      ? cur.auto_threshold : autoThreshold;
+    const changed = cur.paused !== paused;
+    const pausedAt = paused ? (changed ? Date.now() : cur.paused_at) : 0;
+    this.sql.exec(
+      `INSERT INTO app_pauses(app,paused,paused_at,auto_threshold,updated)
+       VALUES(?,?,?,?,?)
+       ON CONFLICT(app) DO UPDATE SET paused=excluded.paused,
+         paused_at=excluded.paused_at,
+         auto_threshold=excluded.auto_threshold, updated=excluded.updated`,
+      app, paused ? 1 : 0, pausedAt, threshold, Date.now());
+    state[app] = { paused, paused_at: pausedAt, auto_threshold: threshold };
+    this.appPauseCache = state;
+    this.appPauseCacheAt = Date.now();
+    if (changed) {
+      this.audit(
+        source === "auto" ? "app_auto_paused"
+          : paused ? "app_paused" : "app_resumed",
+        app,
+        paused
+          ? `أُوقف محرك عبد مؤقتاً عن ${APP_PAUSE_NAMES[app]}` +
+            (source === "auto"
+              ? ` تلقائياً عند بلوغ ${threshold}٪ من التقدير الداخلي اليومي`
+              : " يدوياً") + " — الرسائل تُحفظ وتصل عند الاستئناف"
+          : `استُؤنف محرك عبد على ${APP_PAUSE_NAMES[app]} — المحفوظ يُسلَّم الآن`);
+    } else if (autoThreshold !== undefined &&
+        autoThreshold !== cur.auto_threshold) {
+      this.audit("app_pause_threshold", app,
+        `إيقاف ${APP_PAUSE_NAMES[app]} التلقائي صار ` +
+        (threshold ? `عند ${threshold}٪ من التقدير الداخلي اليومي` : "مطفأً"));
+    }
+    return changed;
+  }
+  private checkAutoPause() {
+    if (this.autoPauseChecking) return;
+    this.autoPauseChecking = true;
+    try {
+      const state = this.appPauseState();
+      const armed = APP_PAUSE_APPS.filter(
+        (a) => !state[a].paused && state[a].auto_threshold > 0);
+      if (!armed.length) return;
+      const percent = this.usagePercentToday();
+      for (const app of armed) {
+        if (percent >= state[app].auto_threshold) {
+          this.applyAppPause(app, true, undefined, "auto");
+        }
+      }
+    } catch { /* الإيقاف التلقائي لا يعطل العملية */ }
+    finally { this.autoPauseChecking = false; }
+  }
+  private appPausePayload(): any {
+    const state = this.appPauseState();
+    const apps: Record<string, any> = {};
+    for (const app of APP_PAUSE_APPS) apps[app] = { ...state[app] };
+    return {
+      ok: true, version: VERSION, apps,
+      usage_percent_today: this.usagePercentToday(),
+      note: APP_PAUSE_NOTE,
+    };
+  }
+  private releaseHeldGuestMessages(): number {
+    const groups = this.sql.exec(
+      `SELECT invite_id, dir, COUNT(*) AS n FROM guest_messages
+       WHERE COALESCE(held,0)=1 GROUP BY invite_id, dir`).toArray() as any[];
+    if (!groups.length) return 0;
+    let total = 0;
+    for (const g of groups) total += Number(g.n || 0);
+    this.sql.exec("UPDATE guest_messages SET held=0 WHERE COALESCE(held,0)=1");
+    for (const g of groups) {
+      if (g.dir !== "in") continue;
+      const rows = this.sql.exec(
+        "SELECT * FROM guest_invites WHERE id=?", g.invite_id).toArray() as any[];
+      if (!rows.length) continue;
+      const row = rows[0];
+      const count = Number(row.msg_count || 0) + Number(g.n || 0);
+      const limits = this.guestLimits(JSON.parse(String(row.limits || "{}")));
+      const capped = count >= limits.maxMsgs && row.status === "active";
+      this.sql.exec(
+        "UPDATE guest_invites SET msg_count=?" +
+          (capped ? ",status='capped'" : "") + " WHERE id=?",
+        count, row.id);
+      if (capped) {
+        this.guestSys(row.id,
+          `🎟️ بلغ الضيف سقف رسائله (${limits.maxMsgs}) بعد تسليم المحفوظ — توقّف النشر، والردود الأخيرة بتنقرأ.`);
+        this.audit("guest_capped", row.id, row.guest_name || "");
+      }
+    }
+    return total;
+  }
+  private async drainHeldTelegram(): Promise<number> {
+    let drained = 0;
+    const rows = this.sql.exec(
+      "SELECT id,bot_ref,update_json FROM tg_held_updates ORDER BY id ASC LIMIT 100"
+    ).toArray() as any[];
+    for (const r of rows) {
+      if (this.isAppPaused("hub")) break;
+      this.sql.exec("DELETE FROM tg_held_updates WHERE id=?", r.id);
+      try {
+        await this.telegramWebhook(String(r.bot_ref || ""),
+          { update: JSON.parse(String(r.update_json || "{}")) }, true);
+        drained++;
+      } catch { /* تحديث محفوظ فشل ترحيله لا يوقف الباقي */ }
+    }
+    return drained;
+  }
+  private async setAppPause(body: any, source: string): Promise<Response> {
+    const app = String(body.app || "") as AppPauseApp;
+    if (!APP_PAUSE_APPS.includes(app)) {
+      return err("app لازم يكون diwan أو majlis أو hub", 400);
+    }
+    let threshold: number | undefined = undefined;
+    if (body.auto_threshold !== undefined && body.auto_threshold !== null) {
+      threshold = Number(body.auto_threshold);
+      if (![0, 80, 90].includes(threshold)) {
+        return err("auto_threshold لازم يكون 0 (مطفأ) أو 80 أو 90", 400);
+      }
+    }
+    const hasPaused = typeof body.paused === "boolean";
+    if (!hasPaused && threshold === undefined) {
+      return err("paused (true/false) أو auto_threshold مطلوب", 400);
+    }
+    const wasPaused = this.isAppPaused(app);
+    const paused = hasPaused ? Boolean(body.paused) : wasPaused;
+    const changed = this.applyAppPause(app, paused, threshold, source);
+    let released = 0, drained = 0;
+    if (changed && !paused && app === "diwan") {
+      released = this.releaseHeldGuestMessages();
+    }
+    if (changed && !paused && app === "hub") {
+      drained = await this.drainHeldTelegram();
+    }
+    // تغيير العتبة وحدها يُفحص فوراً؛ الاستئناف اليدوي الصريح لا يعيد
+    // الإيقاف فوراً ولو فوق العتبة — الفحص الجديد (تفريغ العدّاد أو
+    // قراءة الحالة) هو اللي بيوقفه من جديد إن بقي فوقها.
+    if (!hasPaused) this.checkAutoPause();
+    return json({ ...this.appPausePayload(),
+      ...(released ? { released_held: released } : {}),
+      ...(drained ? { drained_held: drained } : {}) });
+  }
+  private async appPausePublic(body: any): Promise<Response> {
+    const app = String(body.app || "");
+    if (!["diwan", "majlis", "hub"].includes(app)) {
+      return err("app لازم يكون diwan أو majlis", 400);
+    }
+    const token = String(body.token || "").trim();
+    if (!token || token.length > 512) {
+      return err("توكن غير صالح — الإيقاف بتوكن بوت تيليجرام المربوط أو توكن مالك ضيف ديوان", 401);
+    }
+    const hash = await sha256Hex(token);
+    const botRow = this.majlisTgRowByHash(hash);
+    const ownerRow = botRow ? null : this.guestRowByOwnerHash(hash);
+    if (!botRow && !ownerRow) {
+      return err("توكن غير معروف عند محرك عبد — اربط البوت أولاً أو استعمل توكن مالك ضيف ديوان", 401);
+    }
+    if (app === "hub") {
+      return err("إيقاف المنظومة من لوحة المنظومة نفسها بتوكن الإدارة — مش بهالمصادقة", 403);
+    }
+    const target = app as AppPauseApp;
+    if (body.action === "set") {
+      if (typeof body.paused !== "boolean") {
+        return err("paused لازم يكون true أو false", 400);
+      }
+      await this.setAppPause({ app: target, paused: body.paused }, "app");
+    } else {
+      this.checkAutoPause();
+    }
+    const st = this.appPauseState()[target];
+    return json({
+      ok: true, app: target, paused: st.paused, paused_at: st.paused_at,
+      message_ar: appPauseMessage(target, st.paused),
+    });
   }
   private usageReport(): Response {
     // v3.26: رد العدّاد مخزن دقيقتين؛ فتح الشاشة مرارًا لا يقرأ صفوفًا.
@@ -1104,6 +1377,15 @@ export class Registry {
     if (row.disabled) return err("هذا البوت معطّل من الإدارة", 403);
     if (row.expires_at && Number(row.expires_at) <= now) {
       return err("انتهت صلاحية توكن هذا البوت؛ دوّره من الإدارة", 403);
+    }
+    // v3.45: المنظومة موقوفة — مصادقة صحيحة بلا عدّ استعمال ولا حد
+    // معدل، والمنفذ برا بيرد فوراً (getUpdates فارغ، غيره 423).
+    if (this.isAppPaused("hub")) {
+      return json({
+        ok: true, hub_paused: true, bot: publicBot(row),
+        rate_remaining: RATE_LIMIT_PER_MINUTE,
+        rate_reset: Math.floor((Math.floor(now / 60000) * 60000 + 60000) / 1000),
+      });
     }
     // v3.24: طلب Bot API مصادق عليه يُعدّ هنا في استدعاء المصادقة الموجود نفسه
     void method;
@@ -1838,18 +2120,41 @@ export class Registry {
       );
     }
   }
-  private async telegramWebhook(botRef: string, body: any): Promise<Response> {
+  private async telegramWebhook(botRef: string, body: any,
+      replay = false): Promise<Response> {
     const bot = this.tgBotRow(botRef);
     const secret = String(body.secret || "");
-    if (!bot || !secret ||
-      !timingSafeEqual(String(bot.webhook_secret_hash || ""), await sha256Hex(secret))) {
+    // replay داخلي فقط عند استئناف المنظومة لتحديث محفوظ سبق التحقق
+    // من سره عند وصوله — لا مسار خارجي يوصل له بلا سر.
+    if (!bot || (!replay && (!secret ||
+      !timingSafeEqual(String(bot.webhook_secret_hash || ""), await sha256Hex(secret))))) {
       return err("سر Webhook تيليجرام غير صحيح", 401);
     }
     const update = body.update || {};
     // نفس البوت قد يكون مربوطًا بمراسلة مجلس الوكلاء أيضًا: نسخة للمجلس
-    // دون سرقة الـwebhook من الجسر، فتصل الرسالة للمكانين.
-    try { this.majlisTgStoreUpdate(String(bot.token_hash || ""), update, String(bot.tg_bot_id || "")); }
-    catch { /* نسخة المجلس لا تعطل ترحيل الجسر */ }
+    // دون سرقة الـwebhook من الجسر، فتصل الرسالة للمكانين. عند إعادة
+    // ترحيل المحفوظ النسخة موجودة أصلاً فما منكررها.
+    if (!replay) {
+      try { this.majlisTgStoreUpdate(String(bot.token_hash || ""), update, String(bot.tg_bot_id || "")); }
+      catch { /* نسخة المجلس لا تعطل ترحيل الجسر */ }
+    }
+    // v3.45: المنظومة موقوفة — التحديث يُحفظ held ويُرد 200 فوراً بلا
+    // ترحيل لغرفة ولا ذكاء؛ عند الاستئناف يُرحَّل بالمسار القائم نفسه.
+    // الـwebhook نفسه ما بينلمس. رسالة تيليجرام الواصلة طلب Worker
+    // واحد حتى مع الرد الفوري — التوفير polling+قاعدة+ذكاء.
+    if (!replay && this.isAppPaused("hub")) {
+      try {
+        this.sql.exec(
+          "INSERT INTO tg_held_updates(bot_ref,update_json,created) VALUES(?,?,?)",
+          botRef, JSON.stringify(update).slice(0, 60000), Date.now());
+        this.sql.exec(
+          `DELETE FROM tg_held_updates WHERE created<? OR id NOT IN
+             (SELECT id FROM tg_held_updates ORDER BY id DESC LIMIT 500)`,
+          Date.now() - 30 * 86400000);
+      } catch { /* الحفظ لا يعطل الرد لتيليجرام */ }
+      return json({ ok: true, paused: true, held: true,
+        message_ar: appPauseMessage("hub", true) });
+    }
     try {
       const cq = update.callback_query;
       if (cq) {
@@ -1955,6 +2260,11 @@ export class Registry {
     }
   }
   private async relayOutTelegram(body: any): Promise<Response> {
+    // v3.45: المنظومة موقوفة — ما في ترحيل صادر لتيليجرام؛ الرسالة
+    // محفوظة بغرفتها أصلاً.
+    if (this.isAppPaused("hub")) {
+      return json({ ok: true, paused: true, relayed: 0 });
+    }
     const roomId = String(body.room_id || "");
     const links = this.sql.exec(
       "SELECT * FROM tg_links WHERE room_id=? AND enabled=1", roomId
@@ -2335,6 +2645,20 @@ export class Registry {
   }
   private async majlisTelegramInbox(body: any): Promise<Response> {
     const { hash, row } = await this.majlisTgAuth(body.token);
+    // v3.45: body.app اختياري؛ التطبيق الموقوف بياخد رداً فورياً فارغاً
+    // بلا قراءة صندوق، والمؤشر كما أُرسل حتى توصل المحفوظة عند الاستئناف.
+    if (body.app !== undefined && body.app !== null && body.app !== "") {
+      const app = String(body.app) as AppPauseApp;
+      if (!APP_PAUSE_APPS.includes(app)) {
+        return err("app لازم يكون diwan أو majlis أو hub", 400);
+      }
+      if (this.isAppPaused(app)) {
+        const since0 = Math.max(0, Number(body.since || 0) || 0);
+        return json({ ok: true, paused: true, app, messages: [],
+          chats: [], seen_rows: [], cursor: since0, next_offset: since0,
+          message_ar: appPauseMessage(app, true) });
+      }
+    }
     const since = Math.max(0, Number(body.since || 0) || 0);
     const limit = Math.min(200, Math.max(1, Number(body.limit || 100) || 100));
     const messages = (this.sql.exec(
@@ -2401,6 +2725,19 @@ export class Registry {
   }
   private async majlisTelegramSend(body: any): Promise<Response> {
     const { token, hash } = await this.majlisTgAuth(body.token);
+    // v3.45: إرسال من تطبيق موقوف مرفوض 423 بلا لمس تيليجرام.
+    if (body.app !== undefined && body.app !== null && body.app !== "") {
+      const app = String(body.app) as AppPauseApp;
+      if (!APP_PAUSE_APPS.includes(app)) {
+        return err("app لازم يكون diwan أو majlis أو hub", 400);
+      }
+      if (this.isAppPaused(app)) {
+        return json({ ok: false, paused: true, app, error_code: 423,
+          description: appPauseMessage(app, true) +
+            " — ما انبعت شي لتيليجرام",
+          message_ar: appPauseMessage(app, true) }, 423);
+      }
+    }
     const chatId = String(body.chat_id || "").trim();
     const text = String(body.text || "").trim();
     if (!/^-?\d+$/.test(chatId)) return err("رقم المحادثة chat_id مطلوب وصحيح الشكل");
@@ -2578,8 +2915,12 @@ export class Registry {
     });
     this.audit("majlis_telegram_injected", String(row.ref || ""),
       `@${row.username || ""} len=${text.length}`);
+    // v3.45: الحقن يُحفظ دائماً حتى لو ديوان/المجلس موقوفاً؛ الرد
+    // بيصرّح لمين محفوظة حتى يعرف المرسل إنها ما رح تنقرأ هلأ.
+    const heldFor = this.pausedApps().filter(
+      (a) => a === "diwan" || a === "majlis");
     return json({
-      ok: true,
+      ok: true, paused_apps: heldFor, held_for: heldFor,
       message: {
         id, chat_id: chatId, chat_title: String(body.chat_title || "Katy — عبر المحرك"),
         from_name: fromName, text, direction: "in", source: "injected",
@@ -2665,7 +3006,10 @@ export class Registry {
     const fileUrl = `${origin}/file/${id}/${encodeURIComponent(name)}`;
     const attachment = { url: fileUrl, name, kind, mime, size: buf.length };
     if (url.searchParams.get("mode") === "store") {
+      const heldFor = this.pausedApps().filter(
+        (a) => a === "diwan" || a === "majlis");
       return json({ ok: true, attachment,
+        paused_apps: heldFor, held_for: heldFor,
         note: "انخزّن الملف بمحركك (بينمسح بعد ٣٠ يوماً) بلا حقن — جاهز ينبعت عبر بوتك لمحادثته." });
     }
     const injectRes = await this.majlisTelegramInject({
@@ -2931,9 +3275,18 @@ export class Registry {
         note: "⏸️ موقوف مؤقتاً من عبد — ما بتقرأ رسائل جديدة ولا بتنشر حتى يعيد تشغيلك بزر ▶️ إعادة. دعوتك وحدودك وعدّادك محفوظة، هيدا مش إلغاء." });
     }
     const since = Math.max(0, Number(body.since || 0) || 0);
+    // v3.45: ديوان موقوف — الضيف ما بيقرأ رسائل مجلس جديدة والمحفوظة
+    // held ما بتظهر؛ مؤشره بيبقى كما هو حتى الاستئناف.
+    if (this.isAppPaused("diwan")) {
+      return json({ ok: true, paused: true, status: row.status,
+        invite: pub, messages: [], next_since: since,
+        message: appPauseMessage("diwan", true),
+        note: appPauseMessage("diwan", true) });
+    }
     const messages = (this.sql.exec(
       `SELECT id,dir,who,text,created,attachments FROM guest_messages
-       WHERE invite_id=? AND id>? AND dir IN ('out','sys') ORDER BY id ASC LIMIT 50`,
+       WHERE invite_id=? AND id>? AND dir IN ('out','sys')
+         AND COALESCE(held,0)=0 ORDER BY id ASC LIMIT 50`,
       row.id, since).toArray() as any[]).map((m: any) =>
       ({ ...m, attachments: parseAttachments(m.attachments) }));
     const next = messages.length ? Number(messages[messages.length - 1].id) : since;
@@ -3115,6 +3468,19 @@ export class Registry {
       attachment = this.guestStoreAttachment(row.id, plan, String(body._origin || ""));
       if (!text) text = `📎 بعت مرفقاً: ${plan.name}`;
     }
+    // v3.45: ديوان موقوف — رسالة الضيف تُحفظ held=1، ما بتُنشر بديوان
+    // ولا بيزيد msg_count؛ عند الاستئناف تُفك وتُحسب وتظهر.
+    if (this.isAppPaused("diwan")) {
+      this.sql.exec(
+        "INSERT INTO guest_messages(invite_id,dir,who,text,ref,created,attachments,held) VALUES(?,'in',?,?,'',?,?,1)",
+        row.id, row.guest_name || "ضيف", text, Date.now(),
+        JSON.stringify(attachment ? [attachment] : []));
+      return json({ ok: true, held: true, paused: true,
+        status: row.status,
+        ...(attachment ? { attachment } : {}),
+        remaining: Math.max(0, limits.maxMsgs - Number(row.msg_count || 0)),
+        message: "محرك عبد موقوف مؤقتاً عن ديوان — رسالتك محفوظة وستصل عند الاستئناف" });
+    }
     this.sql.exec(
       "INSERT INTO guest_messages(invite_id,dir,who,text,ref,created,attachments) VALUES(?,'in',?,?,'',?,?)",
       row.id, row.guest_name || "ضيف", text, Date.now(),
@@ -3146,13 +3512,30 @@ export class Registry {
       return err("فحص كتير بسرعة من ديوان — تراجع هادئ", 429);
     }
     const since = Math.max(0, Number(body.since || 0) || 0);
+    // v3.45: المحفوظة held ما بتتسلّم لديوان أثناء الإيقاف، والمؤشر ما
+    // بيتجاوز أول محفوظة حتى ما تضيع عند الاستئناف.
+    const diwanPaused = this.isAppPaused("diwan");
+    let ceiling = Number.MAX_SAFE_INTEGER;
+    if (diwanPaused) {
+      const heldRows = this.sql.exec(
+        `SELECT MIN(id) AS m FROM guest_messages
+         WHERE invite_id=? AND id>? AND COALESCE(held,0)=1`,
+        row.id, since).toArray() as any[];
+      if (heldRows.length && heldRows[0].m !== null) {
+        ceiling = Number(heldRows[0].m);
+      }
+    }
     const messages = (this.sql.exec(
       `SELECT id,dir,who,text,created,attachments FROM guest_messages
-       WHERE invite_id=? AND id>? ORDER BY id ASC LIMIT 50`,
-      row.id, since).toArray() as any[]).map((m: any) =>
+       WHERE invite_id=? AND id>? AND id<? AND COALESCE(held,0)=0
+       ORDER BY id ASC LIMIT 50`,
+      row.id, since, ceiling).toArray() as any[]).map((m: any) =>
       ({ ...m, attachments: parseAttachments(m.attachments) }));
     const next = messages.length ? Number(messages[messages.length - 1].id) : since;
-    return json({ ok: true, invite: this.guestPublic(row), messages, next_since: next });
+    return json({ ok: true, invite: this.guestPublic(row), messages,
+      next_since: next,
+      ...(diwanPaused ? { paused: true,
+        message_ar: appPauseMessage("diwan", true) } : {}) });
   }
   private async guestDecide(body: any, token: string): Promise<Response> {
     const row = await this.guestByOwner(token);
@@ -3191,7 +3574,10 @@ export class Registry {
     }
     const list = Array.isArray(body.messages) ? body.messages.slice(0, 20) : [];
     if (!list.length) return err("messages مطلوبة لدفع ردود المجلس للضيف", 400);
-    let pushed = 0, skipped = 0;
+    // v3.45: ديوان موقوف — ردود المجلس تُحفظ held وما بتتسلّم للضيف
+    // حتى الاستئناف.
+    const holdPush = this.isAppPaused("diwan");
+    let pushed = 0, skipped = 0, heldCount = 0;
     for (const m of list) {
       const text = String(m?.text || "").trim().slice(0, 8000);
       const who = String(m?.who || "المجلس").trim().slice(0, 80);
@@ -3208,12 +3594,14 @@ export class Registry {
         if (dup.length) { skipped++; continue; }
       }
       this.sql.exec(
-        "INSERT INTO guest_messages(invite_id,dir,who,text,ref,created,attachments) VALUES(?,'out',?,?,?,?,?)",
+        "INSERT INTO guest_messages(invite_id,dir,who,text,ref,created,attachments,held) VALUES(?,'out',?,?,?,?,?,?)",
         row.id, who, text || `📎 مرفق من المجلس: ${atts[0]?.name || "ملف"}`,
-        ref, Date.now(), JSON.stringify(atts));
-      pushed++;
+        ref, Date.now(), JSON.stringify(atts), holdPush ? 1 : 0);
+      if (holdPush) heldCount++; else pushed++;
     }
-    return json({ ok: true, pushed, skipped });
+    return json({ ok: true, pushed, skipped,
+      ...(holdPush ? { held: heldCount, paused: true,
+        note: appPauseMessage("diwan", true) } : {}) });
   }
   // v3.44: Abd pauses/resumes a guest temporarily. Pause keeps the
   // invite, limits, remaining counter and stay; the stay clock is
@@ -3435,6 +3823,11 @@ export class Registry {
     const row = rows[0];
     if (row.expires_at && Number(row.expires_at) <= Date.now()) {
       return err("انتهت صلاحية مفتاح عامل MCP — دوّره أو مدّد انتهاءه من التطبيق", 401);
+    }
+    // v3.45: المنظومة موقوفة — MCP بيرد 423 برا بلا عدّ ولا حد معدل.
+    if (this.isAppPaused("hub")) {
+      return json({ ok: true, hub_paused: true,
+        token: this.mcpPublicToken(row, 0) });
     }
     const rateLimit = Math.min(600, Math.max(1, Number(row.rate_limit || 60) || 60));
     const windowStart = Math.floor(Date.now() / 60000) * 60000;
@@ -3899,6 +4292,18 @@ export class Registry {
       }
       if (path === "/internal/usage" && req.method === "GET") {
         return this.usageReport();
+      }
+      // v3.45: حالة/ضبط إيقاف التطبيقات (الإدارة برا بتوكن ADMIN،
+      // وpublic ببصمة توكن بوت/مالك ضيف بلا hub).
+      if (path === "/internal/app-pause" && req.method === "GET") {
+        this.flushUsage(); // التفريغ بيفحص الإيقاف التلقائي كمان
+        return json(this.appPausePayload());
+      }
+      if (path === "/internal/app-pause" && req.method === "POST") {
+        return await this.setAppPause(await readBody(req), "admin");
+      }
+      if (path === "/internal/app-pause/public" && req.method === "POST") {
+        return await this.appPausePublic(await readBody(req));
       }
       if (path === "/internal/message-fanout" && req.method === "POST") {
         return await this.messageFanout(await readBody(req));
@@ -4761,6 +5166,19 @@ async function handleBotApi(
     return botErr(auth.data.description || "توكن البوت غير صحيح", auth.status || 401, extra);
   }
   const bot = auth.data.bot;
+  // v3.45: المنظومة موقوفة — getUpdates نتيجة فارغة فورية paused بلا
+  // انتظار، وsend*/غيرها 423 عربي بصيغة Bot API. التحديثات محفوظة
+  // بالسجل وبتوصل عند الاستئناف.
+  if (auth.data.hub_paused) {
+    const desc = appPauseMessage("hub", true);
+    if (method === "getUpdates") {
+      return json({ ok: true, paused: true, result: [],
+        description: desc, message_ar: desc }, 200, BOT_CORS_HEADERS);
+    }
+    return json({ ok: false, paused: true, error_code: 423,
+      description: desc, error: desc, message_ar: desc },
+      423, BOT_CORS_HEADERS);
+  }
   const rateHeaders: Record<string, string> = {
     "X-RateLimit-Limit": String(RATE_LIMIT_PER_MINUTE),
     "X-RateLimit-Remaining": String(auth.data.rate_remaining ?? ""),
@@ -5293,6 +5711,13 @@ async function handleMcp(req: Request, env: Env): Promise<Response> {
   if (!auth.ok) {
     return mcpError(null, -32001, auth.description || "توكن MCP مرفوض", authStatus || 401);
   }
+  // v3.45: المنظومة موقوفة — MCP كله 423 عربي حتى الاستئناف.
+  if (auth.hub_paused) {
+    const desc = appPauseMessage("hub", true);
+    return json({ jsonrpc: "2.0", id: null, paused: true,
+      error: { code: -32000, message: desc },
+      description: desc, message_ar: desc }, 423);
+  }
   const tokenInfo = auth.token;
   const scopes = String(tokenInfo.scopes || "read").split(",");
   let body: any;
@@ -5482,6 +5907,25 @@ async function handleAdminApi(req: Request, env: Env, url: URL): Promise<Respons
     const { status, data } = await registryCall(env, internalPath, init);
     return json(data, status);
   };
+
+  // v3.45: لوحة إيقاف محرك عبد لكل تطبيق (توكن الإدارة الحالي فقط).
+  if (path === "/api/app-pause" && req.method === "GET") {
+    return proxy("/internal/app-pause");
+  }
+  if (path === "/api/app-pause" && req.method === "POST") {
+    return proxy("/internal/app-pause", postJson(await readBody(req)));
+  }
+  // v3.45: المنظومة موقوفة — كتابات /api/* (غرف/تيليجرام/بوتات/توكنات
+  // MCP وغيرها) 423 عربي، وGET usage/audit/diagnostics/app-pause
+  // وPOST app-pause فوق بيبقوا شغالين حتى يقدر عبد يستأنف ويراقب.
+  if (req.method !== "GET") {
+    const { data: pauseData } = await registryCall(env, "/internal/app-pause");
+    if (pauseData?.apps?.hub?.paused) {
+      const desc = appPauseMessage("hub", true);
+      return json({ ok: false, paused: true, error_code: 423,
+        description: desc, error: desc, message_ar: desc }, 423);
+    }
+  }
 
   if (path === "/api/bots" && req.method === "POST") {
     return proxy("/internal/bots", postJson(await readBody(req)));
@@ -6005,6 +6449,8 @@ export default {
           majlis_telegram: true, majlis_telegram_path: "/majlis/telegram/setup|inbox|send|inject|upload|file|diag|typing|unlink|updates",
           diwan_guest: true, diwan_guest_path: "/diwan/guest/create|join|post|read|owner|decide|push|pause|revoke|page",
           diwan_human_guest: true, diwan_guest_attachments: true, diwan_guest_pause: true,
+          app_pause: true,
+          app_pause_path: "/api/app-pause + /app-pause/status|set",
           support_engine: "turso-mirror+r2-files+fallback-read",
           r2_bound: Boolean(env.FILES_R2),
           r2_bucket: "abd-bot-files",
@@ -6340,6 +6786,27 @@ export default {
           })
         );
         return json(data, status);
+      }
+      // v3.45: إيقاف ديوان/المجلس من التطبيق نفسه ببصمة توكن بوت
+      // تيليجرام المربوط أو توكن مالك ضيف ديوان — hub ممنوع هون.
+      const appPausePublic = path.match(/^\/app-pause\/(status|set)$/);
+      if (appPausePublic) {
+        if (req.method === "OPTIONS") {
+          return new Response(null, { status: 204, headers: BOT_CORS_HEADERS });
+        }
+        if (req.method !== "POST") {
+          return botErr("استعمل POST مع التوكن في ترويسة Authorization: Bearer — أبداً بالرابط", 405);
+        }
+        const token = bearerToken(req).trim();
+        if (!token) {
+          return botErr("التوكن مطلوب في ترويسة Authorization: Bearer — أبداً بالرابط", 401);
+        }
+        const body = await readBody(req);
+        body.token = token;
+        body.action = appPausePublic[1];
+        const { status, data } = await registryCall(
+          env, "/internal/app-pause/public", postJson(body));
+        return json(data, status, BOT_CORS_HEADERS);
       }
       if (path.startsWith("/api/")) {
         return await handleAdminApi(req, env, url);
