@@ -196,15 +196,6 @@ private fun HubApp(pendingShare: String, consumeShare: () -> Unit) {
             SecureStore.secret(ctx, "hosted-admin"), scope
         ) { notice = it }
     }
-    // v3.33: مزامنة علم إيقاف المنظومة مع المحرك مرة واحدة عند الفتح —
-    // إيقاف من مكان آخر يفعّل المحلي والشريط، واستئناف خارجي يلغي
-    // الإيقاف المحلي ويسحب المحفوظ. فحص واحد، لا polling جديد.
-    androidx.compose.runtime.LaunchedEffect(Unit) {
-        syncHubPauseOnOpen(
-            ctx, data.settings.hostedUrl,
-            SecureStore.secret(ctx, "hosted-admin"), scope
-        ) { notice = it }
-    }
 
     fun navigate(to: Screen) {
         if (to == screen) return
